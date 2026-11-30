@@ -1,5 +1,9 @@
 """Causal feature engineering for the forecasting pipeline."""
 
+from src.features.orthogonal_basis import (
+    compute_macro_exogenous,
+    compute_orthogonal_basis,
+)
 from src.features.technical import (
     EII_WINDOWS,
     EPS,
@@ -28,6 +32,8 @@ __all__ = [
     "REVIN_STD_FLOOR",
     "WINDOWS",
     "base_feature_names",
+    "compute_macro_exogenous",
+    "compute_orthogonal_basis",
     "compute_technical_features",
     "revin_causal_rows",
     "revin_window",
