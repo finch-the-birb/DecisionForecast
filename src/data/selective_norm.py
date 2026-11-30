@@ -7,6 +7,8 @@ and interquartile range, so a quiet stretch cannot explode.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
 STD_FLOOR = 1e-8
@@ -46,9 +48,9 @@ def feature_role(name: str) -> str:
     column = str(name)
     if column in LEVEL_COLUMNS:
         return "level"
-    if column.startswith("rsi_"):
+    if column == "rsi" or column.startswith("rsi_"):
         return "rsi"
-    if column.startswith("bb_pctb_"):
+    if column == "bb_pctb" or column.startswith("bb_pctb_"):
         return "pctb"
     if column.startswith(CALENDAR_PREFIXES):
         return "calendar"
@@ -130,3 +132,148 @@ def selective_window(
     if target_std < STD_FLOOR:
         target_std = 1.0
     return scaled.astype(np.float32), target_mean, target_std
+
+
+class RobustExoScaler:
+    """Train-only robust median/IQR scaler for numerical exogenous channels.
+
+    Bounded oscillators (``rsi_*``, ``bb_pctb_*``) use fixed affine bounds;
+    stationary channels and ``vix_log_level`` use train-split ``median`` and
+    ``IQR = Q75 - Q25`` (clamped to ``1.0`` when ``IQR < IQR_FLOOR``).
+    """
+
+    def __init__(self, *, iqr_floor: float = IQR_FLOOR) -> None:
+        if iqr_floor <= 0.0:
+            raise ValueError("iqr_floor must be positive")
+        self.iqr_floor = float(iqr_floor)
+        self.names_: tuple[str, ...] = ()
+        self.roles_: tuple[str, ...] = ()
+        self.stat_idx_: list[int] = []
+        self.median_: np.ndarray | None = None
+        self.iqr_: np.ndarray | None = None
+        self._fitted = False
+
+    def fit(
+        self,
+        values: np.ndarray,
+        names: Sequence[str],
+        train_mask: np.ndarray,
+    ) -> RobustExoScaler:
+        """Fit robust median/IQR statistics strictly on ``train_mask`` rows."""
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.ndim not in (2, 3):
+            raise ValueError(f"Expected values [T, C] or [T, N, C], got {arr.shape}")
+        n_cols = arr.shape[-1]
+        name_tuple = tuple(str(n) for n in names)
+        if len(name_tuple) != n_cols:
+            raise ValueError(f"Expected {n_cols} feature names, got {len(name_tuple)}")
+
+        mask = np.asarray(train_mask, dtype=bool)
+        if arr.ndim == 2:
+            if mask.shape != (arr.shape[0],):
+                raise ValueError(f"Expected train_mask ({arr.shape[0]},), got {mask.shape}")
+            train_rows = arr[mask]
+        else:
+            if mask.shape == (arr.shape[0],):
+                train_rows = arr[mask].reshape(-1, n_cols)
+            elif mask.shape == arr.shape[:2]:
+                train_rows = arr[mask]
+            else:
+                raise ValueError(
+                    f"Expected train_mask {arr.shape[:1]} or {arr.shape[:2]}, got {mask.shape}"
+                )
+
+        if train_rows.shape[0] < 1:
+            raise ValueError("RobustExoScaler.fit requires at least one train sample")
+
+        roles = tuple(feature_role(name) for name in name_tuple)
+        stat_idx = [i for i, r in enumerate(roles) if r not in ("rsi", "pctb", "bounded", "calendar")]
+
+        self.names_ = name_tuple
+        self.roles_ = roles
+        self.stat_idx_ = stat_idx
+        if stat_idx:
+            ref = train_rows[:, stat_idx]
+            median = np.nanmedian(ref, axis=0)
+            q75 = np.nanpercentile(ref, 75, axis=0)
+            q25 = np.nanpercentile(ref, 25, axis=0)
+            median = np.where(np.isfinite(median), median, 0.0)
+            raw_iqr = q75 - q25
+            iqr = np.where(np.isfinite(raw_iqr) & (raw_iqr >= self.iqr_floor), raw_iqr, 1.0)
+            self.median_ = median.astype(np.float64)
+            self.iqr_ = iqr.astype(np.float64)
+        else:
+            self.median_ = np.zeros(0, dtype=np.float64)
+            self.iqr_ = np.ones(0, dtype=np.float64)
+        self._fitted = True
+        return self
+
+    def transform(self, values: np.ndarray) -> np.ndarray:
+        """Transform ``[T, C]`` or ``[T, N, C]`` exogenous features using fitted train stats."""
+        if not self._fitted:
+            raise RuntimeError("RobustExoScaler must be fitted before transform()")
+        raw = np.asarray(values)
+        out_dtype = raw.dtype if np.issubdtype(raw.dtype, np.floating) else np.float32
+        arr = np.asarray(raw, dtype=np.float64).copy()
+        if arr.ndim not in (2, 3):
+            raise ValueError(f"Expected values [T, C] or [T, N, C], got {arr.shape}")
+        if arr.shape[-1] != len(self.roles_):
+            raise ValueError(
+                f"Feature count mismatch: expected {len(self.roles_)}, got {arr.shape[-1]}"
+            )
+
+        if self.stat_idx_:
+            assert self.median_ is not None and self.iqr_ is not None
+            arr[..., self.stat_idx_] = (arr[..., self.stat_idx_] - self.median_) / self.iqr_
+
+        for idx, role in enumerate(self.roles_):
+            if role in ("rsi", "pctb", "bounded"):
+                arr[..., idx] = _normalize_column(arr[..., idx], role)
+
+        return arr.astype(out_dtype)
+
+
+def selective_revin_stage1(
+    x_endo: np.ndarray,
+    x_exo: np.ndarray,
+    *,
+    endo_ret_idx: int = 0,
+    std_floor: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Stage 1 Selective RevIN [Драфт_отчета_v6.md | Section 3.3; 2308.04791v2.pdf | p. 5].
+
+    Computes ``(mu, sigma)`` exclusively from ``x_endo[:, endo_ret_idx]``,
+    standardizes the return channel as ``(r - mu) / sigma``, divides remaining
+    endogenous volatility channels by ``sigma`` WITHOUT centering, and passes
+    ``x_exo`` through completely untouched by per-window normalization.
+    """
+    if std_floor <= 0.0:
+        raise ValueError("std_floor must be positive")
+    endo = np.asarray(x_endo, dtype=np.float64)
+    exo = np.asarray(x_exo, dtype=np.float32)
+    if endo.ndim != 2:
+        raise ValueError(f"x_endo must be 2D [L, d_endo], got {endo.shape}")
+    if exo.ndim != 2:
+        raise ValueError(f"x_exo must be 2D [L, C_exo_num], got {exo.shape}")
+    if endo.shape[0] != exo.shape[0]:
+        raise ValueError(f"Lookback length mismatch: endo={endo.shape[0]} vs exo={exo.shape[0]}")
+    if endo.shape[0] < 1:
+        raise ValueError("Lookback length L must be >= 1")
+    if not 0 <= int(endo_ret_idx) < endo.shape[1]:
+        raise ValueError(f"endo_ret_idx {endo_ret_idx} out of bounds for d_endo={endo.shape[1]}")
+
+    ret = endo[:, int(endo_ret_idx)]
+    mu = float(np.mean(ret))
+    sigma_raw = float(np.std(ret, ddof=0))
+    sigma = float(max(sigma_raw, std_floor))
+
+    endo_norm = np.empty_like(endo, dtype=np.float64)
+    for col in range(endo.shape[1]):
+        if col == int(endo_ret_idx):
+            endo_norm[:, col] = (endo[:, col] - mu) / sigma
+        else:
+            # Volatility channels are strictly scaled without centering to preserve non-negativity
+            endo_norm[:, col] = endo[:, col] / sigma
+
+    exo_pass = np.array(exo, dtype=np.float32, copy=True)
+    return endo_norm.astype(np.float32), exo_pass, mu, sigma

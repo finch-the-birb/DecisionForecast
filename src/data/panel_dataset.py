@@ -1,0 +1,167 @@
+"""Synchronized NYSE-calendar panel dataset for Stage 1 TimeXer-QR training."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import Dataset
+
+from src.data.selective_norm import selective_revin_stage1
+
+
+class SynchronizedPanelDataset(Dataset):
+    """Synchronized cross-sectional panel Dataset aligned to a single NYSE calendar.
+
+    Each item corresponds to one forecast origin ``end_idx`` (lookback window
+    ``[end_idx - L, end_idx)`` ending at ``t = end_idx - 1``; targets
+    ``y_{t+h, k} = ln(P_{t+h, k} / P_{t, k})`` for ``h = 1..H`` over
+    ``[end_idx, end_idx + H)``).
+
+    Returns per-date panel tensors ``[N, L, d_endo]``, ``[N, L, C_exo]``,
+    ``[N, H]``, ``[N]``, ``[N]``, ``[N]``, ``[]``, which collate across
+    ``B_dates`` in a ``DataLoader`` to ``[B_dates, N, ...]``.
+    """
+
+    def __init__(
+        self,
+        calendar: pd.DatetimeIndex | Sequence[object],
+        tickers: Sequence[str],
+        endo_panel: np.ndarray,
+        exo_panel: np.ndarray,
+        close_panel: np.ndarray,
+        is_tradable_panel: np.ndarray,
+        sample_indices: Sequence[int] | np.ndarray,
+        *,
+        lookback: int = 96,
+        horizon: int = 10,
+        endo_ret_idx: int = 0,
+        std_floor: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.calendar = pd.DatetimeIndex(pd.to_datetime(calendar)).normalize()
+        self.tickers = tuple(str(t) for t in tickers)
+        self.lookback = int(lookback)
+        self.horizon = int(horizon)
+        self.endo_ret_idx = int(endo_ret_idx)
+        self.std_floor = float(std_floor)
+
+        if self.lookback < 1:
+            raise ValueError(f"lookback must be >= 1, got {self.lookback}")
+        if self.horizon < 1:
+            raise ValueError(f"horizon must be >= 1, got {self.horizon}")
+        if self.std_floor <= 0.0:
+            raise ValueError(f"std_floor must be positive, got {self.std_floor}")
+
+        n_dates = len(self.calendar)
+        n_tickers = len(self.tickers)
+        if n_dates < self.lookback + self.horizon:
+            raise ValueError(
+                f"Calendar length {n_dates} < lookback + horizon ({self.lookback + self.horizon})"
+            )
+        if n_tickers < 1:
+            raise ValueError("tickers must be non-empty")
+
+        self.endo_panel = np.ascontiguousarray(endo_panel, dtype=np.float32)
+        self.exo_panel = np.ascontiguousarray(exo_panel, dtype=np.float32)
+        self.close_panel = np.ascontiguousarray(close_panel, dtype=np.float64)
+        self.is_tradable_panel = np.ascontiguousarray(is_tradable_panel, dtype=bool)
+
+        if self.endo_panel.ndim != 3 or self.endo_panel.shape[:2] != (n_dates, n_tickers):
+            raise ValueError(
+                f"endo_panel must have shape ({n_dates}, {n_tickers}, d_endo), "
+                f"got {self.endo_panel.shape}"
+            )
+        if self.exo_panel.ndim != 3 or self.exo_panel.shape[:2] != (n_dates, n_tickers):
+            raise ValueError(
+                f"exo_panel must have shape ({n_dates}, {n_tickers}, C_exo), "
+                f"got {self.exo_panel.shape}"
+            )
+        if self.close_panel.shape != (n_dates, n_tickers):
+            raise ValueError(
+                f"close_panel must have shape ({n_dates}, {n_tickers}), "
+                f"got {self.close_panel.shape}"
+            )
+        if self.is_tradable_panel.shape != (n_dates, n_tickers):
+            raise ValueError(
+                f"is_tradable_panel must have shape ({n_dates}, {n_tickers}), "
+                f"got {self.is_tradable_panel.shape}"
+            )
+        if not 0 <= self.endo_ret_idx < self.endo_panel.shape[2]:
+            raise ValueError(
+                f"endo_ret_idx {self.endo_ret_idx} out of bounds for d_endo={self.endo_panel.shape[2]}"
+            )
+
+        idx_arr = np.asarray(sample_indices, dtype=np.int64)
+        if idx_arr.ndim != 1:
+            raise ValueError(f"sample_indices must be 1D, got shape {idx_arr.shape}")
+        if idx_arr.size > 0:
+            min_idx, max_idx = int(idx_arr.min()), int(idx_arr.max())
+            if min_idx < self.lookback or max_idx > n_dates - self.horizon:
+                raise ValueError(
+                    f"sample_indices [{min_idx}, {max_idx}] out of valid range "
+                    f"[{self.lookback}, {n_dates - self.horizon}]"
+                )
+        self.sample_indices = idx_arr
+
+    def __len__(self) -> int:
+        return int(self.sample_indices.shape[0])
+
+    def __getitem__(self, item: int) -> dict[str, torch.Tensor]:
+        end_idx = int(self.sample_indices[item])
+        start_idx = end_idx - self.lookback
+        t_origin = end_idx - 1
+        n_tickers = len(self.tickers)
+        d_endo = self.endo_panel.shape[2]
+        c_exo = self.exo_panel.shape[2]
+
+        x_endo_out = np.empty((n_tickers, self.lookback, d_endo), dtype=np.float32)
+        x_exo_out = np.empty((n_tickers, self.lookback, c_exo), dtype=np.float32)
+        y_out = np.zeros((n_tickers, self.horizon), dtype=np.float32)
+        mu_out = np.zeros(n_tickers, dtype=np.float32)
+        sigma_out = np.ones(n_tickers, dtype=np.float32)
+
+        tradable = self.is_tradable_panel[t_origin].copy()
+
+        for k in range(n_tickers):
+            raw_endo = self.endo_panel[start_idx:end_idx, k, :]  # [L, d_endo]
+            raw_exo = self.exo_panel[start_idx:end_idx, k, :]  # [L, C_exo]
+            if not np.isfinite(raw_endo).all():
+                raw_endo = np.nan_to_num(raw_endo, nan=0.0, posinf=0.0, neginf=0.0)
+            if not np.isfinite(raw_exo).all():
+                raw_exo = np.nan_to_num(raw_exo, nan=0.0, posinf=0.0, neginf=0.0)
+
+            endo_norm, exo_pass, mu, sigma = selective_revin_stage1(
+                raw_endo,
+                raw_exo,
+                endo_ret_idx=self.endo_ret_idx,
+                std_floor=self.std_floor,
+            )
+            x_endo_out[k] = endo_norm
+            x_exo_out[k] = exo_pass
+            mu_out[k] = mu
+            sigma_out[k] = sigma
+
+            p0 = self.close_panel[t_origin, k]
+            p_fut = self.close_panel[end_idx : end_idx + self.horizon, k]
+            if np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all():
+                y_out[k] = np.log(p_fut / p0).astype(np.float32)
+
+        assert x_endo_out.shape == (n_tickers, self.lookback, d_endo)
+        assert x_exo_out.shape == (n_tickers, self.lookback, c_exo)
+        assert y_out.shape == (n_tickers, self.horizon)
+        assert mu_out.shape == (n_tickers,)
+        assert sigma_out.shape == (n_tickers,)
+        assert tradable.shape == (n_tickers,)
+
+        return {
+            "x_endo": torch.from_numpy(x_endo_out),
+            "x_exo": torch.from_numpy(x_exo_out),
+            "y": torch.from_numpy(y_out),
+            "revin_mu": torch.from_numpy(mu_out),
+            "revin_sigma": torch.from_numpy(sigma_out),
+            "is_tradable": torch.from_numpy(tradable),
+            "date_idx": torch.tensor(end_idx, dtype=torch.int64),
+        }
