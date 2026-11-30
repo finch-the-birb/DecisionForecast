@@ -1,0 +1,166 @@
+"""FinBERT layer mixer, regularized bottleneck, and Gated Attention MIL text encoder."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+import torch
+from torch import nn
+
+
+class FinBERTLayerMixer(nn.Module):
+    """Select FinBERT layer 11 or learnable ELMo-style Scalar Mix across 4 top layers.
+
+    Grounds 768D hidden size and 12-layer BERT-base structure in
+    [FinBERT_Araci_2019.pdf | p. 4 | §3.1.5].
+    """
+
+    def __init__(
+        self,
+        layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+        n_layers: int = 4,
+    ) -> None:
+        super().__init__()
+        if layer_mode not in ("layer11", "scalar_mix"):
+            raise ValueError(f"layer_mode must be 'layer11' or 'scalar_mix', got {layer_mode!r}")
+        if n_layers < 1:
+            raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+        self.layer_mode = layer_mode
+        self.n_layers = int(n_layers)
+
+        if layer_mode == "scalar_mix":
+            self.layer_weights = nn.Parameter(torch.zeros(self.n_layers))
+            self.gamma = nn.Parameter(torch.ones(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.layer_mode == "layer11":
+            # x: [..., 768]
+            assert x.ndim >= 1, f"Expected >= 1D tensor for layer11, got {x.shape}"
+            return x
+
+        # x: [..., n_layers, 768] -> gamma * sum_l softmax(w)_l * h_l
+        assert x.ndim >= 2 and x.shape[-2] == self.n_layers, (
+            f"Expected [..., {self.n_layers}, D] for scalar_mix, got {x.shape}"
+        )
+        weights = torch.softmax(self.layer_weights, dim=0)  # [n_layers]
+        mixed = (x * weights.unsqueeze(-1)).sum(dim=-2) * self.gamma  # [..., D]
+        return mixed
+
+
+class GatedAttentionMILTextEncoder(nn.Module):
+    """Bottleneck + Gated Attention MIL encoder producing 16D text + ln(1 + MsgVol).
+
+    Architecture follows [Ilse_2018_Attention_MIL.pdf | p. 4 | Eq. (9)] and
+    [Драфт_отчета_v6.md | §3.3].
+    """
+
+    def __init__(
+        self,
+        raw_dim: int = 768,
+        d_bot: int = 64,
+        d_mil: int = 32,
+        d_out: int = 16,
+        dropout: float = 0.4,
+        layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+    ) -> None:
+        super().__init__()
+        if raw_dim < 1:
+            raise ValueError(f"raw_dim must be >= 1, got {raw_dim}")
+        if d_bot not in (32, 64):
+            raise ValueError(f"d_bot must be in {{32, 64}}, got {d_bot}")
+        if d_mil < 1 or d_out < 1:
+            raise ValueError(f"d_mil and d_out must be >= 1, got d_mil={d_mil}, d_out={d_out}")
+        if not (0.3 <= float(dropout) <= 0.5):
+            raise ValueError(f"dropout must be in [0.3, 0.5], got {dropout}")
+
+        self.raw_dim = int(raw_dim)
+        self.d_bot = int(d_bot)
+        self.d_mil = int(d_mil)
+        self.d_out = int(d_out)
+        self.dropout_p = float(dropout)
+        self.layer_mode = layer_mode
+
+        self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
+        self.bottleneck = nn.Sequential(
+            nn.Linear(self.raw_dim, self.d_bot),
+            nn.LayerNorm(self.d_bot),
+            nn.GELU(),
+            nn.Dropout(self.dropout_p),
+        )
+        # Ilse et al. (ICML 2018) Eq. (9): w^T (tanh(V h_tilde) * sigmoid(U h_tilde))
+        self.attn_v = nn.Linear(self.d_bot, self.d_mil)
+        self.attn_u = nn.Linear(self.d_bot, self.d_mil)
+        self.attn_w = nn.Linear(self.d_mil, 1, bias=False)
+        self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
+
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        msg_count: torch.Tensor,
+        *,
+        return_weights: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.layer_mode == "layer11":
+            assert bag_embs.ndim == 4 and bag_embs.shape[-1] == self.raw_dim, (
+                f"Expected bag_embs [B, L, M, {self.raw_dim}], got {bag_embs.shape}"
+            )
+        else:
+            assert bag_embs.ndim == 5 and bag_embs.shape[-2:] == (
+                self.layer_mixer.n_layers,
+                self.raw_dim,
+            ), (
+                f"Expected bag_embs [B, L, M, {self.layer_mixer.n_layers}, {self.raw_dim}], "
+                f"got {bag_embs.shape}"
+            )
+
+        bsz, seq_len, max_items = bag_embs.shape[:3]
+        assert bag_mask.shape == (bsz, seq_len, max_items), (
+            f"Expected bag_mask {(bsz, seq_len, max_items)}, got {bag_mask.shape}"
+        )
+        assert msg_count.shape == (bsz, seq_len), (
+            f"Expected msg_count {(bsz, seq_len)}, got {msg_count.shape}"
+        )
+
+        bag_mask_bool = bag_mask.to(dtype=torch.bool)
+        has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)  # [B, L]
+
+        if max_items == 0:
+            s_zero = bag_embs.new_zeros((bsz, seq_len, self.d_out))
+            msg_vol = bag_embs.new_zeros((bsz, seq_len, 1))
+            text_exo = torch.cat([s_zero, msg_vol], dim=-1)
+            if return_weights:
+                return text_exo, bag_embs.new_zeros((bsz, seq_len, 0))
+            return text_exo
+
+        mixed = self.layer_mixer(bag_embs)  # [B, L, M, raw_dim]
+        h_tilde = self.bottleneck(mixed)  # [B, L, M, d_bot]
+        h_tilde = h_tilde * bag_mask_bool.unsqueeze(-1).to(h_tilde.dtype)
+
+        gated = torch.tanh(self.attn_v(h_tilde)) * torch.sigmoid(self.attn_u(h_tilde))
+        attn_logits = self.attn_w(gated).squeeze(-1)  # [B, L, M]
+
+        # Keep >= 1 finite entry per bag so softmax never produces 0/0 NaN in fwd or bwd.
+        safe_mask = bag_mask_bool.clone()
+        safe_mask[..., 0] = safe_mask[..., 0] | (~has_news)
+        attn_logits = attn_logits.masked_fill(~safe_mask, -torch.finfo(attn_logits.dtype).max)
+        attn_weights = torch.softmax(attn_logits, dim=-1)  # [B, L, M]
+        attn_weights = attn_weights * has_news.unsqueeze(-1).to(attn_weights.dtype)
+
+        bag_repr = torch.einsum("blm,blmd->bld", attn_weights, h_tilde)  # [B, L, d_bot]
+        s_text = self.proj(bag_repr)  # [B, L, d_out]
+        s_text = s_text * has_news.unsqueeze(-1).to(s_text.dtype)  # s_empty = 0 in R^16
+
+        effective_count = torch.where(
+            has_news,
+            msg_count.to(dtype=s_text.dtype).clamp_min(0.0),
+            torch.zeros((bsz, seq_len), dtype=s_text.dtype, device=s_text.device),
+        )
+        msg_vol = torch.log1p(effective_count).unsqueeze(-1)  # [B, L, 1]
+        text_exo = torch.cat([s_text, msg_vol], dim=-1)  # [B, L, d_out + 1]
+
+        assert text_exo.shape == (bsz, seq_len, self.d_out + 1)
+        if return_weights:
+            assert attn_weights.shape == (bsz, seq_len, max_items)
+            return text_exo, attn_weights
+        return text_exo

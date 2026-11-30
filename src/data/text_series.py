@@ -13,6 +13,7 @@ from src.data.embeddings import (
     encoder_slug,
     extract_article_payloads,
 )
+from src.data.news_binding import bind_news_to_sessions
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +28,12 @@ def build_daily_series(
     mu: np.ndarray,
     lam: float,
     missing_policy: str = "decay",
+    *,
+    market_tz: str = "America/New_York",
+    close_hour: int = 16,
+    close_minute: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Map articles in [prev_trading_day, d) onto trading day d.
+    """Map articles in ``(Close(t-1), Close(t)]`` onto trading session ``t``.
 
     Days before the first news are zeros. A day with news is mean(raw) - mu.
     A day without news follows missing_policy: zero | carry | decay (× exp(-lam)).
@@ -47,34 +52,36 @@ def build_daily_series(
     if article_vecs.size == 0 or len(article_dates) == 0:
         return e, has_news
 
-    art_dates = pd.DatetimeIndex(pd.to_datetime(article_dates, utc=True)).tz_convert(None).normalize()
+    session_idx = bind_news_to_sessions(
+        article_dates,
+        trading_dates,
+        market_tz=market_tz,
+        close_hour=close_hour,
+        close_minute=close_minute,
+    )
     vecs = np.asarray(article_vecs, dtype=np.float32)
-    order = np.argsort(art_dates.values)
-    art_dates = art_dates[order]
-    vecs = vecs[order]
-    art_ns = art_dates.asi8
-    day_ns = dates.asi8
+    valid = session_idx >= 0
+    valid_sessions = session_idx[valid]
+    valid_vecs = vecs[valid]
+    order = np.argsort(valid_sessions, kind="mergesort")
+    valid_sessions = valid_sessions[order]
+    valid_vecs = valid_vecs[order]
 
     seen_news = False
     left = 0
-    n_art = len(art_ns)
-    one_day_ns = np.int64(24 * 60 * 60 * 10**9)
+    n_valid = len(valid_sessions)
     for i in range(n_days):
-        lo = day_ns[i - 1] if i > 0 else day_ns[0] - one_day_ns
-        hi = day_ns[i]
-        while left < n_art and art_ns[left] < lo:
+        while left < n_valid and valid_sessions[left] < i:
             left += 1
         right = left
-        while right < n_art and art_ns[right] < hi:
+        while right < n_valid and valid_sessions[right] == i:
             right += 1
         if right > left:
-            raw_mean = vecs[left:right].mean(axis=0)
+            raw_mean = valid_vecs[left:right].mean(axis=0)
             e[i] = raw_mean - mu
             has_news[i] = True
             seen_news = True
-        elif not seen_news:
-            e[i] = 0.0
-        elif missing_policy == "zero":
+        elif not seen_news or missing_policy == "zero":
             e[i] = 0.0
         elif missing_policy == "carry":
             e[i] = e[i - 1]
@@ -142,9 +149,18 @@ def ticker_series_path(
     ticker: str,
     lam: float = 0.03,
     missing_policy: str = "decay",
+    fold_id: int | None = None,
 ) -> Path:
     lam_str = f"{float(lam):.4f}".rstrip("0").rstrip(".")
-    return series_cache_dir(cache_root, model_name) / f"{ticker}_{missing_policy}_lam{lam_str}.npz"
+    fold_suffix = ""
+    if fold_id is not None:
+        if isinstance(fold_id, bool) or int(fold_id) < 1:
+            raise ValueError(f"fold_id must be >= 1 when provided, got {fold_id!r}")
+        fold_suffix = f"_fold{int(fold_id)}"
+    return (
+        series_cache_dir(cache_root, model_name)
+        / f"{ticker}_{missing_policy}_lam{lam_str}{fold_suffix}.npz"
+    )
 
 
 def compute_train_mu(
@@ -192,6 +208,7 @@ def load_or_build_daily_series(
     article_fallback: str,
     lam: float,
     missing_policy: str,
+    fold_id: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     path = ticker_series_path(
         cache_root=cache_root,
@@ -199,6 +216,7 @@ def load_or_build_daily_series(
         ticker=ticker,
         lam=lam,
         missing_policy=missing_policy,
+        fold_id=fold_id,
     )
     date_iso = pd.DatetimeIndex(pd.to_datetime(trading_dates)).tz_localize(None).strftime("%Y-%m-%d").to_numpy()
     if path.exists():
