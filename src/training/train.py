@@ -12,24 +12,11 @@ from torch.utils.data import DataLoader
 
 from src.data.collate import make_forecast_loader
 from src.data.dataset import build_datasets, log_text_coverage
-from src.evaluation.metrics import compute_metrics, compute_naive_historical_corridor_metrics
-from src.explain.h3 import write_h3_artifacts
-from src.models.dlinear import DLinear
+from src.evaluation.metrics import (
+    compute_metrics,
+    compute_naive_historical_corridor_metrics,
+)
 from src.models.fusion import loggable_fusion
-from src.models.timexer_b import TimeXerB
-from src.models.timexer_c0 import TimeXerC0
-from src.models.timexer_c1 import TimeXerC1
-from src.models.timexer_c1_compact import TimeXerC1Compact
-from src.models.timexer_dual import TimeXerDual
-from src.models.timexer_factored import TimeXerFactored
-from src.models.timexer_hierarchical import TimeXerHierarchical
-from src.models.timexer_hierarchical_mlp import TimeXerHierarchicalMLP
-from src.models.timexer_inverted import TimeXerInverted
-from src.models.timexer_late_fusion import TimeXerLateFusion
-from src.models.timexer_plain import TimeXerPlain
-from src.models.timexer_selected import TimeXerSelected
-from src.models.timexl_a import TimeXLModelA
-from src.explain.bank import collect_segment_bank
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
 from src.utils.mlflow_helpers import log_cfg_params
 from src.utils.seed import set_seed
@@ -42,313 +29,10 @@ def _resolve_device(device_cfg: str) -> torch.device:
 
 
 def build_model(cfg: DictConfig) -> torch.nn.Module:
-    n_features = len(cfg.data.features)
-    features = [str(f) for f in cfg.data.features]
-    target = str(cfg.data.target)
+    """Instantiate model from config (Stage 1 models are wired in Sprint 2)."""
     name = str(cfg.model.name)
-    if target in features:
-        target_idx = features.index(target)
-    elif name == "dlinear":
-        raise ValueError(
-            f"target {target!r} not in features; DLinear reads that channel from x. Use data=fnspid."
-        )
-    elif str(cfg.data.get("features_mode", "ohlcv")) != "selected_40d":
-        raise ValueError(f"target {target!r} not in features {features}")
-    else:
-        target_idx = 0
-    if name == "timexer_selected" and (n_features != 26 or int(cfg.model.get("text_dim", 15)) != 15):
-        raise ValueError(
-            "timexer_selected expects 26 channels (close plus 25 indicators) and text_dim 15, "
-            f"got n_features={n_features} text_dim={int(cfg.model.get('text_dim', 15))}"
-        )
-    seq_len = int(cfg.data.lookback_T)
-    head_cfg = cfg.model.get("head", {})
-    head_type = str(head_cfg.get("type", "linear"))
-    head_hidden = int(head_cfg.get("hidden", 128))
-    head_dropout = float(head_cfg.get("dropout", 0.0))
-    head_pool = str(head_cfg.get("pool", "mean"))
-    head_quantiles = tuple(float(q) for q in head_cfg.get("quantiles", (0.1, 0.5, 0.9)))
-    if name == "a":
-        return TimeXLModelA(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            cnn_channels=list(cfg.model.cnn.channels),
-            cnn_kernel=int(cfg.model.cnn.kernel_size),
-            text_dim=int(cfg.data.text.dim),
-            text_hidden=int(cfg.model.text_mlp.hidden),
-            head_hidden=head_hidden,
-            fusion=cfg.model.fusion,
-            head_type=head_type,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    if name == "dlinear":
-        dl_n_features = n_features
-        declared = cfg.model.get("n_features", None)
-        if declared is not None:
-            dl_n_features = int(declared)
-        elif str(cfg.data.get("features_mode", "")) == "dual_ts":
-            n_ts = int(cfg.model.get("n_ts_features", 25))
-            dl_n_features = n_features + n_ts
-        elif str(cfg.data.get("features_mode", "")) == "selected_40d":
-            dl_n_features = 26
-        return DLinear(
-            seq_len=int(cfg.data.lookback_T),
-            horizon=int(cfg.data.horizon),
-            n_features=dl_n_features,
-            target_idx=target_idx,
-            kernel_size=int(cfg.model.get("kernel_size", 25)),
-        )
-    if name == "timexer_plain":
-        return TimeXerPlain(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_hidden=head_hidden,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    if name == "b":
-        return TimeXerB(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=int(cfg.data.text.dim),
-            text_hidden=int(cfg.model.text_mlp.hidden),
-            head_hidden=head_hidden,
-            fusion=cfg.model.fusion,
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    if name == "c0":
-        return TimeXerC0(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=int(cfg.data.text.dim),
-            head_hidden=head_hidden,
-            fusion=cfg.model.fusion,
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    if name == "c1":
-        return TimeXerC1(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=int(cfg.data.text.dim),
-            head_hidden=head_hidden,
-            fusion=cfg.model.fusion,
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    variant = str(cfg.model.get("variant", ""))
-    if (
-        name in {"c1_dual", "c1_hierarchical", "c1_hierarchical_mlp"}
-        or "c1_hierarchical" in name
-        or "c1_dual" in name
-        or variant in {"timexer_dual", "timexer_hierarchical", "timexer_hierarchical_mlp"}
-    ):
-        text_dim = int(cfg.model.get("text_dim", cfg.data.text.dim))
-        if n_features not in (1, 2, 5) or text_dim != 15:
-            raise ValueError(
-                f"{name} expects 1, 2, or 5 endogenous channels and text_dim 15, "
-                f"got n_features={n_features} text_dim={text_dim}"
-            )
-        declared = cfg.model.get("n_features", None)
-        if declared is not None and int(declared) != n_features:
-            raise ValueError(
-                f"model.n_features={int(declared)} does not match {n_features} data channels"
-            )
-        n_ts_features = int(cfg.model.get("n_ts_features", 0))
-        if str(cfg.data.get("features_mode", "")) == "dual_ts" and n_ts_features not in (25, 30):
-            raise ValueError(
-                "data=fnspid_dual_ts requires model.n_ts_features in (25, 30), "
-                f"got {n_ts_features}"
-            )
-        d_model = int(cfg.model.d_model)
-        raw_d_ff = cfg.model.get("d_ff", None)
-        d_ff = 4 * d_model if raw_d_ff is None else int(raw_d_ff)
-        if "hierarchical_mlp" in name or variant == "timexer_hierarchical_mlp":
-            model_cls = TimeXerHierarchicalMLP
-        elif "hierarchical" in name or variant == "timexer_hierarchical":
-            model_cls = TimeXerHierarchical
-        else:
-            model_cls = TimeXerDual
-        fft_mode = str(cfg.model.get("fft_mode", "patch"))
-        model_kwargs: dict[str, Any] = {}
-        if model_cls is TimeXerHierarchicalMLP:
-            model_kwargs["quantiles"] = head_quantiles
-        return model_cls(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=d_model,
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=text_dim,
-            fusion=cfg.model.fusion,
-            n_ts_features=n_ts_features,
-            close_idx=features.index("close") if "close" in features else 0,
-            use_prototypes=bool(cfg.model.get("use_prototypes", False)),
-            n_prototypes=int(cfg.model.get("n_prototypes", 10)),
-            d_min=float(cfg.model.get("d_min", 0.5)),
-            d_ff=d_ff,
-            head_type=head_type,
-            head_hidden=head_hidden,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-            fft_mode=fft_mode,
-            **model_kwargs,
-        )
-    if name == "c1_compact":
-        text_dim = int(cfg.model.get("text_dim", cfg.data.text.dim))
-        if n_features != 5 or text_dim != 15:
-            raise ValueError(
-                "c1_compact expects 5 OHLCV channels and text_dim 15, "
-                f"got n_features={n_features} text_dim={text_dim}"
-            )
-        return TimeXerC1Compact(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=text_dim,
-            fusion=cfg.model.fusion,
-            use_prototypes=bool(cfg.model.get("use_prototypes", False)),
-            n_prototypes=int(cfg.model.get("n_prototypes", 10)),
-            d_min=float(cfg.model.get("d_min", 0.5)),
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_hidden=head_hidden,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-    if name in {"c1_factored", "c1_inverted", "c1_late_fusion"}:
-        text_dim = int(cfg.model.get("text_dim", cfg.data.text.dim))
-        if n_features != 5 or text_dim != 15:
-            raise ValueError(
-                f"{name} expects 5 OHLCV channels and text_dim 15, "
-                f"got n_features={n_features} text_dim={text_dim}"
-            )
-        declared = cfg.model.get("n_features", None)
-        if declared is not None and int(declared) != n_features:
-            raise ValueError(
-                f"model.n_features={int(declared)} does not match {n_features} data channels"
-            )
-        n_ts_features = int(cfg.model.get("n_ts_features", 25))
-        if n_ts_features != 25:
-            raise ValueError(f"{name} requires model.n_ts_features=25, got {n_ts_features}")
-        d_model = int(cfg.model.d_model)
-        raw_d_ff = cfg.model.get("d_ff", None)
-        d_ff = 4 * d_model if raw_d_ff is None else int(raw_d_ff)
-        common = dict(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=d_model,
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=text_dim,
-            fusion=cfg.model.fusion,
-            n_ts_features=n_ts_features,
-            close_idx=features.index("close") if "close" in features else 0,
-            use_prototypes=bool(cfg.model.get("use_prototypes", False)),
-            n_prototypes=int(cfg.model.get("n_prototypes", 10)),
-            d_min=float(cfg.model.get("d_min", 0.5)),
-            d_ff=d_ff,
-            head_type=head_type,
-            head_hidden=head_hidden,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
-        if name == "c1_factored":
-            return TimeXerFactored(
-                n_patch_indicators=int(cfg.model.get("n_patch_indicators", 8)),
-                **common,
-            )
-        if name == "c1_inverted":
-            return TimeXerInverted(**common)
-        return TimeXerLateFusion(**common)
-    if name == "timexer_selected":
-        return TimeXerSelected(
-            n_features=n_features,
-            seq_len=seq_len,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=int(cfg.model.get("text_dim", 15)),
-            fusion=cfg.model.fusion,
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            head_type=head_type,
-            head_hidden=head_hidden,
-            head_dropout=head_dropout,
-            head_pool=head_pool,
-        )
     raise NotImplementedError(
-        "Model "
-        f"'{name}' not implemented. Use model=a, b, c0, c1, c1_compact, c1_dual, "
-        "c1_hierarchical, c1_factored, c1_inverted, c1_late_fusion, "
-        "timexer_plain, timexer_selected, or dlinear."
+        f"Model '{name}' is not wired in Sprint 1; Stage 1 models will be registered in Sprint 2."
     )
 
 
@@ -463,11 +147,11 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
         )
 
     pin_memory = device.type == "cuda"
-    loader_kw = dict(
-        batch_size=int(cfg.train.batch_size),
-        num_workers=int(cfg.train.num_workers),
-        pin_memory=pin_memory,
-    )
+    loader_kw = {
+        "batch_size": int(cfg.train.batch_size),
+        "num_workers": int(cfg.train.num_workers),
+        "pin_memory": pin_memory,
+    }
     train_loader = make_forecast_loader(train_ds, shuffle=True, **loader_kw)
     val_loader = make_forecast_loader(val_ds, shuffle=False, **loader_kw)
     test_loader = make_forecast_loader(test_ds, shuffle=False, **loader_kw)
@@ -491,25 +175,6 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
     if device.type == "cuda" and param_device.type != "cuda":
         raise RuntimeError(f"Model parameters on {param_device}, expected {device}")
     log_cuda_memory("after model.to")
-
-    proto_cfg = cfg.train.get("proto", {})
-    init_bank: torch.Tensor | None = None
-    if hasattr(model, "proto") and str(proto_cfg.get("init", "random")) == "kmeans":
-        bank_loader = make_forecast_loader(train_ds, shuffle=True, **loader_kw)
-        init_bank, _meta = collect_segment_bank(
-            model,
-            bank_loader,
-            max_segments=int(cfg.explain.get("max_bank_segments", 5000)),
-            max_batches=int(proto_cfg.get("init_batches", 16)),
-        )
-        model.proto.init_from_bank(init_bank.to(device))
-        nn_mean = float(model.proto.nn_dist_mean(init_bank.to(device)))
-        log.info(
-            "proto kmeans++ init bank=%s nn_dist_mean=%.4f min_pairwise=%.4f",
-            tuple(init_bank.shape),
-            nn_mean,
-            float(model.proto.pairwise_min_dist()),
-        )
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -604,76 +269,6 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                         tuple(text_seq.shape),
                         None if ts is None else tuple(ts.shape),
                     )
-                    if (
-                        str(cfg.model.name) in {"c1_dual", "c1_hierarchical", "c1_hierarchical_mlp"}
-                        or "c1_hierarchical" in str(cfg.model.name)
-                        or "c1_dual" in str(cfg.model.name)
-                        or model_variant in {"timexer_dual", "timexer_hierarchical", "timexer_hierarchical_mlp"}
-                    ):
-                        expected_c = len([str(column) for column in cfg.data.features])
-                        lookback = int(cfg.data.lookback_T)
-                        n_ts = int(cfg.model.get("n_ts_features", 0))
-                        if ts is None and n_ts > 0:
-                            ts = torch.zeros(x.size(0), lookback, n_ts, device=x.device, dtype=x.dtype)
-                        ts_ok = n_ts == 0 or (
-                            ts is not None and ts.size(1) == lookback and ts.size(-1) == n_ts
-                        )
-                        if (
-                            expected_c not in (1, 2, 5)
-                            or x.size(-1) != expected_c
-                            or text.size(-1) != 15
-                            or text_seq.size(-1) != 15
-                            or x.size(1) != lookback
-                            or not ts_ok
-                        ):
-                            raise RuntimeError(
-                                f"{cfg.model.name} batch "
-                                f"x={tuple(x.shape)} text_seq={tuple(text_seq.shape)} "
-                                f"ts={None if ts is None else tuple(ts.shape)}; "
-                                f"expected [B, {lookback}, {expected_c}], text 15"
-                                + (f", ts [B, {lookback}, {n_ts}]" if n_ts else "")
-                            )
-                    if str(cfg.model.name) in {"c1_factored", "c1_inverted", "c1_late_fusion"}:
-                        lookback = int(cfg.data.lookback_T)
-                        n_ts = int(cfg.model.get("n_ts_features", 25))
-                        ts_ok = (
-                            ts is not None and ts.size(1) == lookback and ts.size(-1) == n_ts
-                        )
-                        if (
-                            x.size(-1) != 5
-                            or x.size(1) != lookback
-                            or text.size(-1) != 15
-                            or text_seq.size(-1) != 15
-                            or not ts_ok
-                        ):
-                            raise RuntimeError(
-                                f"{cfg.model.name} batch "
-                                f"x={tuple(x.shape)} text_seq={tuple(text_seq.shape)} "
-                                f"ts={None if ts is None else tuple(ts.shape)}; "
-                                f"expected x [B, {lookback}, 5], text 15, ts [B, {lookback}, {n_ts}]"
-                            )
-                    if str(cfg.model.name) == "c1_compact" and (
-                        x.size(-1) != 5
-                        or text.size(-1) != 15
-                        or text_seq.size(-1) != 15
-                        or x.size(1) != int(cfg.data.lookback_T)
-                    ):
-                        raise RuntimeError(
-                            "c1_compact batch "
-                            f"x={tuple(x.shape)} text_seq={tuple(text_seq.shape)}; "
-                            f"expected [B, {int(cfg.data.lookback_T)}, 5] and text 15"
-                        )
-                    if str(cfg.model.name) == "timexer_selected" and (
-                        x.size(-1) != 26
-                        or text.size(-1) != 15
-                        or text_seq.size(-1) != 15
-                        or x.size(1) != int(cfg.data.lookback_T)
-                    ):
-                        raise RuntimeError(
-                            "timexer_selected batch "
-                            f"x={tuple(x.shape)} text_seq={tuple(text_seq.shape)}; "
-                            f"expected [B, {int(cfg.data.lookback_T)}, 26] and text 15"
-                        )
                     log_cuda_memory("first train batch")
                 optimizer.zero_grad(set_to_none=True)
                 out = _forecast_forward(model, x, text, text_seq, ts)
@@ -716,12 +311,6 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                 avg_lscale = sum_l_scale / max(n_batches, 1)
                 avg_lcross = sum_l_cross / max(n_batches, 1)
                 avg_lpinball = sum_l_pinball / max(n_batches, 1)
-                proto_nn = float("nan")
-                proto_pair = float("nan")
-                if hasattr(model, "proto"):
-                    proto_pair = float(model.proto.pairwise_min_dist())
-                    if init_bank is not None:
-                        proto_nn = float(model.proto.nn_dist_mean(init_bank.to(device)))
                 da_val_str = f" val_da={val_metrics['da']:.4f}" if "da" in val_metrics else ""
                 q_val_str = ""
                 if "quantile_coverage" in val_metrics:
@@ -730,7 +319,7 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                         q_val_str += f" pinball={val_metrics['pinball']:.4f}"
                 log.info(
                     "Epoch %d — train_loss=%.4f l_pred=%.4f l_scale=%.4f l_cross=%.4f l_c=%.4f l_e=%.4f l_d=%.4f "
-                    "val_mse=%.4f val_mae=%.4f%s%s proto_nn_dist_mean=%s proto_min_pairwise_dist=%s",
+                    "val_mse=%.4f val_mae=%.4f%s%s",
                     epoch,
                     avg_loss,
                     avg_lp,
@@ -743,8 +332,6 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                     val_metrics["mae"],
                     da_val_str,
                     q_val_str,
-                    f"{proto_nn:.4f}" if proto_nn == proto_nn else "n/a",
-                    f"{proto_pair:.4f}" if proto_pair == proto_pair else "n/a",
                 )
                 if mlflow_enabled:
                     row = {
@@ -776,22 +363,7 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                     ):
                         if k in val_metrics:
                             row[f"val_{k}"] = val_metrics[k]
-                    if proto_nn == proto_nn:
-                        row["proto_nn_dist_mean"] = proto_nn
-                    if proto_pair == proto_pair:
-                        row["proto_min_pairwise_dist"] = proto_pair
                     mlflow.log_metrics(row, step=epoch)
-                project_every = int(proto_cfg.get("project_every", 0) or 0)
-                if (
-                    project_every > 0
-                    and hasattr(model, "proto")
-                    and init_bank is not None
-                    and epoch % project_every == 0
-                ):
-                    idx, _d = model.proto.project(init_bank.to(device))
-                    with torch.no_grad():
-                        model.proto.prototypes.copy_(init_bank.to(device)[idx])
-                    log.info("Projected prototypes onto bank at epoch %d", epoch)
                 if val_metric_name in ("winkler", "quantile_winkler"):
                     current_val = float(val_metrics.get("winkler", val_metrics.get("quantile_winkler", val_metrics["mse"])))
                 elif val_metric_name in ("winkler_da_pareto", "pareto"):
@@ -961,17 +533,6 @@ def run_training(cfg: DictConfig) -> dict[str, float]:
                     test_log[f"test_{k}"] = naive_metrics[k]
             mlflow.log_metrics(test_log)
             mlflow.log_artifact(str(metrics_path))
-
-        h3_paths = write_h3_artifacts(
-            model,
-            train_ds,
-            test_loader,
-            cfg,
-            Path(cfg.paths.output_dir),
-        )
-        if mlflow_enabled:
-            for path in h3_paths.values():
-                mlflow.log_artifact(str(path))
 
         OmegaConf.save(cfg, Path(cfg.paths.output_dir) / "config_resolved.yaml")
         return test_metrics
