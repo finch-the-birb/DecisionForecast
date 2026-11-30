@@ -1,0 +1,434 @@
+{
+  "sprint": 1,
+  "goal": "Safely archive Group B legacy modules, fix P0 config stubs, and implement the Stage 1 core (synchronized panel pipeline with 4-group orthogonal basis + Selective RevIN, Next-Session Binding + Gated Attention MIL text branch, and TimeXer-QR + Quantile Huber Loss) per Articles/text/Драфт_отчета_v6.md Section 3.",
+  "tooling_notes": {
+    "ruff_cmd": "uv run --with ruff ruff check <paths> | head -n 60",
+    "mypy_cmd": "uv run --with mypy mypy --ignore-missing-imports <paths> | head -n 60",
+    "smoke_pytest_cmd": "uv run pytest -o \"markers=smoke\" -m smoke <test_file> -q --tb=short",
+    "full_pytest_cmd": "uv run pytest -q --tb=short",
+    "note": "ruff and mypy are not installed in .venv and pyproject.toml does not declare the smoke marker; workers MUST NOT edit pyproject.toml."
+  },
+  "global_forbidden_paths": [
+    "Articles/**",
+    "data/**",
+    "outputs/**",
+    "mlruns/**",
+    "docs/STATE.md",
+    "docs/NEXT_STEP.md",
+    "pyproject.toml",
+    "uv.lock",
+    "src/data/__init__.py",
+    "src/utils/__init__.py"
+  ],
+  "tasks": [
+    {
+      "task_id": "t1-legacy-cleanup-and-configs",
+      "branch_name": "sprint-1/t1-legacy-cleanup-and-configs",
+      "depends_on": [],
+      "summary": "Decouple and archive Group B legacy modules (MANIFEST.md #1-25) plus tightly coupled fft_patch.py, timexer_hierarchical*.py, selected_pipeline.py, scripts/prepare_selected_data.py, and their 5 obsolete tests to archive/legacy_sprint1/ via git mv; fix P0 stub in configs/data/fnspid_dual_ts.yaml; create clean Stage 1 Hydra config skeleton (L=96, P=16, S=8, H=10, Q=15, N=61).",
+      "allowed_paths": [
+        "archive/legacy_sprint1/**",
+        "src/evaluation/ablation.py",
+        "src/evaluation/__init__.py",
+        "src/explain/__init__.py",
+        "src/explain/bank.py",
+        "src/explain/faithfulness.py",
+        "src/explain/h3.py",
+        "src/explain/projection.py",
+        "src/features/selection.py",
+        "src/features/__init__.py",
+        "src/data/selected_pipeline.py",
+        "scripts/prepare_selected_data.py",
+        "src/models/__init__.py",
+        "src/models/outputs.py",
+        "src/models/timexer_dual.py",
+        "src/models/timexer_backbone.py",
+        "src/models/prototypes.py",
+        "src/models/timexl_integration.py",
+        "src/models/dlinear.py",
+        "src/models/timexl_a.py",
+        "src/models/timexer_b.py",
+        "src/models/timexer_c0.py",
+        "src/models/timexer_c1.py",
+        "src/models/timexer_c1_compact.py",
+        "src/models/timexer_selected.py",
+        "src/models/timexer_factored.py",
+        "src/models/timexer_inverted.py",
+        "src/models/timexer_late_fusion.py",
+        "src/models/timexer_plain.py",
+        "src/models/head.py",
+        "src/models/fft_patch.py",
+        "src/models/timexer_hierarchical.py",
+        "src/models/timexer_hierarchical_mlp.py",
+        "src/training/train.py",
+        "configs/config.yaml",
+        "configs/model/a.yaml",
+        "configs/explain/default.yaml",
+        "configs/data/fnspid_dual_ts.yaml",
+        "configs/data/fnspid_stage1.yaml",
+        "configs/model/timexer_qr.yaml",
+        "tests/test_feature_selection.py",
+        "tests/test_selected_pipeline.py",
+        "tests/test_becker_features.py",
+        "tests/test_patch_fft.py",
+        "tests/test_quantile_forecasting.py",
+        "tests/test_stage1_configs_smoke.py",
+        "docs/reports/sprint-1/task-t1-legacy-cleanup-and-configs.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/features/orthogonal_basis.py",
+        "src/data/selective_norm.py",
+        "src/data/walk_forward.py",
+        "src/data/panel_dataset.py",
+        "src/data/news_binding.py",
+        "src/data/text_series.py",
+        "src/models/text_mil.py",
+        "src/models/quantile_losses.py",
+        "src/models/timexer_qr.py",
+        "tests/test_panel_basis_revin_smoke.py",
+        "tests/test_text_series.py",
+        "tests/test_text_compact.py",
+        "tests/test_text_mil_smoke.py",
+        "tests/test_timexer_qr_smoke.py"
+      ],
+      "interface_contract": {
+        "configs": {
+          "configs/config.yaml": "defaults: [data: fnspid_stage1, model: timexer_qr, train: default, _self_] (no model: a, no explain: default)",
+          "configs/data/fnspid_dual_ts.yaml": "Remove stub ${data.root}/cache/selected_signatures/paper_fold1_signature_30ts.json; point to data/signatures/paper_fold${data.fold}_signature_volatility_30ts.json",
+          "configs/data/fnspid_stage1.yaml": "lookback_T=96, patch_len=16, patch_stride=8, horizon=10, purge_bars=9, embargo_bars=14, folds=[1,2,3], splits=[train,val_1,val_2,test], tickers.paper (61 tickers: 63 from fnspid.yaml minus UNH and VZ), selective_revin=true, basis=four_group_orthogonal_plus_macro, text={encoder: ProsusAI/finbert, layer_mode: layer11, raw_dim: 768, d_bot: 64, d_mil: 32, text_dim: 16, dropout: 0.4, market_tz: America/New_York, close_time: '16:00', fold_isolated_cache: true}",
+          "configs/model/timexer_qr.yaml": "name=timexer_qr, variant=timexer_qr, mode=M3, horizon=10, d_model=64, n_heads=4, e_layers=2, d_ff=256, dropout=0.1, patch_len=16, patch_stride=8, quantiles=[0.005,0.01,0.015,0.025,0.035,0.05,0.075,0.10,0.25,0.50,0.75,0.90,0.95,0.975,0.99], loss={kind: quantile_huber, delta: 0.001, lambda_cross: 1.0}, chernozhukov_sort_eval_only=true"
+        },
+        "decoupling": {
+          "archive_policy": "Move all legacy files with git mv into archive/legacy_sprint1/<original_relative_path> and record every move in archive/legacy_sprint1/MANIFEST.md. Never delete files permanently and never touch data/.",
+          "src/evaluation/__init__.py": "Remove ablation import and exports; keep metrics exports.",
+          "src/features/__init__.py": "Remove selection import and exports; keep technical exports.",
+          "src/models/__init__.py": "Remove archived legacy model/prototype imports; keep heads/outputs exports cleanly.",
+          "src/models/outputs.py": "Remove PrototypeLosses import/usage; keep ModelOutput(pred, segments=None) and compute_pred_loss clean.",
+          "src/training/train.py": "Surgical decoupling only: remove dead top-level imports and branches referencing src.explain or archived legacy models so `import src.training.train` succeeds cleanly (do not rewrite the full Sprint 2 training loop)."
+        },
+        "invariants": [
+          "Zero permanent deletions; all archived files preserved under archive/legacy_sprint1/",
+          "Hydra/OmegaConf composes configs/config.yaml with L=96, P=16, S=8, H=10, Q=15, len(tickers.paper)==61 (UNH and VZ absent)",
+          "Zero remaining references in configs/ to paper_fold1_signature_30ts.json",
+          "All remaining src packages import cleanly and all surviving tests in tests/ pass"
+        ]
+      },
+      "grounding_refs": [
+        "AUDIT_REPORT_2026-11-21.md | Section R1 & R2 Node 1",
+        "archive/legacy_candidates_2026-11-21/MANIFEST.md | Part 2 (Group B items #1-27)",
+        "Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3",
+        "Articles/text/Диплом_v2.md | Section 5.1.1-5.1.2 (N=61 excluding UNH and VZ, L=96, P=16, S=8, H=10, Q=15)"
+      ]
+    },
+    {
+      "task_id": "t2-panel-data-basis-revin",
+      "branch_name": "sprint-1/t2-panel-data-basis-revin",
+      "depends_on": [],
+      "summary": "Implement synchronized NYSE-calendar panel dataset (N=61, is_tradable[t, k], L=96, H=10), 4-stage walk-forward splits (Train/Val-1/Val-2/Test with purge=9, embargo=14), 4-group orthogonal feature basis + downside semivariance/negative EWMA + global SPY/VIX strictly outside per-window RevIN (no TreeSHAP, no rFFT), and Stage 1 Selective RevIN.",
+      "allowed_paths": [
+        "src/features/orthogonal_basis.py",
+        "src/data/selective_norm.py",
+        "src/data/walk_forward.py",
+        "src/data/panel_dataset.py",
+        "tests/test_panel_basis_revin_smoke.py",
+        "docs/reports/sprint-1/task-t2-panel-data-basis-revin.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/features/technical.py",
+        "src/features/selection.py",
+        "src/data/dataset.py",
+        "src/data/news_binding.py",
+        "src/data/text_series.py",
+        "src/models/text_mil.py",
+        "src/models/quantile_losses.py",
+        "src/models/timexer_qr.py",
+        "configs/**"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.features.orthogonal_basis.compute_orthogonal_basis",
+            "signature": "(ohlcv: pd.DataFrame, *, eps: float = 1e-8) -> tuple[pd.DataFrame, pd.DataFrame]",
+            "returns": "(endo_df [T, 3]: ['log_ret_1d', 'parkinson_vol', 'gk_vol'], exo_tech_df [T, 12]: 4-group causal orthogonal basis = Group1 ['log_ret_5d', 'log_ret_21d', 'macd_hist_norm'] + Group2 ['parkinson_20d', 'gk_20d', 'downside_semivar_20d', 'neg_ret_ewma_vol'] + Group3 ['rel_volume_20d', 'obv_z_20d'] + Group4 ['rsi_14', 'bb_width_20d', 'bb_pctb_20d'])"
+          },
+          {
+            "symbol": "src.features.orthogonal_basis.compute_macro_exogenous",
+            "signature": "(spy_ohlcv: pd.DataFrame, vix_series: pd.Series | pd.DataFrame, calendar: pd.DatetimeIndex, *, eps: float = 1e-8) -> pd.DataFrame",
+            "returns": "exo_macro_df [T, 7] aligned causally to calendar: ['spy_log_ret_1d', 'spy_log_ret_5d', 'spy_log_ret_21d', 'spy_rv_20d', 'vix_log_level', 'vix_log_delta', 'vix_sma20_ratio']"
+          },
+          {
+            "symbol": "src.data.selective_norm.RobustExoScaler",
+            "signature": "fit(self, values: np.ndarray, names: Sequence[str], train_mask: np.ndarray) -> RobustExoScaler; transform(self, values: np.ndarray) -> np.ndarray",
+            "shapes": {
+              "values": "[T, C_exo_num] or [T, N, C_exo_num] float32/float64",
+              "train_mask": "[T] bool (or [T, N] bool)"
+            },
+            "notes": "Keep existing apply_static_and_robust / selective_window / feature_role / feature_roles backward-compatible. Bounded oscillators (rsi -> (x-50)/50, bb_pctb -> (x-0.5)*2); stationary + vix_log_level use train-only median/IQR."
+          },
+          {
+            "symbol": "src.data.selective_norm.selective_revin_stage1",
+            "signature": "(x_endo: np.ndarray, x_exo: np.ndarray, *, endo_ret_idx: int = 0, std_floor: float = 1e-6) -> tuple[np.ndarray, np.ndarray, float, float]",
+            "shapes": {
+              "x_endo": "[L, d_endo] float32",
+              "x_exo": "[L, C_exo_num] float32",
+              "return": "(x_endo_norm [L, d_endo] float32, x_exo_pass [L, C_exo_num] float32, mu float, sigma float)"
+            },
+            "notes": "Compute (mu, sigma) exclusively on x_endo[:, endo_ret_idx]; standardize return channel as (r - mu)/sigma; divide remaining endogenous volatility channels by sigma WITHOUT centering; return x_exo completely untouched by per-window RevIN."
+          },
+          {
+            "symbol": "src.data.walk_forward.stage1_walk_forward_splits",
+            "signature": "(dates: pd.Series | pd.DatetimeIndex | np.ndarray, *, horizon: int = 10, embargo: int = 14, lookback: int = 96, val1_fraction: float = 0.5, folds: Sequence[WalkForwardFold] = DEFAULT_FOLDS) -> list[FourStageFoldWindows]",
+            "returns": "List of FourStageFoldWindows(fold, train_end_idx, val1_end_idx, val2_end_idx, test_end_idx) with purge=horizon-1=9 and embargo=14 enforced across Train->Val-1, Val-1->Val-2, and Val-2->Test. Keep existing walk_forward_splits backward-compatible."
+          },
+          {
+            "symbol": "src.data.panel_dataset.SynchronizedPanelDataset",
+            "signature": "SynchronizedPanelDataset(calendar, tickers, endo_panel, exo_panel, close_panel, is_tradable_panel, sample_indices, *, lookback: int = 96, horizon: int = 10)",
+            "shapes": {
+              "batch['x_endo']": "[B_dates, N, L, 3] float32",
+              "batch['x_exo']": "[B_dates, N, L, 19] float32",
+              "batch['y']": "[B_dates, N, H] float32 (raw cumulative log-returns ln(P_{t+h,k}/P_{t,k}))",
+              "batch['revin_mu']": "[B_dates, N] float32",
+              "batch['revin_sigma']": "[B_dates, N] float32",
+              "batch['is_tradable']": "[B_dates, N] bool",
+              "batch['date_idx']": "[B_dates] int64"
+            }
+          }
+        ],
+        "invariants": [
+          "Zero TreeSHAP and zero rFFT features in orthogonal_basis.py",
+          "Strictly causal: perturbing OHLCV/SPY/VIX at t' > t causes zero change in features and RevIN stats at <= t",
+          "SPY and VIX (ln VIX scaled by train median/IQR + impulse) are strictly excluded from per-window RevIN",
+          "Endogenous volatility channels are divided by sigma_{t,k} without centering; mu_{t,k} and sigma_{t,k} come solely from 1d log-returns",
+          "4-stage walk-forward satisfies max(split_a) + (H - 1) + embargo < min(split_b) at every boundary",
+          "Existing tests/test_selective_norm.py and tests/test_walk_forward.py remain 100% green"
+        ]
+      },
+      "grounding_refs": [
+        "Articles/text/Драфт_отчета_v6.md | Section 3.1 & 3.3 (target y_{t+h,k}, 4-group orthogonal basis, downside semivariance, SPY/VIX outside Selective RevIN)",
+        "Articles/text/Диплом_v2.md | Section 5.1.1-5.1.2 (Synchronized panel [B_dates, 61, L, C], is_tradable[t, k], 4-stage Train/Val-1/Val-2/Test, purge=9, embargo=14)",
+        "Articles/models/TSmodels/2308.04791v2.pdf | page 5 | Section 3.4 (RevIN per-window normalization)",
+        "Articles/data/fnspid.pdf | page 5 | Table 2 (FNSPID OHLCV schema)"
+      ]
+    },
+    {
+      "task_id": "t3-text-branch-gated-mil",
+      "branch_name": "sprint-1/t3-text-branch-gated-mil",
+      "depends_on": [],
+      "summary": "Fix news timestamp binding from UTC midnight to NYSE 16:00 America/New_York Next-Session Binding NewsBag(t) = (Close(t-1), Close(t)], isolate text caches by fold (_fold{f}), and implement FinBERT (layer 11 or Scalar Mix 9-12, 768D) -> Bottleneck (768->d_bot, LN, GELU, Dropout) -> Gated Attention MIL -> 16D + ln(1 + MsgVol_{t,k}) with exact zero empty-day vector.",
+      "allowed_paths": [
+        "src/data/news_binding.py",
+        "src/data/text_series.py",
+        "src/models/text_mil.py",
+        "tests/test_text_series.py",
+        "tests/test_text_compact.py",
+        "tests/test_text_mil_smoke.py",
+        "docs/reports/sprint-1/task-t3-text-branch-gated-mil.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/data/dataset.py",
+        "src/data/panel_dataset.py",
+        "src/data/selective_norm.py",
+        "src/data/walk_forward.py",
+        "src/features/orthogonal_basis.py",
+        "src/models/quantile_losses.py",
+        "src/models/timexer_qr.py",
+        "configs/**"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.data.news_binding.bind_news_to_sessions",
+            "signature": "(article_timestamps: Sequence | np.ndarray | pd.Series, trading_dates: pd.DatetimeIndex | pd.Series | np.ndarray, *, market_tz: str = 'America/New_York', close_hour: int = 16, close_minute: int = 0) -> np.ndarray",
+            "shapes": {
+              "return": "[N_articles] int64 session indices in {0..T-1}, or -1 if outside (Close(0)-1day, Close(T-1)]"
+            },
+            "notes": "DST-aware conversion to America/New_York; strict half-open interval NewsBag(t) = (Close(t-1), Close(t)]. Friday >16:00 ET and weekend/holiday articles bind to the next NYSE trading session."
+          },
+          {
+            "symbol": "src.data.news_binding.fold_text_cache_path",
+            "signature": "(cache_root: Path, ticker: str, fold_id: int, *, prefix: str = 'finbert_hidden', suffix: str = '.npz') -> Path",
+            "notes": "Enforces fold_id >= 1 and returns cache_root / prefix / f'{ticker}_fold{fold_id}{suffix}'."
+          },
+          {
+            "symbol": "src.data.news_binding.pack_daily_news_bags",
+            "signature": "(article_embeddings: np.ndarray, bound_session_idx: np.ndarray, n_sessions: int, max_articles_per_day: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]",
+            "shapes": {
+              "article_embeddings": "[N_articles, 768] or [N_articles, 4, 768] float32",
+              "return": "(bag_embs [T, M_max, ...] float32, bag_mask [T, M_max] bool, msg_count [T] int64)"
+            }
+          },
+          {
+            "symbol": "src.data.text_series.build_daily_series & ticker_series_path",
+            "signature": "Fix build_daily_series to delegate timestamp assignment to bind_news_to_sessions (16:00 America/New_York) and add optional fold_id: int | None = None to ticker_series_path / load_or_build_daily_series (appending _fold{fold_id} when set). Update tests/test_text_series.py and tests/test_text_compact.py for NYSE 16:00 ET semantics.",
+            "notes": "Keep default backward-compatible call signature for existing callers."
+          },
+          {
+            "symbol": "src.models.text_mil.FinBERTLayerMixer",
+            "signature": "(layer_mode: Literal['layer11', 'scalar_mix'] = 'layer11', n_layers: int = 4) -> forward(x) -> torch.Tensor",
+            "shapes": {
+              "x (layer11)": "[..., 768] float32 -> [..., 768] float32",
+              "x (scalar_mix)": "[..., 4, 768] float32 -> [..., 768] float32 (gamma * sum_l softmax(w)_l * h_l)"
+            }
+          },
+          {
+            "symbol": "src.models.text_mil.GatedAttentionMILTextEncoder",
+            "signature": "(raw_dim: int = 768, d_bot: int = 64, d_mil: int = 32, d_out: int = 16, dropout: float = 0.4, layer_mode: Literal['layer11', 'scalar_mix'] = 'layer11') -> forward(bag_embs, bag_mask, msg_count, *, return_weights: bool = False)",
+            "shapes": {
+              "bag_embs": "[B, L, M, 768] (or [B, L, M, 4, 768] for scalar_mix) float32",
+              "bag_mask": "[B, L, M] bool",
+              "msg_count": "[B, L] int64 or float32",
+              "return (default)": "text_exo [B, L, 17] float32 where [..., :16] = s_{t,k} and [..., 16:17] = ln(1 + msg_count)"
+            }
+          }
+        ],
+        "invariants": [
+          "Empty days (bag_mask.sum(-1) == 0 or msg_count == 0) output exact zero vector s_empty = 0 in R^16 and log1p(0) = 0 with zero NaN in forward and backward()",
+          "Bottleneck strictly follows Linear(768, d_bot) -> LayerNorm(d_bot) -> GELU -> Dropout(dropout) with d_bot in {32, 64} and dropout in [0.3, 0.5]",
+          "Gated MIL strictly follows Ilse et al. (ICML 2018) Eq. (9): a_j = softmax(w^T (tanh(V h_tilde_j) * sigmoid(U h_tilde_j))) masked to valid bag items",
+          "No HuggingFace weight downloads or disk reads in unit/smoke tests",
+          "DST transitions (EST/EDT) and Friday >16:00 ET / weekend binding verified in tests"
+        ]
+      },
+      "grounding_refs": [
+        "Articles/models/multimodal/Ilse_2018_Attention_MIL.pdf | page 4 | Eq. (9) (Gated Attention MIL)",
+        "Articles/models/text/FinBERT_Araci_2019.pdf | page 4 | Section 3.1.5 & 3.2 (BERT-base 12 layers, 768D)",
+        "Articles/text/Драфт_отчета_v6.md | Section 3.3 (Next-Session Binding 16:00 America/New_York, _fold{f} cache, Bottleneck 768->d_bot, Gated MIL -> 16D + ln(1+M), s_empty=0)"
+      ]
+    },
+    {
+      "task_id": "t4-timexer-qr-and-quantile-loss",
+      "branch_name": "sprint-1/t4-timexer-qr-and-quantile-loss",
+      "depends_on": [],
+      "summary": "Implement clean Stage 1 TimeXer-QR supporting M0/M1/M3 modes (Direct H=10, Q=15 left-skewed grid, diffusion denormalization h*mu + sqrt(h)*sigma*q_tilde, Chernozhukov torch.sort strictly when not self.training) and Quantile Huber Loss (delta=1e-3) + generalized non-crossing penalty lambda_cross.",
+      "allowed_paths": [
+        "src/models/quantile_losses.py",
+        "src/models/timexer_qr.py",
+        "tests/test_timexer_qr_smoke.py",
+        "docs/reports/sprint-1/task-t4-timexer-qr-and-quantile-loss.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/models/losses.py",
+        "src/models/heads.py",
+        "src/models/outputs.py",
+        "src/models/text_mil.py",
+        "src/training/train.py",
+        "configs/**"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.models.quantile_losses.STAGE1_QUANTILES",
+            "signature": "tuple[float, ...] = (0.005, 0.01, 0.015, 0.025, 0.035, 0.05, 0.075, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.975, 0.99)",
+            "notes": "Exact Q=15 left-skewed quantile grid from Драфт_отчета_v6.md Section 3.1."
+          },
+          {
+            "symbol": "src.models.quantile_losses.quantile_huber_loss",
+            "signature": "(pred: torch.Tensor, target: torch.Tensor, quantiles: Sequence[float] = STAGE1_QUANTILES, *, delta: float = 1e-3, weights: Sequence[float] | None = None, valid_mask: torch.Tensor | None = None) -> torch.Tensor",
+            "shapes": {
+              "pred": "[..., H, Q] float32",
+              "target": "[..., H] float32",
+              "valid_mask": "[...] bool or None (matches leading batch/panel dims before H)",
+              "return": "scalar [] float32"
+            },
+            "notes": "rho_{tau,delta}^Huber(u) = |tau - I{u < 0}| * (u^2 / (2*delta) if |u| <= delta else |u| - delta/2), u = y - q_hat."
+          },
+          {
+            "symbol": "src.models.quantile_losses.non_crossing_penalty_general",
+            "signature": "(pred: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> torch.Tensor",
+            "shapes": {
+              "pred": "[..., H, Q] float32",
+              "valid_mask": "[...] bool or None",
+              "return": "scalar [] float32 (sum over Q-1 adjacent pairs ReLU(q_m - q_{m+1}), mean over valid leading dims and H)"
+            }
+          },
+          {
+            "symbol": "src.models.quantile_losses.Stage1QuantileHuberLoss",
+            "signature": "(quantiles: Sequence[float] = STAGE1_QUANTILES, delta: float = 1e-3, lambda_cross: float = 1.0, weights: Sequence[float] | None = None) -> forward(pred, target, valid_mask=None) -> tuple[torch.Tensor, dict[str, float]]",
+            "notes": "Returns (l_huber + lambda_cross * l_cross, {'l_total', 'l_huber', 'l_cross', 'crossing_rate'})."
+          },
+          {
+            "symbol": "src.models.timexer_qr.TimeXerQR",
+            "signature": "(seq_len: int = 96, horizon: int = 10, d_endo: int = 3, d_exo: int = 19, d_text: int = 17, mode: Literal['M0', 'M1', 'M3'] = 'M3', patch_len: int = 16, patch_stride: int = 8, d_model: int = 64, n_heads: int = 4, e_layers: int = 2, d_ff: int = 256, dropout: float = 0.1, quantiles: Sequence[float] = STAGE1_QUANTILES)",
+            "methods": {
+              "forward": "(self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None, x_text: torch.Tensor | None = None, revin_mu: torch.Tensor | None = None, revin_sigma: torch.Tensor | None = None) -> torch.Tensor",
+              "forward_panel": "(self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None, x_text: torch.Tensor | None = None, revin_mu: torch.Tensor | None = None, revin_sigma: torch.Tensor | None = None) -> torch.Tensor"
+            },
+            "shapes": {
+              "x_endo": "[B, L, d_endo] float32 (or [B_dates, N, L, d_endo] for forward_panel)",
+              "x_exo": "[B, L, d_exo] float32 or None",
+              "x_text": "[B, L, d_text] float32 or None",
+              "revin_mu": "[B] float32 or None",
+              "revin_sigma": "[B] float32 or None",
+              "return (forward)": "[B, H, Q] float32",
+              "return (forward_panel)": "[B_dates, N, H, Q] float32"
+            }
+          }
+        ],
+        "invariants": [
+          "L=96, P=16, S=8 yields N_p = (96 - 16) // 8 + 1 = 11 endogenous patches + 1 learnable global token g_0",
+          "Endogenous self-attention runs on [E_patch; g]; exogenous-to-endogenous cross-attention updates ONLY global token g using variate tokens V_exo (skipped cleanly in M0)",
+          "Diffusion denormalization applies exact q_hat[:, h-1, :] = h * mu + sqrt(h) * sigma * q_tilde[:, h-1, :] for h = 1..H",
+          "Chernozhukov sorting torch.sort(q_hat, dim=-1) executes STRICTLY under `if not self.training:` (never during training forward, preserving non-zero lambda_cross gradients)",
+          "Synthetic 1-batch smoke tests (batch_size=2) verify M0, M1, M3, forward_panel, finite loss, and finite non-zero gradients"
+        ]
+      },
+      "grounding_refs": [
+        "Articles/models/TSmodels/TimeXer.pdf | page 4 | Eq. (2)-(3) (Endogenous patching, global token, exogenous variate tokens)",
+        "Articles/models/TSmodels/TimeXer.pdf | page 5 | Eq. (4)-(6) & Fig. 2 (Self-Attention over [P; G] and Variate-to-Global Cross-Attention)",
+        "Articles/models/TSmodels/TimeXer.pdf | page 6 | Eq. (7)-(8) (FFN block and linear forecast projection)",
+        "Articles/models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | page 5 | Eq. (2.1)-(2.2) (Monotone rearrangement sorting operator)",
+        "Articles/models/TSmodels/Gasthaus_2019_Spline_Quantile_RNN.pdf | page 5 & 8 (Huber smooth pinball loss)",
+        "Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3 (Direct H=10, Q=15 grid, Quantile Huber delta=1e-3, lambda_cross, diffusion denormalization)"
+      ]
+    }
+  ]
+}

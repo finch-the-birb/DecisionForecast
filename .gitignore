@@ -5,6 +5,7 @@ env/
 
 # Cursor / IDE
 .cursor/
+.agent/
 
 # Local research notes and paper drafts
 Articles/
