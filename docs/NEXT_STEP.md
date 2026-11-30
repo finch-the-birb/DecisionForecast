@@ -1,25 +1,25 @@
-# Next Step — Sprint 2 Handoff
+# Next Step — Sprint 3 Handoff
 
 **Updated:** 2026-12-01  
-**Completed Sprint:** Sprint 1 (Stage 1 Core & Group B Legacy Cleanup)  
-**Related ADR:** `docs/adr/ADR-002-stage1-core-and-legacy-cleanup.md`
+**Completed Sprint:** Sprint 2 (Stage 1 Calibration, Scoring, Econometric Backtesting, Baselines & Training Wiring)  
+**Related ADR:** `docs/adr/ADR-003-stage1-calibration-scoring-baselines-wiring.md`
 
-## 1. Completed in Sprint 1
-- `t1-legacy-cleanup-and-configs`: Archived 35 Group B / coupled legacy files to `archive/legacy_sprint1/`, decoupled `__init__.py`/`outputs.py`/`train.py`, fixed `configs/data/fnspid_dual_ts.yaml` P0 stub, and created Stage 1 configs (`configs/data/fnspid_stage1.yaml`, `configs/model/timexer_qr.yaml`, `configs/config.yaml`, `tests/test_stage1_configs_smoke.py`).
-- `t2-panel-data-basis-revin`: Implemented `src/features/orthogonal_basis.py` (`compute_orthogonal_basis`, `compute_macro_exogenous`), `RobustExoScaler` & `selective_revin_stage1` in `src/data/selective_norm.py`, 4-stage `stage1_walk_forward_splits` (`purge=9, embargo=14`) in `src/data/walk_forward.py`, and `SynchronizedPanelDataset` (`[B_dates, N, L, C]`, `is_tradable`) in `src/data/panel_dataset.py`.
-- `t3-text-branch-gated-mil`: Implemented DST-aware `16:00 America/New_York` Next-Session Binding and `_fold{f}` cache isolation (`src/data/news_binding.py`, `src/data/text_series.py`), plus `FinBERTLayerMixer` (`layer11`/`scalar_mix`) and `GatedAttentionMILTextEncoder` (`src/models/text_mil.py`, `16D + ln(1 + MsgVol)` with exact `s_empty = 0`).
-- `t4-timexer-qr-and-quantile-loss`: Implemented `STAGE1_QUANTILES` (`Q=15`), `quantile_huber_loss` (`delta=1e-3`), `non_crossing_penalty_general`, `Stage1QuantileHuberLoss` (`src/models/quantile_losses.py`), and `TimeXerQR` (`M0`/`M1`/`M3`, diffusion denormalization, eval-only Chernozhukov sorting) (`src/models/timexer_qr.py`).
-- **Verification:** `ruff: pass | mypy: pass (11 files) | smoke-test: 22 passed | full pytest: 96 passed | e2e 1-batch M3 integration: pass (non-zero finite grads across TimeXerQR & GatedAttentionMILTextEncoder)`
+## 1. Completed in Sprint 2
+- `t1-asymmetric-cqr-aci`: Implemented per-ticker, fold-isolated, $h$-lagged asymmetric `CQR + Online ACI` ($M=250$, non-parametric finite-sample quantiles, zero `norm.ppf`) and left-tail $\hat{\eta}^{\text{left}}$ translation to `ES_cal` in `src/evaluation/asymmetric_cqr_aci.py` (`7` smoke tests).
+- `t2-stage1-scoring-and-backtesting`: Implemented `trapezoidal_es`, `trapezoidal_crps`, `weighted_quantile_loss`, `winkler_interval_score`, `patton_fz0_loss`, and `evaluate_stage1_scores` in `src/evaluation/stage1_scoring.py`, plus `LR_uc`, `LR_cc`, `DQ_OOS`, `non_overlapping_hmp_test` (`wilson_hmp`), `acerbi_szekely_z2`, `panel_diebold_mariano`, `panel_giacomini_white` (`newey_west_hac_var`), `holm_bonferroni`, and `model_confidence_set` in `src/evaluation/econometric_tests.py` (`5` smoke tests).
+- `t3-stage1-baselines`: Implemented `QRRidgeBaseline`, `GJRGARCHSkewTBaseline`, `CAViaRASBaseline` in `src/models/baselines_econometric.py`, plus `DLinearQR`, `PatchTSTQR`, `iTransformerQR`, and `TimeMMDLateFusionWrapper` (`DLinear-QR+Time-MMD`, `PatchTST-QR+Time-MMD`, `TimeXer-Late`) in `src/models/baselines_neural.py` (`12` smoke tests).
+- `t4-stage1-training-wiring`: Wired `build_model`, `build_text_encoder`, `build_stage1_loss`, `train_stage1_epoch`, `evaluate_stage1_panel`, and `run_stage1_training` in `src/training/train.py`, fixed legacy P0 bugs, updated `configs/train/default.yaml`, and added 6 Stage 1 baseline model configs (`16` smoke tests).
+- **Verification:** `ruff: pass | mypy: pass (8 files) | smoke-test: 62 passed | full pytest: 136 passed`
 
-## 2. Remaining Backlog (Delta for Sprint 2)
-- [ ] **Asymmetric Conformal Calibration (`CQR + ACI`):** Implement $h$-lagged per-ticker asymmetric `CQR + ACI` ($M=250$ fold-isolated warmup on `Val-2`, no `norm.ppf`, no cross-ticker pooling) and $\hat{\eta}^{\text{left}}$ translation to $\widehat{\text{ES}}_{\alpha/2}^{\text{cal}}$ per `Articles/text/Драфт_отчета_v6.md` §4.1.
-- [ ] **Stage 1 Scoring & Econometric Backtesting:** Implement trapezoidal `CRPS`/`ES`, `WQL`, `Winkler`, $\mathcal{L}_{\text{FZ0}}$, `LR_uc`, `LR_cc`, `DQ_OOS`, `Acerbi-Székely Z_2`, `DM`/`Giacomini-White` (`Newey-West HAC`), `Wilson HMP`, `Holm-Bonferroni`, and `MCS` per §4.3–4.4.
-- [ ] **Stage 1 Baselines & Training Pipeline Wiring:** Implement `QR-Ridge`, `GJR-GARCH(1,1) Skew-t`, `CAViaR-AS`, `DLinear-QR`, `PatchTST-QR`, `iTransformer-QR`, `Time-MMD` Late Fusion wrapper, `TimeXer-Late`, and wire `SynchronizedPanelDataset` + `GatedAttentionMILTextEncoder` + `TimeXerQR` + `Stage1QuantileHuberLoss` cleanly in `src/training/train.py`.
+## 2. Remaining Backlog (Delta for Sprint 3)
+- [ ] **Stage 1 Data Builder & FinBERT Cache CLI:** Connect real FNSPID OHLCV + `SPY`/`VIX` + fold-isolated FinBERT (`layer11` / `9-12`) news bag pre-caching (`_fold{f}`, `16:00 America/New_York`) into `SynchronizedPanelDataset` for Runner execution (`agent-handoff/`).
+- [ ] **Stage 1 End-to-End Evaluation & Statistical Comparison Runner Script:** Wire expanding Walk-Forward OOS stitching (`2021-2023`), `calibrate_panel_asymmetric_cqr_aci` (`Val-2 -> Test`), `evaluate_stage1_scores`, and `econometric_tests` (`LR_uc`, `LR_cc`, `DQ_OOS`, `Z2`, `DM/GW HAC`, `Holm`, `MCS`) for comparing all Stage 1 models + econometric baselines.
+- [ ] **Stage 2 Conformal Portfolio SOCP & LoRA (if scope includes Stage 2):** Check user/supervisor priorities in `Articles/text/Драфт_отчета_v6.md` & `Articles/text/Диплом_v2.md` §5.3 before slicing Sprint 3.
 
 ## 3. Ready-to-Use Prompt for Next Iteration
 
-> Run `/sprint-orchestrator` in **Mode A (Plan & Split)** for **Sprint 2**.
-> 1. Read `docs/STATE.md`, `docs/NEXT_STEP.md`, and `docs/adr/ADR-002-stage1-core-and-legacy-cleanup.md`.
+> Run `/sprint-orchestrator` in **Mode A (Plan & Split)** for **Sprint 3**.
+> 1. Read `docs/STATE.md`, `docs/NEXT_STEP.md`, and `docs/adr/ADR-003-stage1-calibration-scoring-baselines-wiring.md`.
 > 2. Run the baseline audit (`uv run --with ruff ruff check src/ tests/ | head -n 60`, `uv run --with mypy mypy --ignore-missing-imports src/ | head -n 60`, `uv run pytest -o "markers=smoke" -m smoke -q --tb=short`, and `uv run pytest -q --tb=short`).
-> 3. Ground Stage 1 calibration (`CQR + ACI`), scoring rules (`CRPS`, `ES`, `WQL`, `Winkler`, `L_FZ0`), econometric backtesting (`LR_uc`, `LR_cc`, `DQ_OOS`, `Z_2`, `DM/GW HAC`, `HMP`, `Holm`, `MCS`), and Stage 1 baselines (`QR-Ridge`, `GJR-GARCH Skew-t`, `CAViaR-AS`, `DLinear-QR`, `PatchTST-QR`, `iTransformer-QR`, `Time-MMD` Late Fusion, `TimeXer-Late`) in `Articles/text/Драфт_отчета_v6.md` (§4–5) and `pdf-rag` MCP (`Romano_2019_CQR.pdf`, `Gibbs_Candes_2021_ACI.pdf`, `Fissler_Ziegel_2016_Elicitability.pdf`, `Patton_Ziegel_Chen_2019_FZ0_ES.pdf`, `Engle_Manganelli_2004_CAViaR_correct.pdf`, `PatchTST.pdf`, `iTransformer.pdf`, `Time-MMD.pdf`).
-> 4. Slice the work into 3–4 disjoint tasks in `docs/sprint-plan.json` (excluding Stage 2 SOCP/backtesting) with strict `allowed_paths`, `forbidden_paths`, and exact `interface_contract`s, then execute or output Neon worker launch prompts.
+> 3. Ground Stage 1 panel cache construction (`FNSPID` + `SPY`/`VIX` + `_fold{f}` FinBERT hidden-state bags), OOS 2021–2023 stitched statistical evaluation, and/or Stage 2 SOCP + `LoRA` requirements against `Articles/text/Диплом_v2.md` (§5.1–5.3) and `pdf-rag` MCP.
+> 4. Slice the work into 3–4 disjoint tasks in `docs/sprint-plan.json` with strict `allowed_paths`, `forbidden_paths`, and exact `interface_contract`s, then output Neon worker launch prompts.
