@@ -45,6 +45,17 @@ class FoldWindows:
     test_end_idx: np.ndarray
 
 
+@dataclass(frozen=True)
+class FourStageFoldWindows:
+    """4-stage chronological split per fold: Train -> Val-1 -> Val-2 -> Test."""
+
+    fold: WalkForwardFold
+    train_end_idx: np.ndarray
+    val1_end_idx: np.ndarray
+    val2_end_idx: np.ndarray
+    test_end_idx: np.ndarray
+
+
 def _bounds(*stamps: str) -> tuple[pd.Timestamp, ...]:
     return tuple(pd.Timestamp(stamp).normalize() for stamp in stamps)
 
@@ -91,6 +102,113 @@ def walk_forward_splits(
         _assign_fold(calendar, fold, horizon=horizon, embargo=embargo, lookback=lookback)
         for fold in folds
     ]
+
+
+def stage1_walk_forward_splits(
+    dates: pd.Series | pd.DatetimeIndex | np.ndarray,
+    *,
+    horizon: int = 10,
+    embargo: int = EMBARGO_BARS,
+    lookback: int = 96,
+    val1_fraction: float = 0.5,
+    folds: Sequence[WalkForwardFold] = DEFAULT_FOLDS,
+) -> list[FourStageFoldWindows]:
+    """Return 4-stage (Train / Val-1 / Val-2 / Test) ``end_idx`` arrays per fold.
+
+    Enforces ``purge = horizon - 1`` and ``embargo`` at every boundary:
+    ``Train -> Val-1``, ``Val-1 -> Val-2``, and ``Val-2 -> Test``, so
+    ``max(split_a) + (horizon - 1) + embargo < min(split_b)`` always holds.
+    """
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1")
+    if embargo < 0:
+        raise ValueError("embargo must be >= 0")
+    lookback = int(lookback)
+    if lookback < 0:
+        raise ValueError("lookback must be >= 0")
+    if not 0.0 < float(val1_fraction) < 1.0:
+        raise ValueError(f"val1_fraction must lie in (0, 1), got {val1_fraction}")
+    calendar = _calendar(dates)
+    return [
+        _assign_four_stage_fold(
+            calendar,
+            fold,
+            horizon=horizon,
+            embargo=embargo,
+            lookback=lookback,
+            val1_fraction=float(val1_fraction),
+        )
+        for fold in folds
+    ]
+
+
+def _assign_four_stage_fold(
+    dates: pd.DatetimeIndex,
+    fold: WalkForwardFold,
+    *,
+    horizon: int,
+    embargo: int,
+    lookback: int,
+    val1_fraction: float,
+) -> FourStageFoldWindows:
+    train_origin = _first_on_or_after(dates, fold.train_start)
+    val_origin = _first_on_or_after(dates, fold.val_start)
+    test_origin = _first_on_or_after(dates, fold.test_start)
+    val_last = _last_on_or_before(dates, fold.val_end)
+    test_last = _last_on_or_before(dates, fold.test_end)
+    if not (train_origin < val_origin < test_origin <= test_last):
+        raise ValueError(f"fold {fold.fold_id} boundaries are not increasing on this calendar")
+
+    val1_first = max(lookback, val_origin)
+    val_span_end = min(val_last, test_origin - 1)
+    n_val_bars = val_span_end - val1_first + 1
+    val2_origin = val1_first + int(n_val_bars * val1_fraction)
+
+    train_idx = _window_indices(
+        first=max(lookback, train_origin),
+        last=_last_end_before(val_origin, horizon, embargo),
+        horizon=horizon,
+        n_dates=len(dates),
+    )
+    val1_idx = _window_indices(
+        first=val1_first,
+        last=_last_end_before(val2_origin, horizon, embargo),
+        horizon=horizon,
+        n_dates=len(dates),
+    )
+    val2_idx = _window_indices(
+        first=max(lookback, val2_origin),
+        last=min(
+            _last_end_before(test_origin, horizon, embargo),
+            val_last - horizon + 1,
+        ),
+        horizon=horizon,
+        n_dates=len(dates),
+    )
+    test_idx = _window_indices(
+        first=max(lookback, test_origin),
+        last=test_last - horizon + 1,
+        horizon=horizon,
+        n_dates=len(dates),
+    )
+    if (
+        train_idx.size == 0
+        or val1_idx.size == 0
+        or val2_idx.size == 0
+        or test_idx.size == 0
+    ):
+        raise ValueError(
+            f"fold {fold.fold_id} has an empty split "
+            f"(train={train_idx.size}, val1={val1_idx.size}, "
+            f"val2={val2_idx.size}, test={test_idx.size})"
+        )
+    return FourStageFoldWindows(
+        fold=fold,
+        train_end_idx=train_idx,
+        val1_end_idx=val1_idx,
+        val2_end_idx=val2_idx,
+        test_end_idx=test_idx,
+    )
 
 
 def _assign_fold(
