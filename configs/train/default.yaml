@@ -1,5 +1,5 @@
 seed: 42
-# multi-seed: -m train.seed=0,1,2
+# multi-seed: -m train.seed=42,123,456,789,2024
 device: auto
 batch_size: 32
 epochs: 20
@@ -7,7 +7,7 @@ lr: 0.001
 weight_decay: 0.0001
 num_workers: 4  # CPU prefetch; Dataset stays on CPU (no CUDA in workers)
 patience: 5
-val_metric: "mse"  # Target metric for validation early stopping / checkpointing: mse | winkler | pinball | macro_f1
+val_metric: wql  # Target metric for Val-1 early stopping / checkpointing: wql | crps | winkler | fz0 | mean_pinball | loss
 eval_every: 1
 grad_clip: 1.0
 
@@ -17,15 +17,15 @@ max_train_windows: null  # null = all; set small int for smoke tests
 max_val_windows: null
 max_test_windows: null
 
+calibration:
+  alpha: 0.10
+  gamma: 0.005
+  window_size: 250
+
 mlflow:
   enabled: true
   tracking_uri: sqlite:///mlflow.db
   experiment_name: decision-forecast
   log_model: false
 
-metrics: [mse, mae]
-
-proto:
-  init: kmeans          # kmeans | random
-  init_batches: 16
-  project_every: 0      # >0 — project prototypes onto nearest train segments every k epochs
+metrics: [wql, crps, winkler, fz0, es, coverage, mpiw]

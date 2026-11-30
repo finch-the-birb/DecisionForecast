@@ -1,55 +1,287 @@
+"""Stage 1 panel training, Val-1 evaluation, and Val-2 -> Test asymmetric CQR+ACI wiring."""
+
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, Literal, cast, overload
 
 import hydra
 import mlflow
+import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
-from src.data.collate import make_forecast_loader
-from src.data.dataset import build_datasets, log_text_coverage
-from src.evaluation.metrics import (
-    compute_metrics,
-    compute_naive_historical_corridor_metrics,
+from src.data.panel_dataset import SynchronizedPanelDataset
+from src.data.selective_norm import RobustExoScaler
+from src.data.walk_forward import stage1_walk_forward_splits
+from src.evaluation.asymmetric_cqr_aci import (
+    AsymmetricCQRACIResult,
+    calibrate_panel_asymmetric_cqr_aci,
 )
-from src.models.fusion import loggable_fusion
+from src.evaluation.stage1_scoring import evaluate_stage1_scores
+from src.features.orthogonal_basis import EXO_MACRO_COLUMNS, EXO_TECH_COLUMNS
+from src.models.baselines_neural import (
+    DLinearQR,
+    PatchTSTQR,
+    TimeMMDLateFusionWrapper,
+    iTransformerQR,
+)
+from src.models.quantile_losses import STAGE1_QUANTILES, Stage1QuantileHuberLoss
+from src.models.text_mil import GatedAttentionMILTextEncoder
+from src.models.timexer_qr import TimeXerQR
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
 from src.utils.mlflow_helpers import log_cfg_params
 from src.utils.seed import set_seed
 
 log = logging.getLogger(__name__)
 
+STAGE1_MODEL_NAMES = frozenset(
+    {
+        "timexer_qr",
+        "timexer_late",
+        "dlinear_qr",
+        "patchtst_qr",
+        "itransformer_qr",
+        "dlinear_qr_timemmd",
+        "patchtst_qr_timemmd",
+    }
+)
+_TEXT_MODEL_NAMES = frozenset({"timexer_late", "dlinear_qr_timemmd", "patchtst_qr_timemmd"})
+
 
 def _resolve_device(device_cfg: str) -> torch.device:
     return resolve_device(device_cfg)
 
 
-def build_model(cfg: DictConfig) -> torch.nn.Module:
-    """Instantiate model from config (Stage 1 models are wired in Sprint 2)."""
-    name = str(cfg.model.name)
-    raise NotImplementedError(
-        f"Model '{name}' is not wired in Sprint 1; Stage 1 models will be registered in Sprint 2."
+def _resolve_quantiles(cfg: DictConfig) -> tuple[float, ...]:
+    raw_q = cfg.model.get("quantiles", STAGE1_QUANTILES)
+    taus = tuple(float(q) for q in raw_q)
+    if len(taus) == 0:
+        raise ValueError("cfg.model.quantiles must be non-empty")
+    return taus
+
+
+def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
+    raw_name = str(cfg.model.name).strip().lower()
+    raw_variant_obj = cfg.model.get("variant")
+    raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
+
+    if raw_name == "timexer_qr" or raw_variant in ("timexer_qr", "m0", "m1", "m3"):
+        if raw_variant in ("m0", "m1", "m3"):
+            mode = raw_variant.upper()
+        else:
+            mode = str(cfg.model.get("mode", "M3")).strip().upper()
+        if mode not in ("M0", "M1", "M3"):
+            raise ValueError(f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, or M3")
+        return "timexer_qr", mode
+
+    if raw_variant in STAGE1_MODEL_NAMES:
+        return raw_variant, str(cfg.model.get("mode", "")).strip().upper()
+    if raw_name in STAGE1_MODEL_NAMES:
+        return raw_name, str(cfg.model.get("mode", "")).strip().upper()
+
+    raise ValueError(
+        f"Unsupported Stage 1 model name={cfg.model.name!r}, variant={raw_variant_obj!r}"
     )
 
 
-def _forecast_inputs(
-    batch: dict, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    ts = batch.get("ts")
-    if isinstance(ts, torch.Tensor):
-        ts = ts.to(device)
-    else:
-        ts = None
-    return (
-        batch["x"].to(device),
-        batch["y"].to(device),
-        batch["text"].to(device),
-        batch["text_seq"].to(device),
-        ts,
+def _model_uses_text(cfg: DictConfig) -> bool:
+    model_key, mode = _resolve_model_spec(cfg)
+    if model_key in _TEXT_MODEL_NAMES:
+        return True
+    if model_key == "timexer_qr":
+        return mode == "M3"
+    return False
+
+
+def build_model(cfg: DictConfig) -> torch.nn.Module:
+    """Instantiate a Stage 1 quantile model or baseline from Hydra config."""
+    model_key, mode = _resolve_model_spec(cfg)
+    seq_len = int(cfg.data.lookback_T)
+    horizon = int(cfg.data.horizon)
+    quantiles = _resolve_quantiles(cfg)
+
+    d_endo = int(cfg.model.get("d_endo", 3))
+    d_exo = int(cfg.model.get("d_exo", 19))
+    text_cfg = cfg.data.get("text", {})
+    default_d_text = int(text_cfg.get("text_dim", 16)) + 1
+    d_text = int(cfg.model.get("d_text", default_d_text))
+
+    patch_len = int(cfg.model.get("patch_len", cfg.data.get("patch_len", 16)))
+    patch_stride = int(cfg.model.get("patch_stride", cfg.data.get("patch_stride", 8)))
+    d_model = int(cfg.model.get("d_model", 64))
+    n_heads = int(cfg.model.get("n_heads", 4))
+    e_layers = int(cfg.model.get("e_layers", 2))
+    d_ff = int(cfg.model.get("d_ff", 256))
+    dropout = float(cfg.model.get("dropout", 0.1))
+    kernel_size = int(cfg.model.get("kernel_size", 25))
+    fusion_hidden_dim = int(cfg.model.get("fusion_hidden_dim", 64))
+    fusion_dropout = float(cfg.model.get("fusion_dropout", 0.2))
+
+    if model_key == "timexer_qr":
+        return TimeXerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_text=d_text,
+            mode=cast(Literal["M0", "M1", "M3"], mode),
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "dlinear_qr":
+        return DLinearQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            kernel_size=kernel_size,
+            quantiles=quantiles,
+        )
+
+    if model_key == "patchtst_qr":
+        return PatchTSTQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "itransformer_qr":
+        return iTransformerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "timexer_late":
+        backbone: torch.nn.Module = TimeXerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_text=d_text,
+            mode="M1",
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "dlinear_qr_timemmd":
+        backbone = DLinearQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            kernel_size=kernel_size,
+            quantiles=quantiles,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "patchtst_qr_timemmd":
+        backbone = PatchTSTQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    raise ValueError(f"Unhandled Stage 1 model key {model_key!r}")
+
+
+def build_text_encoder(cfg: DictConfig) -> GatedAttentionMILTextEncoder | None:
+    """Return GatedAttentionMILTextEncoder for text-enabled multimodal Stage 1 models, else None."""
+    text_cfg = cfg.data.get("text", {})
+    if not bool(text_cfg.get("enabled", True)):
+        return None
+    if not _model_uses_text(cfg):
+        return None
+    return GatedAttentionMILTextEncoder(
+        raw_dim=int(text_cfg.get("raw_dim", 768)),
+        d_bot=int(text_cfg.get("d_bot", 64)),
+        d_mil=int(text_cfg.get("d_mil", 32)),
+        d_out=int(text_cfg.get("text_dim", 16)),
+        dropout=float(text_cfg.get("dropout", 0.4)),
+        layer_mode=cast(Literal["layer11", "scalar_mix"], str(text_cfg.get("layer_mode", "layer11"))),
+    )
+
+
+def build_stage1_loss(cfg: DictConfig) -> Stage1QuantileHuberLoss:
+    """Construct Stage1QuantileHuberLoss forwarding cfg.model.quantiles."""
+    quantiles = _resolve_quantiles(cfg)
+    loss_cfg = cfg.model.get("loss", {})
+    kind = str(loss_cfg.get("kind", "quantile_huber")).lower()
+    if kind != "quantile_huber":
+        raise ValueError(f"Stage 1 requires loss.kind='quantile_huber', got {kind!r}")
+    return Stage1QuantileHuberLoss(
+        quantiles=quantiles,
+        delta=float(loss_cfg.get("delta", 1e-3)),
+        lambda_cross=float(loss_cfg.get("lambda_cross", 1.0)),
     )
 
 
@@ -59,490 +291,717 @@ def _forecast_forward(
     text: torch.Tensor,
     text_seq: torch.Tensor,
     ts: torch.Tensor | None,
-):
+) -> Any:
+    """Compatibility helper retained for plot_inference callers."""
     if ts is None:
         return model(x, text, text_seq=text_seq)
     return model(x, text, text_seq=text_seq, ts=ts)
 
 
-@torch.no_grad()
-def evaluate(
-    model: torch.nn.Module,
-    loader: DataLoader,
+def _resolve_panel_text(
+    batch: dict[str, Any],
+    text_encoder: GatedAttentionMILTextEncoder | None,
     device: torch.device,
-    close_idx: int = 0,
-    target_mode: str = "level",
-    return_tensors: bool = False,
-) -> dict[str, float] | tuple[dict[str, float], torch.Tensor, torch.Tensor]:
-    model.eval()
-    preds: list[torch.Tensor] = []
-    targets: list[torch.Tensor] = []
-    y_means: list[torch.Tensor] = []
-    y_stds: list[torch.Tensor] = []
-    last_closes: list[torch.Tensor] = []
-    last_raw_closes: list[torch.Tensor] = []
-    raw_target_prices: list[torch.Tensor] = []
-    idx = getattr(model, "close_idx", getattr(model, "target_idx", close_idx))
-    for batch in loader:
-        x, y, text, text_seq, ts = _forecast_inputs(batch, device)
-        out = _forecast_forward(model, x, text, text_seq, ts)
-        pred = out.pred
-        preds.append(pred.cpu())
-        targets.append(y.cpu())
-        if "y_mean" in batch:
-            y_means.append(batch["y_mean"].cpu())
-            y_stds.append(batch["y_std"].cpu())
-        if "last_raw_close" in batch:
-            last_raw_closes.append(batch["last_raw_close"].cpu())
-        if "raw_target_price" in batch:
-            raw_target_prices.append(batch["raw_target_price"].cpu())
-        last_closes.append(x[:, -1, idx].cpu())
-    pred_cat = torch.cat(preds)
-    tgt_cat = torch.cat(targets)
-    lc_cat = torch.cat(last_closes) if last_closes else None
-    y_mean_cat = torch.cat(y_means) if y_means else None
-    y_std_cat = torch.cat(y_stds) if y_stds else None
-    last_raw_close_cat = torch.cat(last_raw_closes) if last_raw_closes else None
-    raw_target_price_cat = torch.cat(raw_target_prices) if raw_target_prices else None
+    b_dates: int,
+    n_assets: int,
+    seq_len: int,
+) -> torch.Tensor | None:
+    if text_encoder is not None:
+        if "bag_embs" in batch:
+            bag_embs = batch["bag_embs"].to(device)
+            bag_mask = batch["bag_mask"].to(device)
+            msg_count = batch["msg_count"].to(device)
+            assert bag_embs.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected bag_embs leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(bag_embs.shape[:3])}"
+            )
+            assert bag_mask.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected bag_mask leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(bag_mask.shape[:3])}"
+            )
+            assert msg_count.shape == (b_dates, n_assets, seq_len), (
+                f"Expected msg_count shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(msg_count.shape)}"
+            )
+            flat_b = b_dates * n_assets
+            max_items = bag_mask.size(3)
+            x_text_flat = cast(
+                torch.Tensor,
+                text_encoder(
+                    bag_embs.reshape(flat_b, seq_len, max_items, *bag_embs.shape[4:]),
+                    bag_mask.reshape(flat_b, seq_len, max_items),
+                    msg_count.reshape(flat_b, seq_len),
+                ),
+            )
+            return x_text_flat.reshape(b_dates, n_assets, seq_len, -1)
 
-    if target_mode == "level":
-        ds = getattr(loader, "dataset", None)
-        if ds is not None and getattr(ds, "target_mode", "level") == "delta":
-            target_mode = "delta"
+        if "x_text" in batch and batch["x_text"] is not None:
+            x_text = batch["x_text"].to(device)
+            assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected x_text leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(x_text.shape[:3])}"
+            )
+            return x_text
 
-    metrics = compute_metrics(
-        pred=pred_cat,
-        target=tgt_cat,
-        y_mean=y_mean_cat,
-        y_std=y_std_cat,
-        last_close=lc_cat,
-        target_mode=target_mode,
-        last_raw_close=last_raw_close_cat,
-        raw_target_price=raw_target_price_cat,
+        raise KeyError(
+            "text_encoder is active; batch must contain 'bag_embs'/'bag_mask'/'msg_count' or 'x_text'"
+        )
+
+    if "x_text" in batch and batch["x_text"] is not None:
+        x_text = batch["x_text"].to(device)
+        assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+            f"Expected x_text leading shape {(b_dates, n_assets, seq_len)}, "
+            f"got {tuple(x_text.shape[:3])}"
+        )
+        return x_text
+    return None
+
+
+def _unpack_panel_batch(
+    batch: dict[str, Any],
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    device: torch.device,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    x_endo = batch["x_endo"].to(device)
+    assert x_endo.ndim == 4, f"Expected x_endo [B_dates, N, L, d_endo], got {tuple(x_endo.shape)}"
+    b_dates, n_assets, seq_len, _ = x_endo.shape
+
+    x_exo_raw = batch.get("x_exo")
+    x_exo = x_exo_raw.to(device) if isinstance(x_exo_raw, torch.Tensor) else None
+    if x_exo is not None:
+        assert x_exo.shape[:3] == (b_dates, n_assets, seq_len), (
+            f"Expected x_exo leading shape {(b_dates, n_assets, seq_len)}, got {tuple(x_exo.shape[:3])}"
+        )
+
+    y = batch["y"].to(device)
+    assert y.ndim == 3 and y.shape[:2] == (b_dates, n_assets), (
+        f"Expected y [B_dates, N, H], got {tuple(y.shape)}"
     )
+
+    mu_raw = batch.get("revin_mu")
+    sigma_raw = batch.get("revin_sigma")
+    revin_mu = mu_raw.to(device) if isinstance(mu_raw, torch.Tensor) else None
+    revin_sigma = sigma_raw.to(device) if isinstance(sigma_raw, torch.Tensor) else None
+    if revin_mu is not None:
+        assert revin_mu.shape == (b_dates, n_assets), (
+            f"Expected revin_mu {(b_dates, n_assets)}, got {tuple(revin_mu.shape)}"
+        )
+    if revin_sigma is not None:
+        assert revin_sigma.shape == (b_dates, n_assets), (
+            f"Expected revin_sigma {(b_dates, n_assets)}, got {tuple(revin_sigma.shape)}"
+        )
+
+    tradable_raw = batch.get("is_tradable")
+    if isinstance(tradable_raw, torch.Tensor):
+        is_tradable = tradable_raw.to(device=device, dtype=torch.bool)
+    else:
+        is_tradable = torch.ones((b_dates, n_assets), dtype=torch.bool, device=device)
+    assert is_tradable.shape == (b_dates, n_assets), (
+        f"Expected is_tradable {(b_dates, n_assets)}, got {tuple(is_tradable.shape)}"
+    )
+
+    x_text = _resolve_panel_text(batch, text_encoder, device, b_dates, n_assets, seq_len)
+    return x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable
+
+
+def _panel_forward(
+    model: torch.nn.Module,
+    x_endo: torch.Tensor,
+    *,
+    x_exo: torch.Tensor | None,
+    x_text: torch.Tensor | None,
+    revin_mu: torch.Tensor | None,
+    revin_sigma: torch.Tensor | None,
+) -> torch.Tensor:
+    forward_panel = getattr(model, "forward_panel", None)
+    if not callable(forward_panel):
+        raise TypeError(f"{type(model).__name__} must implement forward_panel")
+    return cast(
+        torch.Tensor,
+        forward_panel(
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        ),
+    )
+
+
+def train_stage1_epoch(
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    grad_clip: float = 1.0,
+) -> dict[str, float]:
+    """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
+    model.train()
+    if text_encoder is not None:
+        text_encoder.train()
+
+    sum_total = 0.0
+    sum_huber = 0.0
+    sum_cross = 0.0
+    sum_cross_rate = 0.0
+    n_batches = 0
+
+    params: list[torch.nn.Parameter] = list(model.parameters())
+    if text_encoder is not None:
+        params.extend(text_encoder.parameters())
+
+    for batch in loader:
+        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+            batch, text_encoder, device
+        )
+        optimizer.zero_grad(set_to_none=True)
+        preds = _panel_forward(
+            model,
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        )  # [B_dates, N, H, Q]
+        assert preds.shape[:3] == y.shape, (
+            f"Expected preds leading shape {tuple(y.shape)}, got {tuple(preds.shape[:3])}"
+        )
+
+        loss, step_metrics = criterion(preds, y, valid_mask=is_tradable)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite training loss encountered: {loss.item()}")
+
+        loss.backward()
+        if grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(params, float(grad_clip))
+        optimizer.step()
+
+        sum_total += step_metrics["l_total"]
+        sum_huber += step_metrics["l_huber"]
+        sum_cross += step_metrics["l_cross"]
+        sum_cross_rate += step_metrics["crossing_rate"]
+        n_batches += 1
+
+    denom = max(n_batches, 1)
+    return {
+        "loss": sum_total / denom,
+        "l_total": sum_total / denom,
+        "l_huber": sum_huber / denom,
+        "l_cross": sum_cross / denom,
+        "crossing_rate": sum_cross_rate / denom,
+    }
+
+
+@overload
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: Literal[False] = False,
+) -> dict[str, float]: ...
+
+
+@overload
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: Literal[True],
+) -> tuple[dict[str, float], dict[str, torch.Tensor]]: ...
+
+
+@torch.no_grad()
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: bool = False,
+) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
+    """Evaluate Stage 1 panel predictions (eval-only Chernozhukov sorting active) and proper scores."""
+    model.eval()
+    if text_encoder is not None:
+        text_encoder.eval()
+
+    preds_list: list[torch.Tensor] = []
+    targets_list: list[torch.Tensor] = []
+    valid_list: list[torch.Tensor] = []
+    sum_total = 0.0
+    sum_huber = 0.0
+    sum_cross = 0.0
+    sum_cross_rate = 0.0
+    n_batches = 0
+
+    for batch in loader:
+        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+            batch, text_encoder, device
+        )
+        preds = _panel_forward(
+            model,
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        )  # [B_dates, N, H, Q]
+        _, step_metrics = criterion(preds, y, valid_mask=is_tradable)
+
+        preds_list.append(preds.cpu())
+        targets_list.append(y.cpu())
+        valid_list.append(is_tradable.cpu())
+
+        sum_total += step_metrics["l_total"]
+        sum_huber += step_metrics["l_huber"]
+        sum_cross += step_metrics["l_cross"]
+        sum_cross_rate += step_metrics["crossing_rate"]
+        n_batches += 1
+
+    if n_batches == 0:
+        raise ValueError("Evaluation DataLoader yielded zero batches")
+
+    preds_cat = torch.cat(preds_list, dim=0)  # [T, N, H, Q]
+    targets_cat = torch.cat(targets_list, dim=0)  # [T, N, H]
+    valid_cat = torch.cat(valid_list, dim=0)  # [T, N]
+
+    scores = evaluate_stage1_scores(
+        preds_cat.numpy(),
+        targets_cat.numpy(),
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_mask=valid_cat.numpy(),
+    )
+    denom = max(n_batches, 1)
+    metrics: dict[str, float] = {
+        "loss": sum_total / denom,
+        "l_total": sum_total / denom,
+        "l_huber": sum_huber / denom,
+        "l_cross": sum_cross / denom,
+        "crossing_rate": sum_cross_rate / denom,
+        **scores,
+    }
     if return_tensors:
-        return metrics, pred_cat, tgt_cat
+        return metrics, {
+            "preds": preds_cat,
+            "targets": targets_cat,
+            "valid_mask": valid_cat,
+        }
     return metrics
 
 
-def run_training(cfg: DictConfig) -> dict[str, float]:
-    set_seed(int(cfg.train.seed))
-    device = _resolve_device(str(cfg.train.device))
-    log_torch_device(device, role="train")
+def make_panel_loader(
+    dataset: Dataset[Any],
+    *,
+    batch_size: int,
+    shuffle: bool,
+    num_workers: int,
+    pin_memory: bool = False,
+) -> DataLoader:
+    """Create a Stage 1 panel DataLoader keeping dataset workers on CPU."""
+    nw = max(0, int(num_workers))
+    kwargs: dict[str, Any] = {
+        "dataset": dataset,
+        "batch_size": int(batch_size),
+        "shuffle": bool(shuffle),
+        "num_workers": nw,
+        "pin_memory": bool(pin_memory),
+    }
+    if nw > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return DataLoader(**kwargs)
 
-    train_ds, val_ds, test_ds = build_datasets(cfg, device=device)
-    log.info(
-        "Dataset sizes — train: %d, val: %d, test: %d",
-        len(train_ds),
-        len(val_ds),
-        len(test_ds),
+
+def _calibrate_and_score_test(
+    val2_tensors: dict[str, torch.Tensor],
+    test_tensors: dict[str, torch.Tensor],
+    *,
+    quantiles: Sequence[float],
+    alpha: float,
+    gamma: float,
+    window_size: int,
+) -> tuple[AsymmetricCQRACIResult, dict[str, float]]:
+    y_test_np = test_tensors["targets"].numpy()
+    valid_test_np = test_tensors["valid_mask"].numpy()
+    cal_res = calibrate_panel_asymmetric_cqr_aci(
+        val2_tensors["preds"].numpy(),
+        val2_tensors["targets"].numpy(),
+        test_tensors["preds"].numpy(),
+        y_test_np,
+        quantiles=quantiles,
+        alpha=alpha,
+        gamma=gamma,
+        window_size=window_size,
+        valid_cal=val2_tensors["valid_mask"].numpy(),
+        valid_test=valid_test_np,
     )
-    coverage = log_text_coverage(
-        {"train": train_ds, "val": val_ds, "test": test_ds},
-        train_ds.series,
+    assert cal_res.quantiles_cal is not None
+    cal_scores = evaluate_stage1_scores(
+        cal_res.quantiles_cal,
+        y_test_np,
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_mask=valid_test_np,
     )
-    if min(len(train_ds), len(val_ds), len(test_ds)) == 0:
-        raise RuntimeError(
-            "Empty train/val/test split after capping; check tickers, dates, and max_*_windows"
+    cal_metrics = {f"cal_{k}": float(v) for k, v in cal_scores.items()}
+    for k, v in cal_res.summary.items():
+        cal_metrics[f"aci_{k}"] = float(v)
+    return cal_res, cal_metrics
+
+
+def _save_stage1_checkpoint(
+    path: Path,
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+) -> None:
+    payload: dict[str, Any] = {"model": model.state_dict()}
+    if text_encoder is not None:
+        payload["text_encoder"] = text_encoder.state_dict()
+    torch.save(payload, path)
+
+
+def _load_stage1_checkpoint(
+    path: Path,
+    model: torch.nn.Module,
+    text_encoder: GatedAttentionMILTextEncoder | None,
+    device: torch.device,
+) -> None:
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"])
+        if text_encoder is not None and ckpt.get("text_encoder") is not None:
+            text_encoder.load_state_dict(ckpt["text_encoder"])
+    else:
+        model.load_state_dict(ckpt)
+
+
+def _cap_sample_indices(indices: np.ndarray, limit: Any) -> np.ndarray:
+    if limit is None:
+        return indices
+    cap = int(limit)
+    if cap < 1:
+        raise ValueError(f"max_*_windows must be >= 1 when set, got {cap}")
+    return indices[:cap]
+
+
+def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader, DataLoader, DataLoader]:
+    """Load precomputed Stage 1 FNSPID panel caches and build 4-stage DataLoaders."""
+    import pandas as pd
+
+    root = Path(str(cfg.data.root))
+    fold_id = int(cfg.data.get("fold", 3))
+    lookback = int(cfg.data.lookback_T)
+    horizon = int(cfg.data.horizon)
+    embargo = int(cfg.data.get("embargo_bars", 14))
+    ticker_set = str(cfg.train.get("ticker_set", "dev"))
+    tickers = [str(t) for t in cfg.data.tickers[ticker_set]]
+
+    cache_path = root / "cache" / f"stage1_panel_{ticker_set}_fold{fold_id}.npz"
+    if not cache_path.is_file():
+        raise FileNotFoundError(
+            f"Stage 1 panel cache not found at {cache_path}. "
+            "Prepare the FNSPID synchronized panel cache before running full Stage 1 training."
         )
 
+    with np.load(cache_path, allow_pickle=False) as npz:
+        calendar = pd.DatetimeIndex(pd.to_datetime(npz["calendar"])).normalize()
+        cached_tickers = [str(t) for t in npz["tickers"].tolist()]
+        if cached_tickers != tickers:
+            raise ValueError(f"Cached tickers {cached_tickers[:5]}... do not match config {tickers[:5]}...")
+        endo_panel = npz["endo_panel"].astype(np.float32)
+        exo_raw_panel = npz["exo_panel"].astype(np.float32)
+        close_panel = npz["close_panel"].astype(np.float64)
+        is_tradable_panel = npz["is_tradable_panel"].astype(bool)
+
+    splits = stage1_walk_forward_splits(
+        calendar,
+        horizon=horizon,
+        embargo=embargo,
+        lookback=lookback,
+    )
+    fw = splits[fold_id - 1]
+    train_idx = _cap_sample_indices(fw.train_end_idx, cfg.train.get("max_train_windows"))
+    val1_idx = _cap_sample_indices(fw.val1_end_idx, cfg.train.get("max_val_windows"))
+    val2_idx = _cap_sample_indices(fw.val2_end_idx, cfg.train.get("max_val_windows"))
+    test_idx = _cap_sample_indices(fw.test_end_idx, cfg.train.get("max_test_windows"))
+
+    train_mask = np.zeros(len(calendar), dtype=bool)
+    train_last = int(train_idx.max())
+    train_mask[:train_last] = True
+    exo_names = list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS)
+    exo_scaled = RobustExoScaler().fit(exo_raw_panel, exo_names, train_mask).transform(exo_raw_panel)
+
+    datasets = [
+        SynchronizedPanelDataset(
+            calendar=calendar,
+            tickers=tickers,
+            endo_panel=endo_panel,
+            exo_panel=exo_scaled,
+            close_panel=close_panel,
+            is_tradable_panel=is_tradable_panel,
+            sample_indices=split_idx,
+            lookback=lookback,
+            horizon=horizon,
+        )
+        for split_idx in (train_idx, val1_idx, val2_idx, test_idx)
+    ]
+
+    device = _resolve_device(str(cfg.train.device))
     pin_memory = device.type == "cuda"
-    loader_kw = {
-        "batch_size": int(cfg.train.batch_size),
-        "num_workers": int(cfg.train.num_workers),
-        "pin_memory": pin_memory,
-    }
-    train_loader = make_forecast_loader(train_ds, shuffle=True, **loader_kw)
-    val_loader = make_forecast_loader(val_ds, shuffle=False, **loader_kw)
-    test_loader = make_forecast_loader(test_ds, shuffle=False, **loader_kw)
-    log.info(
-        "DataLoader num_workers=%d pin_memory=%s persistent_workers=%s",
-        train_loader.num_workers,
-        train_loader.pin_memory,
-        bool(getattr(train_loader, "persistent_workers", False)),
+    batch_size = int(cfg.train.batch_size)
+    num_workers = int(cfg.train.num_workers)
+    return (
+        make_panel_loader(datasets[0], batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[1], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[2], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[3], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
     )
 
-    model = build_model(cfg).to(device)
-    param_device = next(model.parameters()).device
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    log.info("Model parameters on %s n_params=%d", param_device, n_params)
-    n_backbone_g12: int | None = None
-    if hasattr(model, "backbone") and hasattr(model, "g12"):
-        n_bb = sum(p.numel() for p in model.backbone.parameters())
-        n_g = sum(p.numel() for p in model.g12.parameters())
-        n_backbone_g12 = n_bb + n_g
-        log.info("n_params_backbone_g12=%d (backbone=%d g12=%d)", n_backbone_g12, n_bb, n_g)
-    if device.type == "cuda" and param_device.type != "cuda":
-        raise RuntimeError(f"Model parameters on {param_device}, expected {device}")
+
+def run_stage1_training(
+    cfg: DictConfig,
+    train_loader: DataLoader,
+    val1_loader: DataLoader,
+    val2_loader: DataLoader,
+    test_loader: DataLoader,
+    *,
+    device: torch.device | None = None,
+) -> dict[str, float]:
+    """Execute full Stage 1 Train -> Val-1 selection -> Val-2/Test CQR+ACI calibration."""
+    set_seed(int(cfg.train.seed))
+    resolved_device = device if device is not None else _resolve_device(str(cfg.train.device))
+    log_torch_device(resolved_device, role="train")
+
+    quantiles = _resolve_quantiles(cfg)
+    cal_cfg = cfg.train.get("calibration", {})
+    alpha = float(cal_cfg.get("alpha", 0.10))
+    gamma = float(cal_cfg.get("gamma", 0.005))
+    window_size = int(cal_cfg.get("window_size", 250))
+
+    model = build_model(cfg).to(resolved_device)
+    text_encoder = build_text_encoder(cfg)
+    if text_encoder is not None:
+        text_encoder = text_encoder.to(resolved_device)
+    criterion = build_stage1_loss(cfg)
+
+    params: list[torch.nn.Parameter] = list(model.parameters())
+    if text_encoder is not None:
+        params.extend(text_encoder.parameters())
+    n_params = sum(p.numel() for p in params if p.requires_grad)
+    log.info("Stage 1 model=%s parameters=%d device=%s", cfg.model.name, n_params, resolved_device)
     log_cuda_memory("after model.to")
 
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        params,
         lr=float(cfg.train.lr),
         weight_decay=float(cfg.train.weight_decay),
     )
 
-    ckpt_dir = Path(cfg.paths.checkpoint_dir)
+    out_dir = Path(str(cfg.paths.output_dir))
+    ckpt_dir = Path(str(cfg.paths.checkpoint_dir))
+    out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    best_path = ckpt_dir / "best.pt"
 
-    model_train_cfg = (
-        cfg.model.get("train", {})
-        if "model" in cfg and isinstance(cfg.model.get("train"), (dict, DictConfig))
-        else {}
-    )
-    val_metric_name = str(cfg.train.get("val_metric", "mse")).lower()
-    if val_metric_name == "mse" and "val_metric" in model_train_cfg:
-        val_metric_name = str(model_train_cfg["val_metric"]).lower()
-
+    val_metric_name = str(cfg.train.get("val_metric", "wql")).lower()
     patience = int(cfg.train.get("patience", 5))
-    if patience == 5 and "patience" in model_train_cfg:
-        patience = int(model_train_cfg["patience"])
+    eval_every = max(1, int(cfg.train.get("eval_every", 1)))
+    grad_clip = float(cfg.train.get("grad_clip", 1.0))
+    best_val = float("inf")
+    patience_left = patience
 
-    is_maximize = val_metric_name in ("macro_f1", "f1", "da", "accuracy")
-    best_val = float("-inf") if is_maximize else float("inf")
-    patience_left = int(patience)
-
-    loss_cfg = cfg.model.get("loss", {})
-    lambda_c = float(loss_cfg.get("lambda_c", 0.0))
-    lambda_e = float(loss_cfg.get("lambda_e", 0.0))
-    lambda_d = float(loss_cfg.get("lambda_d", 0.0))
-    loss_kind = str(loss_cfg.get("kind", "mse"))
-    huber_delta = float(loss_cfg.get("delta", 1.0))
-    gamma_dir = float(loss_cfg.get("gamma_dir", 0.1))
-    alpha_corr = float(loss_cfg.get("alpha_corr", 0.3))
-    beta_scale = float(loss_cfg.get("beta_scale", 0.0))
-    lambda_cross = float(loss_cfg.get("lambda_cross", 1.0))
-    target_mode = str(
-        cfg.model.get("target_mode")
-        if "model" in cfg and cfg.model.get("target_mode") is not None
-        else cfg.data.get("target_mode", "level")
-    )
-
-    mlflow_enabled = bool(cfg.train.mlflow.enabled)
+    mlflow_cfg = cfg.train.get("mlflow", {})
+    mlflow_enabled = bool(mlflow_cfg.get("enabled", False))
     if mlflow_enabled:
-        mlflow.set_tracking_uri(str(cfg.train.mlflow.tracking_uri))
-        mlflow.set_experiment(str(cfg.train.mlflow.experiment_name))
+        mlflow.set_tracking_uri(str(mlflow_cfg.get("tracking_uri", "sqlite:///mlflow.db")))
+        mlflow.set_experiment(str(mlflow_cfg.get("experiment_name", "decision-forecast")))
 
-    with mlflow.start_run(run_name=str(cfg.experiment.name), nested=False) if mlflow_enabled else _nullcontext():
+    with (
+        mlflow.start_run(run_name=str(cfg.experiment.name), nested=False)
+        if mlflow_enabled
+        else _nullcontext()
+    ):
         if mlflow_enabled:
             log_cfg_params(cfg)
-            mlflow.log_param("device", str(device))
+            mlflow.log_param("device", str(resolved_device))
             mlflow.log_param("n_params", n_params)
-            mlflow.log_param("target_mode", target_mode)
-            mlflow.log_param("beta_scale", beta_scale)
-            mlflow.log_param("lambda_cross", lambda_cross)
             mlflow.log_param("val_metric", val_metric_name)
-            if val_metric_name in ("winkler_da_pareto", "pareto"):
-                mlflow.log_param("da_threshold", float(cfg.train.get("da_threshold", model_train_cfg.get("da_threshold", 0.53))))
-            mlflow.log_param("patience", patience)
-            if n_backbone_g12 is not None:
-                mlflow.log_param("n_params_backbone_g12", n_backbone_g12)
-            fusion_cfg = cfg.model.get("fusion")
-            if fusion_cfg is not None:
-                for key, value in loggable_fusion(fusion_cfg).items():
-                    mlflow.log_param(f"fusion.{key}", value)
-            if coverage:
-                mlflow.log_metrics({k: float(v) for k, v in coverage.items()})
 
         for epoch in range(1, int(cfg.train.epochs) + 1):
-            model.train()
-            epoch_loss = 0.0
-            sum_l_pred = 0.0
-            sum_l_c = 0.0
-            sum_l_e = 0.0
-            sum_l_d = 0.0
-            sum_l_scale = 0.0
-            sum_l_cross = 0.0
-            sum_l_pinball = 0.0
-            n_batches = 0
-            for batch in train_loader:
-                x, y, text, text_seq, ts = _forecast_inputs(batch, device)
-                if n_batches == 0:
-                    log.info(
-                        "First batch text L2 mean=%.4f (0 means empty/zero embeddings)",
-                        float(text.norm(dim=-1).mean()),
-                    )
-                    log.info(
-                        "First batch shapes x=%s text=%s text_seq=%s ts=%s",
-                        tuple(x.shape),
-                        tuple(text.shape),
-                        tuple(text_seq.shape),
-                        None if ts is None else tuple(ts.shape),
-                    )
-                    log_cuda_memory("first train batch")
-                optimizer.zero_grad(set_to_none=True)
-                out = _forecast_forward(model, x, text, text_seq, ts)
-                if not hasattr(model, "compute_loss"):
-                    raise NotImplementedError(f"{type(model).__name__} has no compute_loss")
-                loss, train_metrics = model.compute_loss(
-                    out,
-                    y,
-                    lambda_c=lambda_c,
-                    lambda_e=lambda_e,
-                    lambda_d=lambda_d,
-                    loss_kind=loss_kind,
-                    huber_delta=huber_delta,
-                    gamma_dir=gamma_dir,
-                    alpha_corr=alpha_corr,
-                    beta_scale=beta_scale,
-                    lambda_cross=lambda_cross,
+            train_stats = train_stage1_epoch(
+                model,
+                text_encoder,
+                train_loader,
+                optimizer,
+                criterion,
+                resolved_device,
+                grad_clip=grad_clip,
+            )
+            if epoch % eval_every != 0:
+                continue
+
+            val1_metrics = evaluate_stage1_panel(
+                model,
+                text_encoder,
+                val1_loader,
+                criterion,
+                resolved_device,
+                quantiles=quantiles,
+                alpha=alpha,
+                return_tensors=False,
+            )
+            if val_metric_name not in val1_metrics:
+                raise KeyError(
+                    f"val_metric={val_metric_name!r} missing from Val-1 metrics {sorted(val1_metrics)}"
                 )
-                loss.backward()
-                if cfg.train.grad_clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.train.grad_clip))
-                optimizer.step()
-                epoch_loss += train_metrics["loss"]
-                sum_l_pred += train_metrics["l_pred"]
-                sum_l_c += train_metrics["l_c"]
-                sum_l_e += train_metrics["l_e"]
-                sum_l_d += train_metrics["l_d"]
-                sum_l_scale += train_metrics.get("l_scale", 0.0)
-                sum_l_cross += train_metrics.get("l_cross", 0.0)
-                sum_l_pinball += train_metrics.get("l_pinball", 0.0)
-                n_batches += 1
+            current_val = float(val1_metrics[val_metric_name])
+            log.info(
+                "Epoch %d — train_loss=%.5f val1_%s=%.5f val1_crps=%.5f val1_winkler=%.5f val1_fz0=%.5f",
+                epoch,
+                train_stats["loss"],
+                val_metric_name,
+                current_val,
+                val1_metrics["crps"],
+                val1_metrics["winkler"],
+                val1_metrics["fz0"],
+            )
+            if mlflow_enabled:
+                mlflow_row = {f"train_{k}": v for k, v in train_stats.items()}
+                mlflow_row.update({f"val1_{k}": v for k, v in val1_metrics.items()})
+                mlflow.log_metrics(mlflow_row, step=epoch)
 
-            if epoch % int(cfg.train.eval_every) == 0:
-                val_metrics = evaluate(model, val_loader, device, target_mode=target_mode)
-                avg_loss = epoch_loss / max(n_batches, 1)
-                avg_lp = sum_l_pred / max(n_batches, 1)
-                avg_lc = sum_l_c / max(n_batches, 1)
-                avg_le = sum_l_e / max(n_batches, 1)
-                avg_ld = sum_l_d / max(n_batches, 1)
-                avg_lscale = sum_l_scale / max(n_batches, 1)
-                avg_lcross = sum_l_cross / max(n_batches, 1)
-                avg_lpinball = sum_l_pinball / max(n_batches, 1)
-                da_val_str = f" val_da={val_metrics['da']:.4f}" if "da" in val_metrics else ""
-                q_val_str = ""
-                if "quantile_coverage" in val_metrics:
-                    q_val_str = f" cov80={val_metrics['quantile_coverage']:.4f} sharp={val_metrics['quantile_sharpness']:.4f} winkler={val_metrics['quantile_winkler']:.4f}"
-                    if "pinball" in val_metrics:
-                        q_val_str += f" pinball={val_metrics['pinball']:.4f}"
-                log.info(
-                    "Epoch %d — train_loss=%.4f l_pred=%.4f l_scale=%.4f l_cross=%.4f l_c=%.4f l_e=%.4f l_d=%.4f "
-                    "val_mse=%.4f val_mae=%.4f%s%s",
-                    epoch,
-                    avg_loss,
-                    avg_lp,
-                    avg_lscale,
-                    avg_lcross,
-                    avg_lc,
-                    avg_le,
-                    avg_ld,
-                    val_metrics["mse"],
-                    val_metrics["mae"],
-                    da_val_str,
-                    q_val_str,
-                )
-                if mlflow_enabled:
-                    row = {
-                        "train_loss": avg_loss,
-                        "train_l_pred": avg_lp,
-                        "train_l_scale": avg_lscale,
-                        "train_l_c": avg_lc,
-                        "train_l_e": avg_le,
-                        "train_l_d": avg_ld,
-                        "val_mse": val_metrics["mse"],
-                        "val_mae": val_metrics["mae"],
-                    }
-                    if "l_cross" in train_metrics:
-                        row["train_l_cross"] = avg_lcross
-                    if "l_pinball" in train_metrics:
-                        row["train_l_pinball"] = avg_lpinball
-                    if "da" in val_metrics:
-                        row["val_da"] = val_metrics["da"]
-                    if "mae_denorm" in val_metrics:
-                        row["val_mae_denorm"] = val_metrics["mae_denorm"]
-                    if val_metric_name in ("winkler_da_pareto", "pareto"):
-                        val_winkler = float(val_metrics.get("winkler", val_metrics.get("quantile_winkler", val_metrics["mse"])))
-                        val_da = float(val_metrics.get("da", val_metrics.get("delta_da", val_metrics.get("test_da", 0.5))))
-                        da_thresh = float(cfg.train.get("da_threshold", model_train_cfg.get("da_threshold", 0.53)))
-                        row["val_winkler_da_pareto"] = val_winkler + (da_thresh - val_da) * 1.0 if val_da < da_thresh else val_winkler
-                    for k in (
-                        "delta_mse", "delta_mae", "delta_da", "test_mse_price", "test_da", "test_mae_denorm",
-                        "quantile_coverage", "quantile_sharpness", "quantile_winkler", "pinball", "quantile_pinball"
-                    ):
-                        if k in val_metrics:
-                            row[f"val_{k}"] = val_metrics[k]
-                    mlflow.log_metrics(row, step=epoch)
-                if val_metric_name in ("winkler", "quantile_winkler"):
-                    current_val = float(val_metrics.get("winkler", val_metrics.get("quantile_winkler", val_metrics["mse"])))
-                elif val_metric_name in ("winkler_da_pareto", "pareto"):
-                    val_winkler = float(val_metrics.get("winkler", val_metrics.get("quantile_winkler", val_metrics["mse"])))
-                    val_da = float(val_metrics.get("da", val_metrics.get("delta_da", val_metrics.get("test_da", 0.5))))
-                    da_threshold = float(cfg.train.get("da_threshold", model_train_cfg.get("da_threshold", 0.53)))
-                    if val_da < da_threshold:
-                        current_val = val_winkler + (da_threshold - val_da) * 1.0
-                    else:
-                        current_val = val_winkler
-                elif val_metric_name in ("pinball", "val_loss"):
-                    current_val = float(val_metrics.get("pinball", val_metrics.get("val_loss", avg_loss)))
-                elif val_metric_name in ("macro_f1", "f1"):
-                    current_val = float(val_metrics.get("macro_f1", 0.0))
-                else:  # "mse"
-                    current_val = float(val_metrics["mse"])
+            if current_val < best_val:
+                best_val = current_val
+                patience_left = patience
+                _save_stage1_checkpoint(best_path, model, text_encoder)
+            else:
+                patience_left -= 1
+                if patience_left <= 0:
+                    log.info("Early stopping at epoch %d", epoch)
+                    break
 
-                is_better = (current_val > best_val) if is_maximize else (current_val < best_val)
-                if is_better:
-                    best_val = current_val
-                    patience_left = int(patience)
-                    torch.save(model.state_dict(), ckpt_dir / "best.pt")
-                    log.info("Best checkpoint updated by %s: %.6f at epoch %d", val_metric_name, current_val, epoch)
-                else:
-                    patience_left -= 1
-                    if patience_left <= 0:
-                        log.info("Early stopping at epoch %d", epoch)
-                        break
-
-        best_path = ckpt_dir / "best.pt"
         if best_path.exists():
-            model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
+            _load_stage1_checkpoint(best_path, model, text_encoder, resolved_device)
 
-        test_metrics, test_preds, test_targets = evaluate(
-            model, test_loader, device, target_mode=target_mode, return_tensors=True
+        val1_final = evaluate_stage1_panel(
+            model,
+            text_encoder,
+            val1_loader,
+            criterion,
+            resolved_device,
+            quantiles=quantiles,
+            alpha=alpha,
+            return_tensors=False,
+        )
+        _, val2_tensors = evaluate_stage1_panel(
+            model,
+            text_encoder,
+            val2_loader,
+            criterion,
+            resolved_device,
+            quantiles=quantiles,
+            alpha=alpha,
+            return_tensors=True,
+        )
+        test_raw_metrics, test_tensors = evaluate_stage1_panel(
+            model,
+            text_encoder,
+            test_loader,
+            criterion,
+            resolved_device,
+            quantiles=quantiles,
+            alpha=alpha,
+            return_tensors=True,
+        )
+
+        cal_res, cal_metrics = _calibrate_and_score_test(
+            val2_tensors,
+            test_tensors,
+            quantiles=quantiles,
+            alpha=alpha,
+            gamma=gamma,
+            window_size=window_size,
+        )
+
+        torch.save(
+            {
+                "preds": test_tensors["preds"],
+                "targets": test_tensors["targets"],
+                "valid_mask": test_tensors["valid_mask"],
+            },
+            out_dir / "test_predictions.pt",
         )
         torch.save(
-            {"preds": test_preds, "targets": test_targets},
-            Path(cfg.paths.output_dir) / "test_predictions.pt",
+            {
+                "quantiles_cal": torch.from_numpy(cal_res.quantiles_cal)
+                if cal_res.quantiles_cal is not None
+                else None,
+                "lower_cal": torch.from_numpy(cal_res.lower_cal),
+                "upper_cal": torch.from_numpy(cal_res.upper_cal),
+                "es_cal": torch.from_numpy(cal_res.es_cal) if cal_res.es_cal is not None else None,
+            },
+            out_dir / "calibrated_predictions.pt",
         )
-        if test_preds.dim() == 3 and test_preds.shape[-1] == 3:
-            from src.evaluation.conformal import apply_adaptive_conformal_inference
 
-            aci_res = apply_adaptive_conformal_inference(
-                test_preds, test_targets, alpha=0.20, gamma=0.005
-            )
-            log.info(
-                "Test ACI Conformal (gamma=0.005) — cov80=%.4f sharp=%.4f winkler=%.4f",
-                aci_res["coverage"],
-                aci_res["sharpness"],
-                aci_res["winkler"],
-            )
-            test_metrics["aci_coverage"] = aci_res["coverage"]
-            test_metrics["aci_sharpness"] = aci_res["sharpness"]
-            test_metrics["aci_winkler"] = aci_res["winkler"]
-            torch.save(
-                aci_res["calibrated_preds"],
-                Path(cfg.paths.output_dir) / "calibrated_predictions.pt",
-            )
-
-        naive_metrics: dict[str, float] = {}
-        if "quantile_coverage" in test_metrics or val_metric_name in ("winkler", "pinball", "winkler_da_pareto", "pareto"):
-            naive_metrics = compute_naive_historical_corridor_metrics(test_ds, horizon=int(cfg.data.horizon))
-            if "naive_winkler" in naive_metrics:
-                log.info(
-                    "Naive Historical Corridor (Baseline) — cov80=%.4f sharp=%.4f winkler=%.4f",
-                    naive_metrics["naive_coverage"],
-                    naive_metrics["naive_sharpness"],
-                    naive_metrics["naive_winkler"],
-                )
-
-        da_test_str = f" da={test_metrics['da']:.4f}" if "da" in test_metrics else ""
-        delta_str = ""
-        if "delta_mse" in test_metrics:
-            delta_str = f" delta_mse={test_metrics['delta_mse']:.6f} delta_da={test_metrics['delta_da']:.4f} mse_price={test_metrics.get('test_mse_price', 0.0):.4f}"
-        q_test_str = ""
-        if "quantile_coverage" in test_metrics:
-            q_test_str = f" cov80={test_metrics['quantile_coverage']:.4f} sharp={test_metrics['quantile_sharpness']:.4f} winkler={test_metrics['quantile_winkler']:.4f}"
-            log.info(
-                "Test Distributional — cov80=%.4f sharp=%.4f winkler=%.4f (Naive Baseline: cov80=%.4f sharp=%.4f winkler=%.4f)",
-                test_metrics["quantile_coverage"],
-                test_metrics["quantile_sharpness"],
-                test_metrics["quantile_winkler"],
-                naive_metrics.get("naive_coverage", 0.0),
-                naive_metrics.get("naive_sharpness", 0.0),
-                naive_metrics.get("naive_winkler", 0.0),
-            )
-            log.info(
-                "Test Median Point — mse=%.4f mae=%.4f%s mae_denorm=%s%s",
-                test_metrics["mse"],
-                test_metrics["mae"],
-                da_test_str,
-                f"{test_metrics['mae_denorm']:.4f}" if "mae_denorm" in test_metrics else "n/a",
-                delta_str,
-            )
-        else:
-            log.info(
-                "Test — mse=%.4f mae=%.4f%s mae_denorm=%s%s",
-                test_metrics["mse"],
-                test_metrics["mae"],
-                da_test_str,
-                f"{test_metrics['mae_denorm']:.4f}" if "mae_denorm" in test_metrics else "n/a",
-                delta_str,
-            )
-        log.info(
-            "METRICS_ROW model=%s horizon=%s mse=%.4f mae=%.4f%s mae_denorm=%s%s%s",
-            cfg.model.name,
-            cfg.data.horizon,
-            test_metrics["mse"],
-            test_metrics["mae"],
-            da_test_str,
-            f"{test_metrics['mae_denorm']:.4f}" if "mae_denorm" in test_metrics else "n/a",
-            delta_str,
-            q_test_str,
-        )
-        log.info(
-            "H1_ROW model=%s horizon=%s mse=%.4f mae=%.4f%s",
-            cfg.model.name,
-            cfg.data.horizon,
-            test_metrics["mse"],
-            test_metrics["mae"],
-            da_test_str,
-        )
-        metrics_path = Path(cfg.paths.output_dir) / "metrics.json"
-        metrics_dict = {
+        combined: dict[str, float] = {
+            **{f"val1_{k}": float(v) for k, v in val1_final.items()},
+            **{f"test_raw_{k}": float(v) for k, v in test_raw_metrics.items()},
+            **cal_metrics,
+        }
+        metrics_path = out_dir / "metrics.json"
+        metrics_payload: dict[str, Any] = {
             "model": str(cfg.model.name),
+            "variant": str(cfg.model.get("variant", cfg.model.name)),
             "horizon": int(cfg.data.horizon),
             "seed": int(cfg.train.seed),
             "val_metric": val_metric_name,
-            "normalize": str(cfg.data.get("normalize")),
-            "target_mode": target_mode,
-            "mse": test_metrics["mse"],
-            "mae": test_metrics["mae"],
-            "mae_denorm": test_metrics.get("mae_denorm"),
+            **combined,
         }
-        if "da" in test_metrics:
-            metrics_dict["da"] = test_metrics["da"]
-        for k in (
-            "delta_mse", "delta_mae", "delta_da", "test_mse_price", "test_da", "test_mae_denorm",
-            "quantile_coverage", "quantile_sharpness", "quantile_winkler",
-            "aci_coverage", "aci_sharpness", "aci_winkler",
-        ):
-            if k in test_metrics:
-                metrics_dict[k] = test_metrics[k]
-        for k in ("naive_coverage", "naive_sharpness", "naive_winkler"):
-            if k in naive_metrics:
-                metrics_dict[k] = naive_metrics[k]
-        metrics_path.write_text(
-            json.dumps(metrics_dict, indent=2),
-            encoding="utf-8",
-        )
+        metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+        OmegaConf.save(cfg, out_dir / "config_resolved.yaml")
+
         if mlflow_enabled:
-            test_log = {"test_mse": test_metrics["mse"], "test_mae": test_metrics["mae"]}
-            if "da" in test_metrics:
-                test_log["test_da"] = test_metrics["da"]
-            if "mae_denorm" in test_metrics:
-                test_log["test_mae_denorm"] = test_metrics["mae_denorm"]
-            for k in (
-                "delta_mse", "delta_mae", "delta_da", "test_mse_price", "test_da", "test_mae_denorm",
-                "quantile_coverage", "quantile_sharpness", "quantile_winkler",
-                "aci_coverage", "aci_sharpness", "aci_winkler",
-            ):
-                if k in test_metrics:
-                    test_log[k] = test_metrics[k]
-            for k in ("naive_coverage", "naive_sharpness", "naive_winkler"):
-                if k in naive_metrics:
-                    test_log[f"test_{k}"] = naive_metrics[k]
-            mlflow.log_metrics(test_log)
+            mlflow.log_metrics(combined)
             mlflow.log_artifact(str(metrics_path))
 
-        OmegaConf.save(cfg, Path(cfg.paths.output_dir) / "config_resolved.yaml")
-        return test_metrics
+        return combined
+
+
+def run_training(cfg: DictConfig) -> dict[str, float]:
+    """Build Stage 1 panel loaders from config and run full Stage 1 training."""
+    train_loader, val1_loader, val2_loader, test_loader = build_stage1_panel_loaders(cfg)
+    return run_stage1_training(cfg, train_loader, val1_loader, val2_loader, test_loader)
 
 
 class _nullcontext:
-    def __enter__(self):
+    def __enter__(self) -> None:
         return None
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: object) -> Literal[False]:
         return False
 
 
@@ -552,7 +1011,7 @@ def main(cfg: DictConfig) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s — %(message)s",
     )
-    log.info("Resolved experiment: %s", cfg.experiment.name)
+    log.info("Resolved Stage 1 experiment: %s", cfg.experiment.name)
     run_training(cfg)
 
 
