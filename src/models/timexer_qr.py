@@ -1,0 +1,329 @@
+"""Stage 1 TimeXer-QR: Direct Multi-Horizon Quantile Forecaster for M0/M1/M3 modes.
+
+Grounded in:
+- [models/TSmodels/TimeXer.pdf | page 4-6 | Eq. (2)-(8) & Fig. 2]
+- [models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | page 5 | Eq. (2.1)-(2.2)]
+- [Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3]
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import Literal
+
+import torch
+from torch import nn
+
+from src.models.quantile_losses import STAGE1_QUANTILES
+
+
+def _sinusoidal_pos_encoding(length: int, d_model: int) -> torch.Tensor:
+    pe = torch.zeros(length, d_model, dtype=torch.float32)
+    position = torch.arange(0, length, dtype=torch.float32).unsqueeze(1)
+    div_term = torch.exp(
+        torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / d_model)
+    )
+    pe[:, 0::2] = torch.sin(position * div_term)
+    pe[:, 1::2] = torch.cos(position * div_term[: pe[:, 1::2].size(-1)])
+    return pe.unsqueeze(0)  # [1, N_p, D]
+
+
+class _TimeXerEncoderBlock(nn.Module):
+    """Self-attention on [E_patch; g], variate-to-global cross-attention on g, and FFN."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        dropout: float,
+        use_cross_attn: bool,
+    ) -> None:
+        super().__init__()
+        self.self_attn = nn.MultiheadAttention(
+            d_model, n_heads, dropout=dropout, batch_first=True
+        )
+        self.norm1 = nn.LayerNorm(d_model)
+        self.cross_attn = (
+            nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+            if use_cross_attn
+            else None
+        )
+        self.norm2 = nn.LayerNorm(d_model) if use_cross_attn else None
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_ff, d_model),
+            nn.Dropout(dropout),
+        )
+        self.norm3 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        patches: torch.Tensor,
+        g: torch.Tensor,
+        v_exo: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # [TimeXer.pdf | p. 5 | Eq. (5)] Self-attention over [P; G]
+        tokens = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
+        sa_out, _ = self.self_attn(tokens, tokens, tokens, need_weights=False)
+        tokens = self.norm1(tokens + self.dropout(sa_out))
+        patches, g = tokens[:, :-1, :], tokens[:, -1:, :]
+
+        # [TimeXer.pdf | p. 5 | Eq. (6)] Variate-to-Global cross-attention updates ONLY g
+        if self.cross_attn is not None and self.norm2 is not None and v_exo is not None:
+            ca_out, _ = self.cross_attn(g, v_exo, v_exo, need_weights=False)
+            g = self.norm2(g + self.dropout(ca_out))
+
+        # [TimeXer.pdf | p. 6 | Eq. (7)] Feed-forward block on patches and g
+        y = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
+        y = self.norm3(y + self.ffn(y))
+        return y[:, :-1, :], y[:, -1:, :]
+
+
+class TimeXerQR(nn.Module):
+    """Stage 1 TimeXer-QR supporting endogenous-only (M0), numeric-exo (M1), and multimodal (M3)."""
+
+    pos_emb: torch.Tensor
+    _h_steps: torch.Tensor
+    _sqrt_h_steps: torch.Tensor
+
+    def __init__(
+        self,
+        seq_len: int = 96,
+        horizon: int = 10,
+        d_endo: int = 3,
+        d_exo: int = 19,
+        d_text: int = 17,
+        mode: Literal["M0", "M1", "M3"] = "M3",
+        patch_len: int = 16,
+        patch_stride: int = 8,
+        d_model: int = 64,
+        n_heads: int = 4,
+        e_layers: int = 2,
+        d_ff: int = 256,
+        dropout: float = 0.1,
+        quantiles: Sequence[float] = STAGE1_QUANTILES,
+    ) -> None:
+        super().__init__()
+        if mode not in ("M0", "M1", "M3"):
+            raise ValueError(f"Unsupported mode {mode!r}; expected 'M0', 'M1', or 'M3'")
+        if patch_len <= 0 or patch_stride <= 0 or seq_len < patch_len:
+            raise ValueError(
+                f"Invalid patching params: seq_len={seq_len}, patch_len={patch_len}, "
+                f"patch_stride={patch_stride}"
+            )
+        if horizon < 1 or d_endo < 1 or d_model < 1 or e_layers < 1 or d_ff < 1:
+            raise ValueError("horizon, d_endo, d_model, e_layers, and d_ff must be >= 1")
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+
+        self.seq_len = int(seq_len)
+        self.horizon = int(horizon)
+        self.d_endo = int(d_endo)
+        self.d_exo = int(d_exo)
+        self.d_text = int(d_text)
+        self.mode = mode
+        self.patch_len = int(patch_len)
+        self.patch_stride = int(patch_stride)
+        self.d_model = int(d_model)
+        self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 1
+        self.quantiles = tuple(float(q) for q in quantiles)
+        self.n_quantiles = len(self.quantiles)
+        if self.n_quantiles < 1:
+            raise ValueError("quantiles must be non-empty")
+
+        # [TimeXer.pdf | p. 4 | Eq. (2)] Endogenous patch embedding + learnable global token
+        self.patch_proj = nn.Linear(self.d_endo * self.patch_len, self.d_model)
+        self.register_buffer(
+            "pos_emb", _sinusoidal_pos_encoding(self.n_patches, self.d_model), persistent=False
+        )
+        self.global_token = nn.Parameter(torch.randn(1, 1, self.d_model) * 0.02)
+        self.embed_dropout = nn.Dropout(dropout)
+
+        # [TimeXer.pdf | p. 4 | Eq. (3)] Variate-level exogenous embedding (Linear: L -> D)
+        use_cross = self.mode in ("M1", "M3")
+        if use_cross:
+            if self.d_exo < 1:
+                raise ValueError(f"d_exo must be >= 1 for mode={self.mode}, got {self.d_exo}")
+            self.exo_embed: nn.Linear | None = nn.Linear(self.seq_len, self.d_model)
+        else:
+            self.exo_embed = None
+
+        if self.mode == "M3":
+            if self.d_text < 1:
+                raise ValueError(f"d_text must be >= 1 for mode='M3', got {self.d_text}")
+            self.text_embed: nn.Linear | None = nn.Linear(self.seq_len, self.d_model)
+        else:
+            self.text_embed = None
+
+        self.layers = nn.ModuleList(
+            [
+                _TimeXerEncoderBlock(
+                    d_model=self.d_model,
+                    n_heads=n_heads,
+                    d_ff=d_ff,
+                    dropout=dropout,
+                    use_cross_attn=use_cross,
+                )
+                for _ in range(e_layers)
+            ]
+        )
+
+        # [TimeXer.pdf | p. 6 | Eq. (8)] Linear direct multi-horizon quantile projection [N_p + 1, D] -> [H, Q]
+        self.head = nn.Linear((self.n_patches + 1) * self.d_model, self.horizon * self.n_quantiles)
+
+        h_steps = torch.arange(1, self.horizon + 1, dtype=torch.float32)
+        self.register_buffer("_h_steps", h_steps.view(1, self.horizon, 1), persistent=False)
+        self.register_buffer(
+            "_sqrt_h_steps", h_steps.sqrt().view(1, self.horizon, 1), persistent=False
+        )
+
+    def _encode_exogenous(
+        self,
+        bsz: int,
+        x_exo: torch.Tensor | None,
+        x_text: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if self.mode == "M0":
+            return None
+
+        if x_exo is None:
+            raise ValueError(f"x_exo is required when mode={self.mode!r}")
+        assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
+            f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
+        )
+        assert self.exo_embed is not None
+        v_num = self.exo_embed(x_exo.transpose(1, 2))  # [B, d_exo, D]
+
+        if self.mode == "M1":
+            return self.embed_dropout(v_num)
+
+        if x_text is None:
+            raise ValueError("x_text is required when mode='M3'")
+        assert x_text.shape == (bsz, self.seq_len, self.d_text), (
+            f"Expected x_text shape {(bsz, self.seq_len, self.d_text)}, got {tuple(x_text.shape)}"
+        )
+        assert self.text_embed is not None
+        v_txt = self.text_embed(x_text.transpose(1, 2))  # [B, d_text, D]
+        return self.embed_dropout(torch.cat([v_num, v_txt], dim=1))  # [B, d_exo + d_text, D]
+
+    def forward(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        x_text: torch.Tensor | None = None,
+        revin_mu: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
+        assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
+        bsz, seq_len, d_endo = x_endo.shape
+        assert seq_len == self.seq_len and d_endo == self.d_endo, (
+            f"Expected x_endo [B, {self.seq_len}, {self.d_endo}], got {tuple(x_endo.shape)}"
+        )
+
+        patches = x_endo.unfold(
+            dimension=1, size=self.patch_len, step=self.patch_stride
+        )  # [B, N_p, d_endo, P]
+        patches_flat = patches.reshape(bsz, self.n_patches, self.d_endo * self.patch_len)
+        pos_emb = self.pos_emb.to(device=x_endo.device, dtype=x_endo.dtype)
+        patch_emb = self.embed_dropout(self.patch_proj(patches_flat) + pos_emb)  # [B, N_p, D]
+        g = self.global_token.expand(bsz, 1, self.d_model).to(dtype=x_endo.dtype)  # [B, 1, D]
+
+        v_exo = self._encode_exogenous(bsz, x_exo, x_text)
+        for layer in self.layers:
+            patch_emb, g = layer(patch_emb, g, v_exo)
+
+        enc_tokens = torch.cat([patch_emb, g], dim=1)  # [B, N_p + 1, D]
+        flat_repr = enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
+        q_tilde = self.head(flat_repr).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
+
+        if (revin_mu is None) != (revin_sigma is None):
+            raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
+        if revin_mu is not None and revin_sigma is not None:
+            assert revin_mu.shape == (bsz,), (
+                f"Expected revin_mu shape ({bsz},), got {tuple(revin_mu.shape)}"
+            )
+            assert revin_sigma.shape == (bsz,), (
+                f"Expected revin_sigma shape ({bsz},), got {tuple(revin_sigma.shape)}"
+            )
+            # [Драфт_отчета_v6 | Sec 3.3] Diffusion denormalization: h*mu + sqrt(h)*sigma*q_tilde
+            mu = revin_mu.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
+            sigma = revin_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
+            h_steps = self._h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
+            sqrt_h = self._sqrt_h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
+            q_hat = h_steps * mu + sqrt_h * sigma * q_tilde  # [B, H, Q]
+        else:
+            q_hat = q_tilde
+
+        # [Chernozhukov_2010 | p. 5 | Eq. (2.1)-(2.2)] Sort strictly in eval() so lambda_cross keeps gradients
+        if not self.training:
+            q_hat = torch.sort(q_hat, dim=-1).values
+
+        assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
+        return q_hat
+
+    def forward_panel(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        x_text: torch.Tensor | None = None,
+        revin_mu: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Panel wrapper for [B_dates, N, L, d_endo] -> [B_dates, N, H, Q]."""
+        assert x_endo.ndim == 4, (
+            f"Expected x_endo [B_dates, N, L, d_endo], got {tuple(x_endo.shape)}"
+        )
+        b_dates, n_assets, seq_len, d_endo = x_endo.shape
+        flat_b = b_dates * n_assets
+
+        x_endo_flat = x_endo.reshape(flat_b, seq_len, d_endo)
+        if x_exo is not None:
+            assert x_exo.ndim == 4 and x_exo.shape[:2] == (b_dates, n_assets), (
+                f"Expected x_exo [B_dates, N, L, d_exo], got {tuple(x_exo.shape)}"
+            )
+            x_exo_flat: torch.Tensor | None = x_exo.reshape(flat_b, x_exo.size(2), x_exo.size(3))
+        else:
+            x_exo_flat = None
+
+        if x_text is not None:
+            assert x_text.ndim == 4 and x_text.shape[:2] == (b_dates, n_assets), (
+                f"Expected x_text [B_dates, N, L, d_text], got {tuple(x_text.shape)}"
+            )
+            x_text_flat: torch.Tensor | None = x_text.reshape(
+                flat_b, x_text.size(2), x_text.size(3)
+            )
+        else:
+            x_text_flat = None
+
+        if revin_mu is not None:
+            assert revin_mu.shape == (b_dates, n_assets), (
+                f"Expected revin_mu {(b_dates, n_assets)}, got {tuple(revin_mu.shape)}"
+            )
+            mu_flat: torch.Tensor | None = revin_mu.reshape(flat_b)
+        else:
+            mu_flat = None
+
+        if revin_sigma is not None:
+            assert revin_sigma.shape == (b_dates, n_assets), (
+                f"Expected revin_sigma {(b_dates, n_assets)}, got {tuple(revin_sigma.shape)}"
+            )
+            sigma_flat: torch.Tensor | None = revin_sigma.reshape(flat_b)
+        else:
+            sigma_flat = None
+
+        out_flat = self.forward(
+            x_endo_flat,
+            x_exo=x_exo_flat,
+            x_text=x_text_flat,
+            revin_mu=mu_flat,
+            revin_sigma=sigma_flat,
+        )
+        out = out_flat.reshape(b_dates, n_assets, self.horizon, self.n_quantiles)
+        assert out.shape == (b_dates, n_assets, self.horizon, self.n_quantiles)
+        return out
