@@ -88,7 +88,7 @@ def test_held_out_rows_do_not_move_centroids_or_mu() -> None:
     embeddings = rng.normal(size=(16, 8))
     probs = _dirichlet(16, seed=2)
     mask = np.arange(16) < 10
-    kwargs = dict(train_mask=mask, n_prototypes=3, n_init=2, seed=4)
+    kwargs = {"train_mask": mask, "n_prototypes": 3, "n_init": 2, "seed": 4}
     original = fit_compact_state(embeddings, probs, **kwargs)
     edited = embeddings.copy()
     edited[10:] += 7.0
@@ -147,8 +147,8 @@ def test_daily_series_uses_next_session_binding_and_decay() -> None:
     )
     article_embeddings = train_embeddings[:2]
     article_probs = train_probs[:2]
-    # Sunday noon binds to Monday; Tuesday noon binds to Wednesday.
-    article_dates = np.array(["2021-01-03T12:00:00", "2021-01-05T12:00:00"], dtype="datetime64[ns]")
+    # Sun 17:00 EST (22:00 UTC) binds to Mon; Tue 16:30 EST (21:30 UTC) binds to Wed.
+    article_dates = np.array(["2021-01-03T22:00:00", "2021-01-05T21:30:00"], dtype="datetime64[ns]")
     series, has_news = build_compact_daily_series(
         dates,
         article_dates,
