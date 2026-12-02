@@ -1,7 +1,7 @@
 # Project State — DecisionForecast
 
 **Updated:** 2026-12-02  
-**Scope:** Multimodal distributional financial forecasting (Stage 1: `L=96`, `P=16`, `S=8`, `H=10`, `Q=15`, `N=61` NYSE tickers — cache/train/OOS-eval ready; Stage 2: conformal portfolio SOCP + LoRA, Sprint 4) on FNSPID (`uv`, Python >= 3.11, PyTorch, Hydra, MLflow).  
+**Scope:** Multimodal distributional financial forecasting (Stage 1: `L=96`, `P=16`, `S=8`, `H=10`, `Q=15`, `N=61` NYSE tickers — core/cache/OOS-eval ready, full ablations & econometric CLI in Sprint 4; Stage 2: conformal portfolio SOCP + LoRA, Sprint 5 after full Stage 1 completion) on FNSPID (`uv`, Python >= 3.11, PyTorch, Hydra, MLflow).  
 **Active ADRs:** `docs/adr/ADR-000-pipeline-setup.md`, `docs/adr/ADR-002-stage1-core-and-legacy-cleanup.md`, `docs/adr/ADR-003-stage1-calibration-scoring-baselines-wiring.md`, `docs/adr/ADR-004-stage1-cache-oos-eval-and-summary-envelope.md`
 
 ## 1. Infrastructure & Tooling Status
@@ -30,5 +30,6 @@
 - No full training locally; all verification runs on synthetic 1-batch/tmp inputs via `uv run`.
 
 ## 4. Backlog (Sprint 4+)
-- [ ] **Remote GPU Execution (Stage 1 Matrix):** Build FNSPID + `FinBERT` caches (`scripts/prepare_stage1_cache.py`), run `TimeXer-QR` (`M0`/`M1`/`M3`) + baselines via `/experiment-orchestrator`, stitch OOS `2021–2023` via `scripts/run_stage1_oos_eval.py`, and aggregate via `scripts/compare_runs.py`.
-- [ ] **Sprint 4 — Stage 2 Conformal Portfolio SOCP & LoRA:** Differentiable `SOCP` portfolio layer, Trajectory Funnel, `LoRA` adapters ($r \in \{0, 2, 4, 8\}$) on `Val-2`, Stage 2 baselines (`Strong Markowitz`, `Kato CPPS`, `Bonferroni Box CRO`, `Conformal Kelly`, `Jia & Han PGD-ACI`), and fixed-calendar portfolio backtest.
+- [ ] **Sprint 4 — Stage 1 Completion & Multimodal Throughput Optimization:** Econometric baselines CLI runner (`QR-Ridge`, `GJR-GARCH Skew-t`, `CAViaR-AS`), missing Stage 1 4-axis ablations (`M2`, `T1`, `N1`, `N2`, `D1`, `C1`), `bag_embs` memory/throughput optimization (eliminate ~4.6 GB/batch `/dev/shm` bottleneck found in Runpod `ITERATION EXP`), and resume-safe Stage 1 matrix driver.
+- [ ] **Remote GPU Execution (Full Stage 1 Matrix via `/experiment-orchestrator`):** Run all Table 5.1 models and Table 5.2 ablations across folds `1–3` and 5 seeds (`42, 123, 456, 789, 2024`), run stitched OOS `2021–2023` audit (`scripts/run_stage1_oos_eval.py`), and aggregate via `scripts/compare_runs.py`.
+- [ ] **Sprint 5 — Stage 2 Conformal Portfolio SOCP & LoRA (gated on Stage 1 completion):** `Cal-0..Cal-5`, `Port-0..Port-5`, Trajectory Funnel, differentiable `SOCP` portfolio layer, `LoRA` adapters ($r \in \{0, 2, 4, 8\}$) on `Val-2`, Stage 2 baselines (`Strong Markowitz`, `Kato CPPS`, `Bonferroni Box CRO`, `Conformal Kelly`, `Jia & Han PGD-ACI`), and fixed-calendar portfolio backtest.
