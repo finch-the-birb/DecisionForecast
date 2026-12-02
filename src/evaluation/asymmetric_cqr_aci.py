@@ -18,6 +18,10 @@ import numpy as np
 
 from src.models.quantile_losses import STAGE1_QUANTILES
 
+CALIBRATION_MODES: frozenset[str] = frozenset(
+    {"raw", "static_split_cqr", "asymmetric_cqr_aci"}
+)
+
 
 @dataclass(frozen=True)
 class AsymmetricCQRACIResult:
@@ -364,6 +368,285 @@ def calibrate_series_asymmetric_cqr_aci(
     )
 
 
+def _validate_test_panel_inputs(
+    q_test: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    quantiles: Sequence[float],
+    alpha: float,
+    valid_test: np.ndarray | None,
+    valid_test_name: str = "valid_test",
+) -> tuple[tuple[float, ...], int, int, np.ndarray, np.ndarray, np.ndarray]:
+    taus = _validate_quantiles(quantiles)
+    n_q = len(taus)
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
+    idx_low = _find_quantile_index(taus, alpha / 2.0)
+    idx_high = _find_quantile_index(taus, 1.0 - alpha / 2.0)
+
+    q_test_arr = np.asarray(q_test, dtype=np.float64)
+    y_test_arr = np.asarray(y_test, dtype=np.float64)
+    if q_test_arr.ndim != 4:
+        raise ValueError(f"q_test must be 4D [T, N, H, Q], got {q_test_arr.shape}")
+    if y_test_arr.ndim != 3:
+        raise ValueError(f"y_test must be 3D [T, N, H], got {y_test_arr.shape}")
+
+    t_test, n_tickers, n_horizons, q_dim_test = q_test_arr.shape
+    if q_dim_test != n_q:
+        raise ValueError(f"Expected Q={n_q} quantiles, got {q_dim_test}")
+    if y_test_arr.shape != (t_test, n_tickers, n_horizons):
+        raise ValueError(
+            f"Expected y_test shape {(t_test, n_tickers, n_horizons)}, got {y_test_arr.shape}"
+        )
+
+    if valid_test is None:
+        v_test = np.ones((t_test, n_tickers), dtype=bool)
+    else:
+        v_test = np.asarray(valid_test, dtype=bool)
+        if v_test.shape != (t_test, n_tickers):
+            raise ValueError(
+                f"{valid_test_name} must have shape {(t_test, n_tickers)}, got {v_test.shape}"
+            )
+
+    return taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test
+
+
+def _validate_cal_panel_inputs(
+    q_cal: np.ndarray,
+    y_cal: np.ndarray,
+    *,
+    n_tickers: int,
+    n_horizons: int,
+    n_q: int,
+    valid_cal: np.ndarray | None,
+    valid_cal_name: str = "valid_cal",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    q_cal_arr = np.asarray(q_cal, dtype=np.float64)
+    y_cal_arr = np.asarray(y_cal, dtype=np.float64)
+    if q_cal_arr.ndim != 4:
+        raise ValueError(f"q_cal must be 4D [T, N, H, Q], got {q_cal_arr.shape}")
+    if y_cal_arr.ndim != 3:
+        raise ValueError(f"y_cal must be 3D [T, N, H], got {y_cal_arr.shape}")
+
+    t_cal, n_tickers_c, n_horizons_c, q_dim_cal = q_cal_arr.shape
+    if (n_tickers_c, n_horizons_c, q_dim_cal) != (n_tickers, n_horizons, n_q):
+        raise ValueError(
+            f"Mismatched panel shapes: q_cal {q_cal_arr.shape} vs expected (*, {n_tickers}, {n_horizons}, {n_q})"
+        )
+    if y_cal_arr.shape != (t_cal, n_tickers, n_horizons):
+        raise ValueError(
+            f"Expected y_cal shape {(t_cal, n_tickers, n_horizons)}, got {y_cal_arr.shape}"
+        )
+
+    if valid_cal is None:
+        v_cal = np.ones((t_cal, n_tickers), dtype=bool)
+    else:
+        v_cal = np.asarray(valid_cal, dtype=bool)
+        if v_cal.shape != (t_cal, n_tickers):
+            raise ValueError(
+                f"{valid_cal_name} must have shape {(t_cal, n_tickers)}, got {v_cal.shape}"
+            )
+
+    return q_cal_arr, y_cal_arr, v_cal
+
+
+def _finalize_panel_result(
+    *,
+    q_test_arr: np.ndarray,
+    y_test_arr: np.ndarray,
+    v_test: np.ndarray,
+    taus: tuple[float, ...],
+    idx_low: int,
+    idx_high: int,
+    alpha: float,
+    gamma: float,
+    lower_cal: np.ndarray,
+    upper_cal: np.ndarray,
+    eta_left: np.ndarray,
+    eta_right: np.ndarray,
+    alpha_left_traj: np.ndarray,
+    alpha_right_traj: np.ndarray,
+    es_raw_panel: np.ndarray,
+    es_cal: np.ndarray,
+) -> AsymmetricCQRACIResult:
+    t_test, n_tickers, n_horizons, _ = q_test_arr.shape
+
+    quantiles_cal = q_test_arr.copy()  # [T_test, N, H, Q]
+    tau_arr = np.asarray(taus, dtype=np.float64)
+    left_tail_mask = tau_arr <= (alpha / 2.0 + 1e-9)
+    right_tail_mask = tau_arr >= (1.0 - alpha / 2.0 - 1e-9)
+    quantiles_cal[..., left_tail_mask] -= eta_left[..., None]
+    quantiles_cal[..., right_tail_mask] += eta_right[..., None]
+
+    valid_3d = np.broadcast_to(v_test[:, :, None], (t_test, n_tickers, n_horizons))
+    summary = _compute_summary(
+        q_low=q_test_arr[..., idx_low],
+        q_high=q_test_arr[..., idx_high],
+        y_true=y_test_arr,
+        lower_cal=lower_cal,
+        upper_cal=upper_cal,
+        eta_left=eta_left,
+        eta_right=eta_right,
+        alpha_left_traj=alpha_left_traj,
+        alpha_right_traj=alpha_right_traj,
+        valid_mask=valid_3d,
+        alpha=alpha,
+        gamma=gamma,
+        es_raw=es_raw_panel,
+        es_cal=es_cal,
+        extra={"n_tickers": float(n_tickers), "n_horizons": float(n_horizons)},
+    )
+
+    return AsymmetricCQRACIResult(
+        lower_cal=lower_cal,
+        upper_cal=upper_cal,
+        eta_left=eta_left,
+        eta_right=eta_right,
+        alpha_left_traj=alpha_left_traj,
+        alpha_right_traj=alpha_right_traj,
+        es_cal=es_cal,
+        quantiles_cal=quantiles_cal,
+        summary=summary,
+    )
+
+
+def calibrate_panel_raw_passthrough(
+    test_preds: np.ndarray,
+    test_targets: np.ndarray,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    test_valid_mask: np.ndarray | None = None,
+) -> AsymmetricCQRACIResult:
+    """Axis 4 C0 (Cal-0 Raw QR): zero conformal shift in the AsymmetricCQRACIResult contract."""
+    taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
+        test_preds,
+        test_targets,
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_test=test_valid_mask,
+        valid_test_name="test_valid_mask",
+    )
+    t_test, n_tickers, n_horizons, _ = q_test_arr.shape
+    es_raw_panel = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0)
+
+    lower_cal = q_test_arr[..., idx_low].copy()
+    upper_cal = q_test_arr[..., idx_high].copy()
+    eta_left = np.zeros((t_test, n_tickers, n_horizons), dtype=np.float64)
+    eta_right = np.zeros((t_test, n_tickers, n_horizons), dtype=np.float64)
+    alpha_tail = 0.5 * float(alpha)
+    alpha_left_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
+    alpha_right_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
+    es_cal = es_raw_panel.copy()
+
+    return _finalize_panel_result(
+        q_test_arr=q_test_arr,
+        y_test_arr=y_test_arr,
+        v_test=v_test,
+        taus=taus,
+        idx_low=idx_low,
+        idx_high=idx_high,
+        alpha=alpha,
+        gamma=0.0,
+        lower_cal=lower_cal,
+        upper_cal=upper_cal,
+        eta_left=eta_left,
+        eta_right=eta_right,
+        alpha_left_traj=alpha_left_traj,
+        alpha_right_traj=alpha_right_traj,
+        es_raw_panel=es_raw_panel,
+        es_cal=es_cal,
+    )
+
+
+def calibrate_panel_static_split_cqr(
+    val_preds: np.ndarray,
+    val_targets: np.ndarray,
+    test_preds: np.ndarray,
+    test_targets: np.ndarray,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    val_valid_mask: np.ndarray | None = None,
+    test_valid_mask: np.ndarray | None = None,
+) -> AsymmetricCQRACIResult:
+    """Axis 4 C1 (Cal-1 Static Split-CQR, Romano et al. 2019 Eq. 9-11).
+
+    Fits static left/right conformal adjustments once on Val-2 per ticker ``k`` and horizon ``h``
+    independently (zero cross-ticker pooling, zero Test leakage, zero online ACI adaptation) and
+    broadcasts constant ``eta_left``, ``eta_right`` across all Test dates.
+    """
+    taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
+        test_preds,
+        test_targets,
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_test=test_valid_mask,
+        valid_test_name="test_valid_mask",
+    )
+    t_test, n_tickers, n_horizons, n_q = q_test_arr.shape
+    q_val_arr, y_val_arr, v_val = _validate_cal_panel_inputs(
+        val_preds,
+        val_targets,
+        n_tickers=n_tickers,
+        n_horizons=n_horizons,
+        n_q=n_q,
+        valid_cal=val_valid_mask,
+        valid_cal_name="val_valid_mask",
+    )
+
+    es_raw_panel = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0)
+    alpha_tail = 0.5 * float(alpha)
+
+    eta_left_static = np.zeros((n_tickers, n_horizons), dtype=np.float64)
+    eta_right_static = np.zeros((n_tickers, n_horizons), dtype=np.float64)
+
+    for k in range(n_tickers):
+        v_val_k = v_val[:, k]
+        for h_idx in range(n_horizons):
+            e_left_val = q_val_arr[:, k, h_idx, idx_low] - y_val_arr[:, k, h_idx]
+            e_right_val = y_val_arr[:, k, h_idx] - q_val_arr[:, k, h_idx, idx_high]
+            valid_kh = v_val_k & np.isfinite(e_left_val) & np.isfinite(e_right_val)
+            if np.any(valid_kh):
+                eta_left_static[k, h_idx] = finite_sample_conformal_quantile(
+                    e_left_val[valid_kh], alpha_tail
+                )
+                eta_right_static[k, h_idx] = finite_sample_conformal_quantile(
+                    e_right_val[valid_kh], alpha_tail
+                )
+
+    eta_left = np.broadcast_to(
+        eta_left_static[None, :, :], (t_test, n_tickers, n_horizons)
+    ).copy()
+    eta_right = np.broadcast_to(
+        eta_right_static[None, :, :], (t_test, n_tickers, n_horizons)
+    ).copy()
+    lower_cal = q_test_arr[..., idx_low] - eta_left
+    upper_cal = q_test_arr[..., idx_high] + eta_right
+    alpha_left_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
+    alpha_right_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
+    es_cal = es_raw_panel + eta_left
+
+    return _finalize_panel_result(
+        q_test_arr=q_test_arr,
+        y_test_arr=y_test_arr,
+        v_test=v_test,
+        taus=taus,
+        idx_low=idx_low,
+        idx_high=idx_high,
+        alpha=alpha,
+        gamma=0.0,
+        lower_cal=lower_cal,
+        upper_cal=upper_cal,
+        eta_left=eta_left,
+        eta_right=eta_right,
+        alpha_left_traj=alpha_left_traj,
+        alpha_right_traj=alpha_right_traj,
+        es_raw_panel=es_raw_panel,
+        es_cal=es_cal,
+    )
+
+
 def calibrate_panel_asymmetric_cqr_aci(
     q_cal: np.ndarray,
     y_cal: np.ndarray,
@@ -384,57 +667,24 @@ def calibrate_panel_asymmetric_cqr_aci(
     ``eta_left`` onto all embedded left-tail quantiles ``tau_j <= alpha / 2`` and computes
     calibrated Expected Shortfall via composite trapezoidal rule + ``eta_left``.
     """
-    taus = _validate_quantiles(quantiles)
-    n_q = len(taus)
-    if not (0.0 < alpha < 1.0):
-        raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
-    idx_low = _find_quantile_index(taus, alpha / 2.0)
-    idx_high = _find_quantile_index(taus, 1.0 - alpha / 2.0)
-
-    q_cal_arr = np.asarray(q_cal, dtype=np.float64)
-    y_cal_arr = np.asarray(y_cal, dtype=np.float64)
-    q_test_arr = np.asarray(q_test, dtype=np.float64)
-    y_test_arr = np.asarray(y_test, dtype=np.float64)
-
-    if q_cal_arr.ndim != 4 or q_test_arr.ndim != 4:
-        raise ValueError(
-            f"q_cal and q_test must be 4D [T, N, H, Q], got {q_cal_arr.shape} and {q_test_arr.shape}"
-        )
-    if y_cal_arr.ndim != 3 or y_test_arr.ndim != 3:
-        raise ValueError(
-            f"y_cal and y_test must be 3D [T, N, H], got {y_cal_arr.shape} and {y_test_arr.shape}"
-        )
-
-    t_cal, n_tickers, n_horizons, q_dim_cal = q_cal_arr.shape
-    t_test, n_tickers_t, n_horizons_t, q_dim_test = q_test_arr.shape
-    if (n_tickers, n_horizons, q_dim_cal) != (n_tickers_t, n_horizons_t, q_dim_test):
-        raise ValueError(
-            f"Mismatched panel shapes: q_cal {q_cal_arr.shape} vs q_test {q_test_arr.shape}"
-        )
-    if q_dim_cal != n_q:
-        raise ValueError(f"Expected Q={n_q} quantiles, got {q_dim_cal}")
-    if y_cal_arr.shape != (t_cal, n_tickers, n_horizons):
-        raise ValueError(
-            f"Expected y_cal shape {(t_cal, n_tickers, n_horizons)}, got {y_cal_arr.shape}"
-        )
-    if y_test_arr.shape != (t_test, n_tickers, n_horizons):
-        raise ValueError(
-            f"Expected y_test shape {(t_test, n_tickers, n_horizons)}, got {y_test_arr.shape}"
-        )
-
-    if valid_cal is None:
-        v_cal = np.ones((t_cal, n_tickers), dtype=bool)
-    else:
-        v_cal = np.asarray(valid_cal, dtype=bool)
-        if v_cal.shape != (t_cal, n_tickers):
-            raise ValueError(f"valid_cal must have shape {(t_cal, n_tickers)}, got {v_cal.shape}")
-
-    if valid_test is None:
-        v_test = np.ones((t_test, n_tickers), dtype=bool)
-    else:
-        v_test = np.asarray(valid_test, dtype=bool)
-        if v_test.shape != (t_test, n_tickers):
-            raise ValueError(f"valid_test must have shape {(t_test, n_tickers)}, got {v_test.shape}")
+    taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
+        q_test,
+        y_test,
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_test=valid_test,
+        valid_test_name="valid_test",
+    )
+    t_test, n_tickers, n_horizons, n_q = q_test_arr.shape
+    q_cal_arr, y_cal_arr, v_cal = _validate_cal_panel_inputs(
+        q_cal,
+        y_cal,
+        n_tickers=n_tickers,
+        n_horizons=n_horizons,
+        n_q=n_q,
+        valid_cal=valid_cal,
+        valid_cal_name="valid_cal",
+    )
 
     es_raw_panel = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0)  # [T_test, N, H]
 
@@ -475,40 +725,21 @@ def calibrate_panel_asymmetric_cqr_aci(
             assert res_kh.es_cal is not None
             es_cal[:, k, h_idx] = res_kh.es_cal
 
-    quantiles_cal = q_test_arr.copy()  # [T_test, N, H, Q]
-    tau_arr = np.asarray(taus, dtype=np.float64)
-    left_tail_mask = tau_arr <= (alpha / 2.0 + 1e-9)
-    right_tail_mask = tau_arr >= (1.0 - alpha / 2.0 - 1e-9)
-    quantiles_cal[..., left_tail_mask] -= eta_left[..., None]
-    quantiles_cal[..., right_tail_mask] += eta_right[..., None]
-
-    valid_3d = np.broadcast_to(v_test[:, :, None], (t_test, n_tickers, n_horizons))
-    summary = _compute_summary(
-        q_low=q_test_arr[..., idx_low],
-        q_high=q_test_arr[..., idx_high],
-        y_true=y_test_arr,
-        lower_cal=lower_cal,
-        upper_cal=upper_cal,
-        eta_left=eta_left,
-        eta_right=eta_right,
-        alpha_left_traj=alpha_left_traj,
-        alpha_right_traj=alpha_right_traj,
-        valid_mask=valid_3d,
+    return _finalize_panel_result(
+        q_test_arr=q_test_arr,
+        y_test_arr=y_test_arr,
+        v_test=v_test,
+        taus=taus,
+        idx_low=idx_low,
+        idx_high=idx_high,
         alpha=alpha,
         gamma=gamma,
-        es_raw=es_raw_panel,
-        es_cal=es_cal,
-        extra={"n_tickers": float(n_tickers), "n_horizons": float(n_horizons)},
-    )
-
-    return AsymmetricCQRACIResult(
         lower_cal=lower_cal,
         upper_cal=upper_cal,
         eta_left=eta_left,
         eta_right=eta_right,
         alpha_left_traj=alpha_left_traj,
         alpha_right_traj=alpha_right_traj,
+        es_raw_panel=es_raw_panel,
         es_cal=es_cal,
-        quantiles_cal=quantiles_cal,
-        summary=summary,
     )
