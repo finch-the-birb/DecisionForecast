@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -158,6 +159,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
         raise ValueError(
             f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
         )
+    text_gate_init = float(cfg.model.get("text_gate_init", 0.0))
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -179,6 +181,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
                 Literal["none", "softplus", "pava", "chernozhukov"], monotonicity_mode
             ),
             decoding_mode=cast(Literal["direct", "recursive"], decoding_mode),
+            text_gate_init=text_gate_init,
         )
 
     if model_key == "dlinear_qr":
@@ -237,6 +240,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_ff=d_ff,
             dropout=dropout,
             quantiles=quantiles,
+            text_gate_init=text_gate_init,
         )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
@@ -612,6 +616,19 @@ def train_stage1_epoch(
     }
 
 
+def _masked_cross_sectional_mean(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Compute per-date mean over finite, tradable tickers (fallback 0.0 when row has none)."""
+    vals = values.detach().to(device="cpu", dtype=torch.float32)
+    mask = valid_mask.detach().to(device="cpu", dtype=torch.bool) & torch.isfinite(vals)
+    counts = mask.sum(dim=1)
+    safe_vals = torch.where(mask, vals, torch.zeros_like(vals))
+    return torch.where(
+        counts > 0,
+        safe_vals.sum(dim=1) / counts.clamp_min(1).to(dtype=torch.float32),
+        torch.zeros(vals.size(0), dtype=torch.float32),
+    )
+
+
 @overload
 def evaluate_stage1_panel(
     model: torch.nn.Module,
@@ -667,6 +684,10 @@ def evaluate_stage1_panel(
     preds_list: list[torch.Tensor] = []
     targets_list: list[torch.Tensor] = []
     valid_list: list[torch.Tensor] = []
+    sigma_list: list[torch.Tensor] = []
+    msg_vol_list: list[torch.Tensor] = []
+    has_sigma = True
+    has_msg_vol = True
     sum_total = 0.0
     sum_huber = 0.0
     sum_cross = 0.0
@@ -693,6 +714,15 @@ def evaluate_stage1_panel(
         preds_list.append(preds.cpu())
         targets_list.append(y.cpu())
         valid_list.append(is_tradable.cpu())
+        if return_tensors:
+            if revin_sigma is not None and has_sigma:
+                sigma_list.append(_masked_cross_sectional_mean(revin_sigma, is_tradable))
+            else:
+                has_sigma = False
+            if x_text is not None and has_msg_vol:
+                msg_vol_list.append(_masked_cross_sectional_mean(x_text[:, :, -1, -1], is_tradable))
+            else:
+                has_msg_vol = False
 
         sum_total += step_metrics["l_total"]
         sum_huber += step_metrics["l_huber"]
@@ -724,11 +754,16 @@ def evaluate_stage1_panel(
         **scores,
     }
     if return_tensors:
-        return metrics, {
+        tensors: dict[str, torch.Tensor] = {
             "preds": preds_cat,
             "targets": targets_cat,
             "valid_mask": valid_cat,
         }
+        if has_sigma and sigma_list:
+            tensors["sigma"] = torch.cat(sigma_list, dim=0)
+        if has_msg_vol and msg_vol_list:
+            tensors["msg_vol"] = torch.cat(msg_vol_list, dim=0)
+        return metrics, tensors
     return metrics
 
 
@@ -764,6 +799,7 @@ def _calibrate_and_score_test(
     gamma: float,
     window_size: int,
     calibration_mode: str = "asymmetric_cqr_aci",
+    scale_gamma_by_horizon: bool = True,
 ) -> tuple[AsymmetricCQRACIResult, dict[str, float]]:
     mode_norm = str(calibration_mode).strip().lower()
     if mode_norm not in CALIBRATION_MODES:
@@ -806,6 +842,7 @@ def _calibrate_and_score_test(
             window_size=window_size,
             valid_cal=val2_tensors["valid_mask"].numpy(),
             valid_test=valid_test_np,
+            scale_gamma_by_horizon=bool(scale_gamma_by_horizon),
         )
     assert cal_res.quantiles_cal is not None
     cal_scores = evaluate_stage1_scores(
@@ -1078,6 +1115,102 @@ def _exception_indicates_nan(exc: BaseException) -> bool:
     return bool(tokens & {"nan", "inf"})
 
 
+def _build_stage1_optimizer(
+    cfg: DictConfig,
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+) -> tuple[torch.optim.AdamW, int]:
+    """Build AdamW with separate param groups for backbone vs text_encoder."""
+    base_lr = float(cfg.train.lr)
+    base_wd = float(cfg.train.weight_decay)
+    text_lr_mult = float(cfg.train.get("text_lr_mult", 0.5))
+    text_wd = float(cfg.train.get("text_weight_decay", 0.01))
+
+    backbone_params = [p for p in model.parameters() if p.requires_grad]
+    param_groups: list[dict[str, Any]] = [
+        {"params": backbone_params, "lr": base_lr, "weight_decay": base_wd}
+    ]
+    if text_encoder is not None:
+        text_params = [p for p in text_encoder.parameters() if p.requires_grad]
+        if text_params:
+            param_groups.append(
+                {
+                    "params": text_params,
+                    "lr": base_lr * text_lr_mult,
+                    "weight_decay": text_wd,
+                }
+            )
+    n_params = sum(p.numel() for group in param_groups for p in group["params"])
+    optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=base_wd)
+    return optimizer, n_params
+
+
+def _build_stage1_scheduler(
+    cfg: DictConfig,
+    optimizer: torch.optim.Optimizer,
+) -> torch.optim.lr_scheduler.LRScheduler | None:
+    """Build optional epoch-level linear-warmup + cosine-annealing LR scheduler."""
+    sched_cfg = cfg.train.get("scheduler", {})
+    if sched_cfg is None:
+        sched_cfg = {}
+    kind = str(sched_cfg.get("kind", "none")).strip().lower()
+    if kind in ("none", "constant", ""):
+        return None
+    if kind != "cosine":
+        raise ValueError(f"Unsupported train.scheduler.kind {kind!r}; expected 'none' or 'cosine'")
+
+    total_epochs = int(cfg.train.epochs)
+    warmup_epochs = max(0, int(sched_cfg.get("warmup_epochs", 2)))
+    min_lr_ratio = float(sched_cfg.get("min_lr_ratio", 0.05))
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError(f"train.scheduler.min_lr_ratio must lie in [0, 1], got {min_lr_ratio}")
+
+    if total_epochs <= 1:
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda _epoch: 1.0)
+
+    eff_warmup = min(warmup_epochs, total_epochs - 1)
+    decay_steps = max(total_epochs - 1 - eff_warmup, 1)
+
+    def _lr_lambda(epoch_idx: int) -> float:
+        if eff_warmup > 0 and epoch_idx < eff_warmup:
+            return float(epoch_idx + 1) / float(eff_warmup + 1)
+        progress = min(1.0, max(0.0, float(epoch_idx - eff_warmup) / float(decay_steps)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return float(min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+
+def _build_prediction_payload(tensors: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    payload: dict[str, torch.Tensor] = {
+        "preds": tensors["preds"],
+        "targets": tensors["targets"],
+        "valid_mask": tensors["valid_mask"],
+    }
+    if "sigma" in tensors:
+        payload["sigma"] = tensors["sigma"]
+    if "msg_vol" in tensors:
+        payload["msg_vol"] = tensors["msg_vol"]
+    return payload
+
+
+def _resolve_loader_tickers(loader: DataLoader, cfg: DictConfig, n_tickers: int) -> list[str] | None:
+    ds: Any = getattr(loader, "dataset", None)
+    while ds is not None:
+        raw_tickers = getattr(ds, "tickers", None)
+        if raw_tickers is not None and len(raw_tickers) == n_tickers:
+            return [str(t) for t in raw_tickers]
+        ds = getattr(ds, "dataset", getattr(ds, "base", None))
+
+    data_cfg = cfg.get("data", {})
+    tickers_map = data_cfg.get("tickers", {}) if data_cfg is not None else {}
+    ticker_set = str(cfg.train.get("ticker_set", "dev"))
+    cfg_tickers = tickers_map.get(ticker_set) if tickers_map is not None else None
+    if cfg_tickers is not None and len(cfg_tickers) == n_tickers:
+        return [str(t) for t in cfg_tickers]
+    return None
+
+
 def run_stage1_training(
     cfg: DictConfig,
     train_loader: DataLoader,
@@ -1112,6 +1245,7 @@ def run_stage1_training(
         alpha = float(cal_cfg.get("alpha", 0.10))
         gamma = float(cal_cfg.get("gamma", 0.005))
         window_size = int(cal_cfg.get("window_size", 250))
+        scale_gamma_by_horizon = bool(cal_cfg.get("scale_gamma_by_horizon", True))
 
         model = build_model(cfg).to(resolved_device)
         text_encoder = build_text_encoder(cfg)
@@ -1119,18 +1253,10 @@ def run_stage1_training(
             text_encoder = text_encoder.to(resolved_device)
         criterion = build_stage1_loss(cfg)
 
-        params: list[torch.nn.Parameter] = list(model.parameters())
-        if text_encoder is not None:
-            params.extend(text_encoder.parameters())
-        n_params = sum(p.numel() for p in params if p.requires_grad)
+        optimizer, n_params = _build_stage1_optimizer(cfg, model, text_encoder)
+        scheduler = _build_stage1_scheduler(cfg, optimizer)
         log.info("Stage 1 model=%s parameters=%d device=%s", cfg.model.name, n_params, resolved_device)
         log_cuda_memory("after model.to")
-
-        optimizer = torch.optim.AdamW(
-            params,
-            lr=float(cfg.train.lr),
-            weight_decay=float(cfg.train.weight_decay),
-        )
 
         out_dir = Path(str(cfg.paths.output_dir))
         ckpt_dir = Path(str(cfg.paths.checkpoint_dir))
@@ -1138,7 +1264,7 @@ def run_stage1_training(
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         best_path = ckpt_dir / "best.pt"
 
-        val_metric_name = str(cfg.train.get("val_metric", "wql")).lower()
+        val_metric_name = str(cfg.train.get("val_metric", "crps")).lower()
         patience = int(cfg.train.get("patience", 5))
         eval_every = max(1, int(cfg.train.get("eval_every", 1)))
         grad_clip = float(cfg.train.get("grad_clip", 1.0))
@@ -1173,6 +1299,8 @@ def run_stage1_training(
                     grad_clip=grad_clip,
                     text_bag_store=text_bag_store,
                 )
+                if scheduler is not None:
+                    scheduler.step()
                 if _has_non_finite_metric(train_stats):
                     nan_detected = True
                 last_metrics["epoch"] = float(epoch)
@@ -1269,24 +1397,11 @@ def run_stage1_training(
                 gamma=gamma,
                 window_size=window_size,
                 calibration_mode=cal_mode,
+                scale_gamma_by_horizon=scale_gamma_by_horizon,
             )
 
-            torch.save(
-                {
-                    "preds": val2_tensors["preds"],
-                    "targets": val2_tensors["targets"],
-                    "valid_mask": val2_tensors["valid_mask"],
-                },
-                out_dir / "val2_predictions.pt",
-            )
-            torch.save(
-                {
-                    "preds": test_tensors["preds"],
-                    "targets": test_tensors["targets"],
-                    "valid_mask": test_tensors["valid_mask"],
-                },
-                out_dir / "test_predictions.pt",
-            )
+            torch.save(_build_prediction_payload(val2_tensors), out_dir / "val2_predictions.pt")
+            torch.save(_build_prediction_payload(test_tensors), out_dir / "test_predictions.pt")
             torch.save(
                 {
                     "quantiles_cal": torch.from_numpy(cal_res.quantiles_cal)
@@ -1304,6 +1419,33 @@ def run_stage1_training(
                 **{f"test_raw_{k}": float(v) for k, v in test_raw_metrics.items()},
                 **cal_metrics,
             }
+
+            gate_fn = getattr(model, "get_text_gate_values", None)
+            if callable(gate_fn):
+                gate_vals = gate_fn()
+                if isinstance(gate_vals, Mapping) and gate_vals:
+                    for gate_key, gate_val in gate_vals.items():
+                        combined[f"text_gate_{gate_key}"] = float(gate_val)
+
+            valid_mask_test = test_tensors["valid_mask"]
+            n_tickers = int(valid_mask_test.size(1))
+            active_mask = valid_mask_test.sum(dim=0) >= 2
+            n_active_tickers = int(active_mask.sum().item())
+            combined["n_active_tickers"] = float(n_active_tickers)
+            if n_active_tickers < n_tickers:
+                ticker_names = _resolve_loader_tickers(test_loader, cfg, n_tickers)
+                inactive_labels = [
+                    ticker_names[k] if ticker_names is not None else f"idx={k}"
+                    for k in range(n_tickers)
+                    if not bool(active_mask[k].item())
+                ]
+                log.warning(
+                    "Stage 1 Test split has %d/%d active tickers (>=2 valid bars); inactive tickers: %s",
+                    n_active_tickers,
+                    n_tickers,
+                    ", ".join(inactive_labels),
+                )
+
             if _has_non_finite_metric(combined):
                 nan_detected = True
             last_metrics = dict(combined)

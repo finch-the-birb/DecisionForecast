@@ -5,9 +5,15 @@ batch_size: 32
 epochs: 20
 lr: 0.001
 weight_decay: 0.0001
+text_lr_mult: 0.5
+text_weight_decay: 0.01
+scheduler:
+  kind: cosine
+  warmup_epochs: 2
+  min_lr_ratio: 0.05
 num_workers: 4  # CPU prefetch; Dataset stays on CPU (no CUDA in workers)
 patience: 5
-val_metric: wql  # Target metric for Val-1 early stopping / checkpointing: wql | crps | winkler | fz0 | mean_pinball | loss
+val_metric: crps  # Target metric for Val-1 early stopping / checkpointing: crps | wql | winkler | fz0 | mean_pinball | loss
 eval_every: 1
 grad_clip: 1.0
 
@@ -21,6 +27,7 @@ calibration:
   alpha: 0.10
   gamma: 0.005
   window_size: 250
+  scale_gamma_by_horizon: true
 
 mlflow:
   enabled: true
