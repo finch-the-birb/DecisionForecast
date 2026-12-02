@@ -62,6 +62,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         d_out: int = 16,
         dropout: float = 0.4,
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+        msg_vol_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if raw_dim < 1:
@@ -72,6 +73,8 @@ class GatedAttentionMILTextEncoder(nn.Module):
             raise ValueError(f"d_mil and d_out must be >= 1, got d_mil={d_mil}, d_out={d_out}")
         if not (0.3 <= float(dropout) <= 0.5):
             raise ValueError(f"dropout must be in [0.3, 0.5], got {dropout}")
+        if float(msg_vol_scale) < 0.0:
+            raise ValueError(f"msg_vol_scale must be >= 0.0, got {msg_vol_scale}")
 
         self.raw_dim = int(raw_dim)
         self.d_bot = int(d_bot)
@@ -79,6 +82,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.d_out = int(d_out)
         self.dropout_p = float(dropout)
         self.layer_mode = layer_mode
+        self.msg_vol_scale = float(msg_vol_scale)
 
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(
@@ -92,6 +96,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.attn_u = nn.Linear(self.d_bot, self.d_mil)
         self.attn_w = nn.Linear(self.d_mil, 1, bias=False)
         self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
+        self.out_norm = nn.LayerNorm(self.d_out)
 
     def forward(
         self,
@@ -148,7 +153,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         attn_weights = attn_weights * has_news.unsqueeze(-1).to(attn_weights.dtype)
 
         bag_repr = torch.einsum("blm,blmd->bld", attn_weights, h_tilde)  # [B, L, d_bot]
-        s_text = self.proj(bag_repr)  # [B, L, d_out]
+        s_text = self.out_norm(self.proj(bag_repr))  # [B, L, d_out]
         s_text = s_text * has_news.unsqueeze(-1).to(s_text.dtype)  # s_empty = 0 in R^16
 
         effective_count = torch.where(
@@ -156,7 +161,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
             msg_count.to(dtype=s_text.dtype).clamp_min(0.0),
             torch.zeros((bsz, seq_len), dtype=s_text.dtype, device=s_text.device),
         )
-        msg_vol = torch.log1p(effective_count).unsqueeze(-1)  # [B, L, 1]
+        msg_vol = (self.msg_vol_scale * torch.log1p(effective_count)).unsqueeze(-1)  # [B, L, 1]
         text_exo = torch.cat([s_text, msg_vol], dim=-1)  # [B, L, d_out + 1]
 
         assert text_exo.shape == (bsz, seq_len, self.d_out + 1)
@@ -181,6 +186,7 @@ class NaiveMeanTextEncoder(nn.Module):
         d_out: int = 16,
         dropout: float = 0.4,
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+        msg_vol_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if raw_dim < 1:
@@ -189,12 +195,15 @@ class NaiveMeanTextEncoder(nn.Module):
             raise ValueError(f"d_bot and d_out must be >= 1, got d_bot={d_bot}, d_out={d_out}")
         if not (0.0 <= float(dropout) < 1.0):
             raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
+        if float(msg_vol_scale) < 0.0:
+            raise ValueError(f"msg_vol_scale must be >= 0.0, got {msg_vol_scale}")
 
         self.raw_dim = int(raw_dim)
         self.d_bot = int(d_bot)
         self.d_out = int(d_out)
         self.dropout_p = float(dropout)
         self.layer_mode = layer_mode
+        self.msg_vol_scale = float(msg_vol_scale)
 
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(
@@ -204,6 +213,7 @@ class NaiveMeanTextEncoder(nn.Module):
             nn.Dropout(self.dropout_p),
         )
         self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
+        self.out_norm = nn.LayerNorm(self.d_out)
 
     def forward(
         self,
@@ -257,7 +267,7 @@ class NaiveMeanTextEncoder(nn.Module):
         mean_emb = torch.einsum("blm,blmd->bld", weights, mixed_safe)  # [B, L, raw_dim]
 
         h_bot = self.bottleneck(mean_emb)  # [B, L, d_bot]
-        s_text = self.proj(h_bot)  # [B, L, d_out]
+        s_text = self.out_norm(self.proj(h_bot))  # [B, L, d_out]
         s_text = s_text * has_news.unsqueeze(-1).to(dtype=s_text.dtype)
 
         effective_count = torch.where(
@@ -265,7 +275,7 @@ class NaiveMeanTextEncoder(nn.Module):
             msg_count.to(dtype=s_text.dtype).clamp_min(0.0),
             torch.zeros((bsz, seq_len), dtype=s_text.dtype, device=s_text.device),
         )
-        msg_vol = torch.log1p(effective_count).unsqueeze(-1)  # [B, L, 1]
+        msg_vol = (self.msg_vol_scale * torch.log1p(effective_count)).unsqueeze(-1)  # [B, L, 1]
         text_exo = torch.cat([s_text, msg_vol], dim=-1).to(dtype=torch.float32)  # [B, L, d_out + 1]
 
         assert text_exo.shape == (bsz, seq_len, self.d_out + 1)
