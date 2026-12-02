@@ -122,6 +122,7 @@ def _compute_summary(
     valid_mask: np.ndarray,
     alpha: float,
     gamma: float,
+    gamma_eff: float | None = None,
     horizon: int | None = None,
     es_raw: np.ndarray | None = None,
     es_cal: np.ndarray | None = None,
@@ -135,6 +136,7 @@ def _compute_summary(
         & np.isfinite(lower_cal)
         & np.isfinite(upper_cal)
     )
+    eff_gamma = float(gamma if gamma_eff is None else gamma_eff)
     n_valid = int(np.sum(mask))
     if n_valid == 0:
         summary: dict[str, float] = {
@@ -152,6 +154,7 @@ def _compute_summary(
             "mean_alpha_right": float(alpha / 2.0),
             "alpha_target": float(alpha),
             "gamma": float(gamma),
+            "gamma_eff": eff_gamma,
             "n_valid_test": 0.0,
         }
     else:
@@ -180,6 +183,7 @@ def _compute_summary(
             "mean_alpha_right": float(np.mean(ar)),
             "alpha_target": float(alpha),
             "gamma": float(gamma),
+            "gamma_eff": eff_gamma,
             "n_valid_test": float(n_valid),
         }
 
@@ -194,7 +198,27 @@ def _compute_summary(
     return summary
 
 
-def calibrate_series_asymmetric_cqr_aci(
+def _guard_negative_eta_left(
+    eta_l: float,
+    q_low_raw: float,
+    es_raw: float | None,
+) -> float:
+    """Clamp extreme negative eta_left when raw left tail is strictly in Patton Eq. (6) domain."""
+    if not np.isfinite(eta_l) or not np.isfinite(q_low_raw) or q_low_raw >= 0.0:
+        return eta_l
+    lower_ceil = max(q_low_raw, -1e-4)
+    min_eta = q_low_raw - lower_ceil
+    if es_raw is not None and np.isfinite(es_raw) and es_raw > 0.0:
+        es_floor = min(es_raw, max(1e-4, 0.05 * es_raw))
+        min_eta = max(min_eta, es_floor - es_raw)
+        needs_guard = (es_raw + eta_l < es_floor) or (q_low_raw - eta_l > lower_ceil)
+        return max(eta_l, min_eta) if needs_guard else eta_l
+    if q_low_raw - eta_l > lower_ceil:
+        return max(eta_l, min_eta)
+    return eta_l
+
+
+def _calibrate_series_core(
     q_low_cal: np.ndarray,
     q_high_cal: np.ndarray,
     y_cal: np.ndarray,
@@ -210,14 +234,8 @@ def calibrate_series_asymmetric_cqr_aci(
     es_raw_test: np.ndarray | None = None,
     valid_cal: np.ndarray | None = None,
     valid_test: np.ndarray | None = None,
-) -> AsymmetricCQRACIResult:
-    """Calibrate one univariate 1D quantile forecast series with h-lagged asymmetric CQR+ACI.
-
-    All inputs are 1D aligned by forecast origin ``t``, where ``y[t]`` is the ``horizon``-step
-    target realized at ``t + horizon``. At origin ``t``, only completed observations ``i <= t - h``
-    enter the rolling window ``I_cal^(t, h) = {t - h - M + 1, ..., t - h}`` and the h-lagged
-    Online ACI error update [Gibbs_Candes_2021_ACI.pdf | p. 3; Драфт_отчета_v6.md | Sec. 4.1].
-    """
+    scale_gamma_by_horizon: bool = True,
+) -> tuple[AsymmetricCQRACIResult, np.ndarray, np.ndarray]:
     if horizon < 1:
         raise ValueError(f"horizon must be >= 1, got {horizon}")
     if not (0.0 < alpha < 1.0):
@@ -286,14 +304,17 @@ def calibrate_series_asymmetric_cqr_aci(
     eta_right_all = np.empty(t_total, dtype=np.float64)
     alpha_left_all = np.empty(t_total, dtype=np.float64)
     alpha_right_all = np.empty(t_total, dtype=np.float64)
+    pre_fix_inversion_test = np.zeros(t_test, dtype=bool)
+    pre_guard_neg_es_test = np.zeros(t_test, dtype=bool)
 
+    gamma_eff = float(gamma) / float(horizon) if scale_gamma_by_horizon else float(gamma)
     alpha_tail_target = 0.5 * float(alpha)
     alpha_left = float(np.clip(alpha_tail_target, alpha_min, alpha_max))
     alpha_right = float(np.clip(alpha_tail_target, alpha_min, alpha_max))
 
     for g in range(t_total):
         lag_idx = g - horizon
-        if gamma > 0.0 and lag_idx >= 0 and valid_score[lag_idx]:
+        if gamma_eff > 0.0 and lag_idx >= 0 and valid_score[lag_idx]:
             l_lag = lower_all[lag_idx]
             u_lag = upper_all[lag_idx]
             y_lag = y_all[lag_idx]
@@ -301,10 +322,18 @@ def calibrate_series_asymmetric_cqr_aci(
                 err_left = 1.0 if y_lag < l_lag else 0.0
                 err_right = 1.0 if y_lag > u_lag else 0.0
                 alpha_left = float(
-                    np.clip(alpha_left + gamma * (alpha_tail_target - err_left), alpha_min, alpha_max)
+                    np.clip(
+                        alpha_left + gamma_eff * (alpha_tail_target - err_left),
+                        alpha_min,
+                        alpha_max,
+                    )
                 )
                 alpha_right = float(
-                    np.clip(alpha_right + gamma * (alpha_tail_target - err_right), alpha_min, alpha_max)
+                    np.clip(
+                        alpha_right + gamma_eff * (alpha_tail_target - err_right),
+                        alpha_min,
+                        alpha_max,
+                    )
                 )
 
         if lag_idx >= 0:
@@ -322,8 +351,28 @@ def calibrate_series_asymmetric_cqr_aci(
             eta_l = 0.0
             eta_r = 0.0
 
-        lower_all[g] = ql_all[g] - eta_l
-        upper_all[g] = qh_all[g] + eta_r
+        raw_l_pre = ql_all[g] - eta_l
+        raw_u_pre = qh_all[g] + eta_r
+        if g >= t_cal:
+            t_idx = g - t_cal
+            if np.isfinite(raw_l_pre) and np.isfinite(raw_u_pre) and raw_l_pre > raw_u_pre:
+                pre_fix_inversion_test[t_idx] = True
+            es_raw_g: float | None = None
+            if es_raw_arr is not None:
+                es_raw_g = float(es_raw_arr[t_idx])
+                if np.isfinite(es_raw_g) and np.isfinite(eta_l) and (es_raw_g + eta_l <= 0.0):
+                    pre_guard_neg_es_test[t_idx] = True
+            eta_l = _guard_negative_eta_left(eta_l, float(ql_all[g]), es_raw_g)
+
+        raw_l = ql_all[g] - eta_l
+        raw_u = qh_all[g] + eta_r
+        if np.isfinite(raw_l) and np.isfinite(raw_u) and raw_l > raw_u:
+            mid = 0.5 * (raw_l + raw_u)
+            lower_all[g] = mid
+            upper_all[g] = mid
+        else:
+            lower_all[g] = raw_l
+            upper_all[g] = raw_u
         eta_left_all[g] = eta_l
         eta_right_all[g] = eta_r
         alpha_left_all[g] = alpha_left
@@ -337,6 +386,36 @@ def calibrate_series_asymmetric_cqr_aci(
     alpha_right_test = alpha_right_all[t_cal:]
 
     es_cal = es_raw_arr + eta_left_test if es_raw_arr is not None else None
+    eval_mask = (
+        v_test
+        & np.isfinite(ql_test)
+        & np.isfinite(qh_test)
+        & np.isfinite(y_test_arr)
+        & np.isfinite(lower_test)
+        & np.isfinite(upper_test)
+    )
+    if np.any(eval_mask):
+        inversion_count = float(np.sum(pre_fix_inversion_test[eval_mask]))
+        inversion_rate_pre_fix = float(np.mean(pre_fix_inversion_test[eval_mask]))
+        at_floor = (alpha_left_test <= alpha_min + 1e-12) | (
+            alpha_right_test <= alpha_min + 1e-12
+        )
+        frac_alpha_at_floor = float(np.mean(at_floor[eval_mask]))
+        if es_raw_arr is not None:
+            es_eval_mask = eval_mask & np.isfinite(es_raw_arr)
+            neg_es_rate = (
+                float(np.mean(pre_guard_neg_es_test[es_eval_mask]))
+                if np.any(es_eval_mask)
+                else 0.0
+            )
+        else:
+            neg_es_rate = 0.0
+    else:
+        inversion_count = 0.0
+        inversion_rate_pre_fix = 0.0
+        frac_alpha_at_floor = 0.0
+        neg_es_rate = 0.0
+
     summary = _compute_summary(
         q_low=ql_test,
         q_high=qh_test,
@@ -350,12 +429,19 @@ def calibrate_series_asymmetric_cqr_aci(
         valid_mask=v_test,
         alpha=alpha,
         gamma=gamma,
+        gamma_eff=gamma_eff,
         horizon=horizon,
         es_raw=es_raw_arr,
         es_cal=es_cal,
+        extra={
+            "inversion_count": inversion_count,
+            "inversion_rate_pre_fix": inversion_rate_pre_fix,
+            "neg_es_rate": neg_es_rate,
+            "frac_alpha_at_floor": frac_alpha_at_floor,
+        },
     )
 
-    return AsymmetricCQRACIResult(
+    result = AsymmetricCQRACIResult(
         lower_cal=lower_test,
         upper_cal=upper_test,
         eta_left=eta_left_test,
@@ -366,6 +452,52 @@ def calibrate_series_asymmetric_cqr_aci(
         quantiles_cal=None,
         summary=summary,
     )
+    return result, pre_fix_inversion_test, pre_guard_neg_es_test
+
+
+def calibrate_series_asymmetric_cqr_aci(
+    q_low_cal: np.ndarray,
+    q_high_cal: np.ndarray,
+    y_cal: np.ndarray,
+    q_low_test: np.ndarray,
+    q_high_test: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    horizon: int,
+    alpha: float = 0.10,
+    gamma: float = 0.005,
+    window_size: int = 250,
+    alpha_bounds: tuple[float, float] = (0.001, 0.499),
+    es_raw_test: np.ndarray | None = None,
+    valid_cal: np.ndarray | None = None,
+    valid_test: np.ndarray | None = None,
+    scale_gamma_by_horizon: bool = True,
+) -> AsymmetricCQRACIResult:
+    """Calibrate one univariate 1D quantile forecast series with h-lagged asymmetric CQR+ACI.
+
+    All inputs are 1D aligned by forecast origin ``t``, where ``y[t]`` is the ``horizon``-step
+    target realized at ``t + horizon``. At origin ``t``, only completed observations ``i <= t - h``
+    enter the rolling window ``I_cal^(t, h) = {t - h - M + 1, ..., t - h}`` and the h-lagged
+    Online ACI error update [Gibbs_Candes_2021_ACI.pdf | p. 3; Драфт_отчета_v6.md | Sec. 4.1].
+    """
+    result, _, _ = _calibrate_series_core(
+        q_low_cal=q_low_cal,
+        q_high_cal=q_high_cal,
+        y_cal=y_cal,
+        q_low_test=q_low_test,
+        q_high_test=q_high_test,
+        y_test=y_test,
+        horizon=horizon,
+        alpha=alpha,
+        gamma=gamma,
+        window_size=window_size,
+        alpha_bounds=alpha_bounds,
+        es_raw_test=es_raw_test,
+        valid_cal=valid_cal,
+        valid_test=valid_test,
+        scale_gamma_by_horizon=scale_gamma_by_horizon,
+    )
+    return result
 
 
 def _validate_test_panel_inputs(
@@ -468,8 +600,47 @@ def _finalize_panel_result(
     alpha_right_traj: np.ndarray,
     es_raw_panel: np.ndarray,
     es_cal: np.ndarray,
+    gamma_eff: float | None = None,
+    alpha_min: float = 0.001,
+    rearrange_quantiles: bool = True,
+    pre_fix_inversion_mask: np.ndarray | None = None,
+    pre_guard_neg_es_mask: np.ndarray | None = None,
 ) -> AsymmetricCQRACIResult:
     t_test, n_tickers, n_horizons, _ = q_test_arr.shape
+    valid_3d = np.broadcast_to(v_test[:, :, None], (t_test, n_tickers, n_horizons))
+    eval_mask = (
+        valid_3d
+        & np.isfinite(q_test_arr[..., idx_low])
+        & np.isfinite(q_test_arr[..., idx_high])
+        & np.isfinite(y_test_arr)
+        & np.isfinite(lower_cal)
+        & np.isfinite(upper_cal)
+    )
+    if np.any(eval_mask):
+        inv_arr = (
+            np.asarray(pre_fix_inversion_mask, dtype=bool)
+            if pre_fix_inversion_mask is not None
+            else (lower_cal > upper_cal)
+        )
+        inversion_rate_pre_fix = float(np.mean(inv_arr[eval_mask]))
+        es_diag_mask = eval_mask & np.isfinite(es_cal)
+        if np.any(es_diag_mask):
+            neg_es_arr = (
+                np.asarray(pre_guard_neg_es_mask, dtype=bool)
+                if pre_guard_neg_es_mask is not None
+                else (es_cal <= 0.0)
+            )
+            neg_es_rate = float(np.mean(neg_es_arr[es_diag_mask]))
+        else:
+            neg_es_rate = 0.0
+        at_floor = (alpha_left_traj <= float(alpha_min) + 1e-12) | (
+            alpha_right_traj <= float(alpha_min) + 1e-12
+        )
+        frac_alpha_at_floor = float(np.mean(at_floor[eval_mask]))
+    else:
+        inversion_rate_pre_fix = 0.0
+        neg_es_rate = 0.0
+        frac_alpha_at_floor = 0.0
 
     quantiles_cal = q_test_arr.copy()  # [T_test, N, H, Q]
     tau_arr = np.asarray(taus, dtype=np.float64)
@@ -478,7 +649,22 @@ def _finalize_panel_result(
     quantiles_cal[..., left_tail_mask] -= eta_left[..., None]
     quantiles_cal[..., right_tail_mask] += eta_right[..., None]
 
-    valid_3d = np.broadcast_to(v_test[:, :, None], (t_test, n_tickers, n_horizons))
+    if rearrange_quantiles:
+        quantiles_cal = np.sort(quantiles_cal, axis=-1)
+        lower_cal = quantiles_cal[..., idx_low].copy()
+        upper_cal = quantiles_cal[..., idx_high].copy()
+        es_cal = _trapezoidal_left_tail_es(quantiles_cal, taus, beta=alpha / 2.0)
+
+        expected_lower = q_test_arr[..., idx_low] - eta_left
+        changed_left = lower_cal != expected_lower
+        if np.any(changed_left):
+            eta_left = np.where(changed_left, q_test_arr[..., idx_low] - lower_cal, eta_left)
+
+        expected_upper = q_test_arr[..., idx_high] + eta_right
+        changed_right = upper_cal != expected_upper
+        if np.any(changed_right):
+            eta_right = np.where(changed_right, upper_cal - q_test_arr[..., idx_high], eta_right)
+
     summary = _compute_summary(
         q_low=q_test_arr[..., idx_low],
         q_high=q_test_arr[..., idx_high],
@@ -492,9 +678,16 @@ def _finalize_panel_result(
         valid_mask=valid_3d,
         alpha=alpha,
         gamma=gamma,
+        gamma_eff=gamma_eff,
         es_raw=es_raw_panel,
         es_cal=es_cal,
-        extra={"n_tickers": float(n_tickers), "n_horizons": float(n_horizons)},
+        extra={
+            "n_tickers": float(n_tickers),
+            "n_horizons": float(n_horizons),
+            "inversion_rate_pre_fix": inversion_rate_pre_fix,
+            "neg_es_rate": neg_es_rate,
+            "frac_alpha_at_floor": frac_alpha_at_floor,
+        },
     )
 
     return AsymmetricCQRACIResult(
@@ -548,6 +741,8 @@ def calibrate_panel_raw_passthrough(
         idx_high=idx_high,
         alpha=alpha,
         gamma=0.0,
+        gamma_eff=0.0,
+        rearrange_quantiles=False,
         lower_cal=lower_cal,
         upper_cal=upper_cal,
         eta_left=eta_left,
@@ -636,6 +831,8 @@ def calibrate_panel_static_split_cqr(
         idx_high=idx_high,
         alpha=alpha,
         gamma=0.0,
+        gamma_eff=0.0,
+        rearrange_quantiles=False,
         lower_cal=lower_cal,
         upper_cal=upper_cal,
         eta_left=eta_left,
@@ -660,6 +857,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     alpha_bounds: tuple[float, float] = (0.001, 0.499),
     valid_cal: np.ndarray | None = None,
     valid_test: np.ndarray | None = None,
+    scale_gamma_by_horizon: bool = True,
 ) -> AsymmetricCQRACIResult:
     """Calibrate a panel ``[T, N, H, Q]`` independently per ticker ``k`` and horizon ``h``.
 
@@ -695,12 +893,14 @@ def calibrate_panel_asymmetric_cqr_aci(
     alpha_left_traj = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
     alpha_right_traj = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
     es_cal = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
+    pre_fix_inversion_mask = np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
+    pre_guard_neg_es_mask = np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
 
     for k in range(n_tickers):
         vc_k = v_cal[:, k]
         vt_k = v_test[:, k]
         for h_idx in range(n_horizons):
-            res_kh = calibrate_series_asymmetric_cqr_aci(
+            res_kh, inv_kh, neg_es_kh = _calibrate_series_core(
                 q_cal_arr[:, k, h_idx, idx_low],
                 q_cal_arr[:, k, h_idx, idx_high],
                 y_cal_arr[:, k, h_idx],
@@ -715,6 +915,7 @@ def calibrate_panel_asymmetric_cqr_aci(
                 es_raw_test=es_raw_panel[:, k, h_idx],
                 valid_cal=vc_k,
                 valid_test=vt_k,
+                scale_gamma_by_horizon=scale_gamma_by_horizon,
             )
             lower_cal[:, k, h_idx] = res_kh.lower_cal
             upper_cal[:, k, h_idx] = res_kh.upper_cal
@@ -724,7 +925,17 @@ def calibrate_panel_asymmetric_cqr_aci(
             alpha_right_traj[:, k, h_idx] = res_kh.alpha_right_traj
             assert res_kh.es_cal is not None
             es_cal[:, k, h_idx] = res_kh.es_cal
+            pre_fix_inversion_mask[:, k, h_idx] = inv_kh
+            pre_guard_neg_es_mask[:, k, h_idx] = neg_es_kh
 
+    gamma_eff_panel = float(
+        np.mean(
+            [
+                float(gamma) / float(h_idx + 1) if scale_gamma_by_horizon else float(gamma)
+                for h_idx in range(n_horizons)
+            ]
+        )
+    )
     return _finalize_panel_result(
         q_test_arr=q_test_arr,
         y_test_arr=y_test_arr,
@@ -734,6 +945,11 @@ def calibrate_panel_asymmetric_cqr_aci(
         idx_high=idx_high,
         alpha=alpha,
         gamma=gamma,
+        gamma_eff=gamma_eff_panel,
+        alpha_min=float(alpha_bounds[0]),
+        rearrange_quantiles=True,
+        pre_fix_inversion_mask=pre_fix_inversion_mask,
+        pre_guard_neg_es_mask=pre_guard_neg_es_mask,
         lower_cal=lower_cal,
         upper_cal=upper_cal,
         eta_left=eta_left,

@@ -290,7 +290,11 @@ def evaluate_stage1_scores(
     es_pos = trapezoidal_es(q_arr, quantiles, beta=beta)  # [..., H]
     crps = trapezoidal_crps(q_arr, y_arr, quantiles)  # [..., H]
     winkler = winkler_interval_score(lower, upper, y_arr, alpha=alpha)  # [..., H]
-    fz0 = patton_fz0_loss(y_arr, lower, -es_pos, beta=beta)  # [..., H]
+    neg_es = -es_pos
+    fz0 = patton_fz0_loss(y_arr, lower, neg_es, beta=beta)  # [..., H]
+    fz0_clipped = (
+        (neg_es > -1e-6) | (lower >= 0.0) | (neg_es > lower + 1e-12)
+    ).astype(np.float64)
 
     covered = ((y_arr >= lower) & (y_arr <= upper)).astype(np.float64)
     left_hit = (y_arr < lower).astype(np.float64)
@@ -303,6 +307,7 @@ def evaluate_stage1_scores(
         "crps": _masked_mean_np(crps, mask_full),
         "winkler": _masked_mean_np(winkler, mask_full),
         "fz0": _masked_mean_np(fz0, mask_full),
+        "fz0_clipped_rate": _masked_mean_np(fz0_clipped, mask_full),
         "es": _masked_mean_np(es_pos, mask_full),
         "coverage": _masked_mean_np(covered, mask_full),
         "left_tail_rate": _masked_mean_np(left_hit, mask_full),
@@ -325,6 +330,7 @@ def evaluate_stage1_scores(
         out[f"crps_h{h_int}"] = _masked_mean_np(crps[..., idx], m_h)
         out[f"winkler_h{h_int}"] = _masked_mean_np(winkler[..., idx], m_h)
         out[f"fz0_h{h_int}"] = _masked_mean_np(fz0[..., idx], m_h)
+        out[f"fz0_clipped_rate_h{h_int}"] = _masked_mean_np(fz0_clipped[..., idx], m_h)
         out[f"es_h{h_int}"] = _masked_mean_np(es_pos[..., idx], m_h)
         out[f"coverage_h{h_int}"] = _masked_mean_np(covered[..., idx], m_h)
         out[f"left_tail_rate_h{h_int}"] = _masked_mean_np(left_hit[..., idx], m_h)
