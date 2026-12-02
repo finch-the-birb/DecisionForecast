@@ -3,9 +3,12 @@
 venv/
 env/
 
-# Cursor / IDE
+# Cursor / IDE / Agent scaffolding
 .cursor/
 .agent/
+.agents/
+.agentignore
+EXPERIMENT_ORCHESTRATOR_SPEC.md
 
 # Local research notes and paper drafts
 Articles/
@@ -40,6 +43,7 @@ htmlcov/
 outputs/
 checkpoints/
 mlruns/
+artifacts/runs/
 *.pt
 *.pth
 *.ckpt
