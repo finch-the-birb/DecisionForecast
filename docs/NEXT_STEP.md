@@ -1,51 +1,44 @@
-# Next Step — Sprint 4 (Stage 1 Completion) & Sprint 5 (Stage 2 SOCP + LoRA) Handoff
+# Next Step — Full Stage 1 GPU Matrix Execution & Sprint 5 (Stage 2 SOCP + LoRA) Handoff
 
 **Updated:** 2026-12-02  
-**Completed Sprint:** Sprint 3 (Stage 1 Panel/FinBERT Caches, Stitched OOS 2021–2023 Evaluation Runner, Deterministic `summary.json` Envelope & Train Wiring)  
-**Related ADR:** `docs/adr/ADR-004-stage1-cache-oos-eval-and-summary-envelope.md`
+**Completed Sprint:** Sprint 4 (Stage 1 Completion: Econometric CLI, 4-Axis Ablations, `IndexedTextBagStore` Throughput Fix & Resume-Safe Matrix Driver)  
+**Related ADR:** `docs/adr/ADR-005-stage1-completion-ablations-and-indexed-text-bags.md`
 
-## 1. Completed in Sprint 3 & Findings from First Runpod Control Run (`ITERATION EXP`)
-- `t1-run-summary-envelope`: Added `src/utils/run_summary.py` (`VALID_STATUSES`, `resolve_git_sha`, `sanitize_flat_metrics` with RFC-8259 `allow_nan=False`, `classify_exception_status`, atomic `write_run_summary`) compatible with `scripts/compare_runs.py` (`6` smoke tests).
-- `t2-stage1-panel-cache-and-finbert`: Added `src/data/stage1_cache.py`, extended `SynchronizedPanelDataset` (`src/data/panel_dataset.py`) with optional `bag_embs`/`bag_mask`/`msg_count`, and added CLI `scripts/prepare_stage1_cache.py` (`6` new smoke tests; `12 passed` with `test_panel_basis_revin_smoke.py`).
-- `t3-stage1-oos-eval-runner`: Added `src/evaluation/oos_pipeline.py` and CLI `scripts/run_stage1_oos_eval.py` for stitched `2021–2023` OOS scoring + econometric backtesting (`LR_uc`, `LR_cc`, `DQ_OOS`, Wilson `HMP`, left-tail `Z_2`, `DM`/`GW` HAC, `Holm-Bonferroni`, `MCS`) + `summary.json` (`5` smoke tests).
-- `t4-train-summary-and-text-cache-wiring`: Wired fold-isolated panel & `FinBERT` text-bag cache loading into `build_stage1_panel_loaders`, added `val2_predictions.pt` export, and added deterministic `summary.json` emission in `run_stage1_training` (`src/training/train.py`, `8` new smoke tests; `19 passed` with `test_stage1_train_wiring_smoke.py`).
-- **Verification:** `ruff: pass | mypy: pass (7 files) | smoke-test: 84 passed (74 deselected) | full pytest: 158 passed (38 warnings)`
-- **Control Run Finding (`ITERATION EXP`, Runpod NVIDIA L4):** The first live control run (`TimeXer-QR M3` & `M0`, `seed=42`, folds `1–3`) surfaced a major multimodal throughput bottleneck: dense `[B, N, L, M, 768]` `float32` `bag_embs` batches weigh ~4.6 GB/batch (mostly empty-day zeros + 96x sliding-window duplication), overflowing `/dev/shm` (`33 GiB`) with `num_workers=4` and forcing `num_workers=0` (~100 s/epoch on L4).
+## 1. Completed in Sprint 4
+- `t1-econometric-cli-runner`: Added `src/training/econometric_runner.py` and CLI `scripts/run_stage1_econometric.py` wrapping `QRRidgeBaseline`, `GJRGARCHSkewTBaseline`, and `CAViaRASBaseline` on `stage1_panel_{ticker_set}_fold{f}.npz` with causal rolling splits, `Val-2 -> Test` CQR+ACI, `.pt` exports, and `summary.json` (`8` smoke tests).
+- `t2-stage1-model-ablations`: Added `M2` early concat, `N0/N1/N2/N3` monotonicity (`pava_isotonic_projection`, `softplus`), `D1` recursive rollout in `src/models/timexer_qr.py`, `NaiveMeanTextEncoder` (`T1`) in `src/models/text_mil.py`, plus `configs/model/timexer_qr_{m2,d1}.yaml` (`27` smoke tests across model suites).
+- `t3-static-split-cqr-and-oos-axis4`: Added `CALIBRATION_MODES`, `C0` (`calibrate_panel_raw_passthrough`), and `C1` (`calibrate_panel_static_split_cqr`) in `src/evaluation/asymmetric_cqr_aci.py`, wired `calibration_mode` through `stitch_calibrated_oos_folds` (`src/evaluation/oos_pipeline.py`) and `--calibration-mode` in `scripts/run_stage1_oos_eval.py` (`18` smoke tests across CQR/OOS suites).
+- `t4-indexed-text-bags-wiring-and-matrix-driver`: Added `IndexedTextBagStore` (`src/data/indexed_text_bags.py`) and `indexed` mode in `SynchronizedPanelDataset` (`src/data/panel_dataset.py`), wired all Stage 1 ablations & indexed-by-default loaders into `src/training/train.py`, updated `tests/test_train_summary_smoke.py`, and added resume-safe `scripts/run_stage1_matrix.py` (`264` deterministic jobs, `40` smoke tests across wiring/indexed suites).
+- **Verification:** `ruff: pass | mypy: pass (11 files) | smoke-test: 128 passed (74 deselected) | full pytest: 202 passed (42 warnings)`
 
-## 2. Roadmap — Strict Stage 1 Completion Before Stage 2
-1. **Sprint 4 — Stage 1 Completion (Code + Throughput + Full Matrix Readiness):**
-   - **Econometric Baselines CLI Runner:** Wrap `QRRidgeBaseline`, `GJRGARCHSkewTBaseline`, and `CAViaRASBaseline` (`src/models/baselines_econometric.py`) into a CLI (`scripts/run_stage1_econometric.py`) reading `stage1_panel_{ticker_set}_fold{f}.npz` and emitting `val2_predictions.pt`, `test_predictions.pt`, `calibrated_predictions.pt`, and `artifacts/runs/<run_id>/summary.json` compatible with `scripts/run_stage1_oos_eval.py` and `scripts/compare_runs.py`.
-   - **Missing Stage 1 4-Axis Ablations (`Articles/text/Диплом_v2.md` §5.2.2, Table 5.2):**
-     - Axis 1: `M2` (early concatenation of `17D` text features with numeric features, without Cross-Attention).
-     - Axis 2: `T1` (naive daily `FinBERT` mean-pooling over `bag_mask` instead of `GatedAttentionMILTextEncoder`).
-     - Axis 3: `N1` (`Softplus` quantile increments from $\tau_1=0.005$) and `N2` (inference-only isotonic `PAVA` projection).
-     - Axis 4: `D1` (recursive $h=1 \to 10$ decoding vs. direct `D2`) and `C1` (static `Split-CQR` calibrated once on `Val-2` vs. `C0` raw and `C2` $h$-lagged asymmetric `CQR + ACI`).
-   - **Multimodal `bag_embs` Memory/Throughput Optimization:** Eliminate ~4.6 GB/batch dense window duplication and `/dev/shm` overflow (encode only unique/non-empty `(date, ticker)` slots in each batch and/or support compact `float16` bag storage/transfer) without altering `GatedAttentionMILTextEncoder` mathematics.
-   - **Resume-Safe Stage 1 Matrix Runner:** Deterministic driver for `/experiment-orchestrator` covering all Table 5.1 models, Table 5.2 ablations, folds `1–3`, and 5 seeds (`42, 123, 456, 789, 2024`), automatically skipping completed runs whose `artifacts/runs/<run_id>/summary.json` has `status == "ok"`.
-2. **Stage 1 Full GPU Execution (`/experiment-orchestrator`):**
-   - Run the complete Stage 1 model pool + 4-axis ablations across folds `1–3` and 5 seeds on Runpod, execute full stitched `2021–2023` OOS evaluation (`scripts/run_stage1_oos_eval.py`), and lock Stage 1 results table (`scripts/compare_runs.py`).
-3. **Sprint 5 — Stage 2 Conformal Portfolio SOCP & LoRA (gated on Stage 1 completion):**
-   - Calibrator ladder `Cal-0..Cal-5` (`Exo-ACI`), portfolio ladder `Port-0..Port-5` (Trajectory Funnel + differentiable factor `SOCP` + Charbonnier turnover + Downside Leverage Dial), `LoRA` adapters ($r \in \{0, 2, 4, 8\}$) trained on `Val-2`, Stage 2 baselines (`Strong Markowitz`, `Kato CPPS`, `Bonferroni Box CRO`, `Conformal Kelly`, `Jia & Han PGD-ACI`), and fixed-calendar portfolio backtesting (`Sharpe`, `Sortino`, `MaxDD`, `CVaR`).
+## 2. Immediate Next Action — Full Stage 1 Matrix on Runpod (`/experiment-orchestrator`)
+Stage 1 code is now 100% complete. Before launching Runpod:
+1. Ensure clean git working tree and push `feat/phase2-timexer` (`git push origin feat/phase2-timexer`).
+2. Run `/experiment-orchestrator` using the prompt in Section 3 below to execute econometric baselines + core neural pool + 4-axis ablations across folds `1–3` and seeds `{42, 123, 456, 789, 2024}` (reusing any already-completed `summary.json` runs with `status == "ok"` via `scripts/run_stage1_matrix.py`), run stitched `2021–2023` OOS audits via `scripts/run_stage1_oos_eval.py`, harvest `summary.json`, aggregate via `scripts/compare_runs.py`, and tear down the Runpod pod.
 
-## 3. Ready-to-Use Prompt for Sprint 4 (Stage 1 Completion)
+## 3. Ready-to-Use Prompt for Full Stage 1 GPU Run (`/experiment-orchestrator`)
 
-> Run `/sprint-orchestrator` in **Mode A (Plan & Split)** for **Sprint 4 (Stage 1 Completion: Econometric CLI, 4-Axis Ablations, `bag_embs` Throughput Fix & Matrix Runner)**.
+> Run `/experiment-orchestrator` on branch `feat/phase2-timexer` to execute and evaluate the complete **Stage 1** benchmark (`FNSPID` `paper` = 61 tickers, folds `1–3`, `L=96, H=10, Q=15`).
 >
-> 1. Read `docs/STATE.md`, `docs/NEXT_STEP.md`, and `docs/adr/ADR-004-stage1-cache-oos-eval-and-summary-envelope.md`.
-> 2. Run the baseline audit (`uv run --with ruff ruff check src/ tests/ | head -n 60`, `uv run --with mypy mypy --ignore-missing-imports src/ | head -n 60`, `uv run pytest -o "markers=smoke" -m smoke -q --tb=short`, and `uv run pytest -q --tb=short`).
-> 3. Ground all Stage 1 completion deliverables against `Articles/text/Диплом_v2.md` (§5.1.3 Table 5.1 & §5.2.2 Table 5.2), `Articles/text/Драфт_отчета_v6.md` (§3–5), `pdf-rag` MCP, and `.agent/skills/05-remote-experiments/references/metrics-contract.md`:
->    - **Econometric Baselines CLI Runner:** `scripts/run_stage1_econometric.py` wrapping `QRRidgeBaseline`, `GJRGARCHSkewTBaseline`, and `CAViaRASBaseline` (`src/models/baselines_econometric.py`) on `stage1_panel_{ticker_set}_fold{f}.npz`, saving `val2_predictions.pt`, `test_predictions.pt`, `calibrated_predictions.pt`, and deterministic `artifacts/runs/<run_id>/summary.json` compatible with `scripts/run_stage1_oos_eval.py` and `scripts/compare_runs.py`.
->    - **Stage 1 Ablation Axes 1–3:** `M2` (early concatenation of `17D` text with numeric features in `TimeXerQR`), `T1` (naive daily `FinBERT` mean-pooling over `bag_mask`), `N1` (`Softplus` quantile increments from $\tau_1=0.005$), and `N2` (inference-only isotonic `PAVA` projection), exposed via Hydra config/flags without breaking existing `M0/M1/M3`, `TimeXer-Late`, or `Time-MMD` models.
->    - **Stage 1 Ablation Axis 4:** `D1` (recursive $h=1 \to 10$ decoding vs. direct `D2`) and `C1` (static `Split-CQR` fitted once on `Val-2` vs. `C0` raw and `C2` $h$-lagged asymmetric `CQR + ACI`), wired cleanly into `src/evaluation/` and `scripts/run_stage1_oos_eval.py`.
->    - **Multimodal `bag_embs` Memory/Throughput Optimization & Resume-Safe Matrix Driver:** eliminate the ~4.6 GB/batch dense `[B, N, L, M, 768]` `/dev/shm` bottleneck observed on Runpod (`ITERATION EXP`) via indexed/unique non-empty `(date, ticker)` lookup and/or compact `fp16` storage/transfer (preserving exact mathematical equivalence with `GatedAttentionMILTextEncoder` and keeping existing caches loadable), plus a resume-safe Stage 1 matrix driver for `/experiment-orchestrator` covering all Table 5.1 models, Table 5.2 ablations, folds `1–3`, and 5 seeds (`42, 123, 456, 789, 2024`).
-> 4. Explicitly keep **Stage 2 (`SOCP` + `LoRA` + portfolio backtesting)** out of Sprint 4 scope (deferred to **Sprint 5** until Stage 1 is 100% finished).
-> 5. Slice the work into 4 strictly disjoint tasks in `docs/sprint-plan.json` with strict `allowed_paths`, `forbidden_paths`, and exact `interface_contract`s (zero local heavy training; 1-batch synthetic smoke tests only), then output Neon worker launch prompts.
+> 1. **Phase 1 (Pre-flight):** verify `git status -s` is clean, `feat/phase2-timexer` is pushed to `origin`, and run `uv run --with ruff ruff check src/ scripts/ tests/ | head -n 60`, `uv run --with mypy mypy --ignore-missing-imports src/training/econometric_runner.py src/data/indexed_text_bags.py src/training/train.py | head -n 60`, and `uv run pytest -o "markers=smoke" -m smoke -q --tb=short`. Abort if any check fails or uncommitted edits exist.
+> 2. **Phase 2 (Provision & Sync):** check active Runpod pods attached to `/workspace` (or ask my confirmation with GPU type and `$/hr` before starting/creating), run `uv run scripts/pod_sync_ssh.py --pod-id <pod_id>`, and sync `/workspace/project` to `feat/phase2-timexer` (ensuring `artifacts/runs/` from `ITERATION EXP` on the pod are preserved so `scripts/run_stage1_matrix.py` resumes rather than re-running completed `ok` jobs).
+> 3. **Phase 3 (Execution in `tmux`):**
+>    - Verify/build Stage 1 panel & `FinBERT` caches:
+>      `uv run python scripts/prepare_stage1_cache.py --ticker-set paper --folds 1 2 3`
+>    - Inspect pending jobs first:
+>      `uv run python scripts/run_stage1_matrix.py --suite all --ticker-set paper --dry-run`
+>    - Run econometric baselines and core Stage 1 neural models (then ablations) inside detached `tmux` with resume-safety (`num_workers=4` is now safe thanks to `IndexedTextBagStore`):
+>      `uv run python scripts/run_stage1_matrix.py --suite econometric --ticker-set paper --execute`
+>      `uv run python scripts/run_stage1_matrix.py --suite core --ticker-set paper --seeds 42 123 456 789 2024 --execute`
+>      `uv run python scripts/run_stage1_matrix.py --suite ablations --ticker-set paper --seeds 42 123 456 789 2024 --execute`
+>    - Run stitched OOS `2021–2023` econometric & statistical comparison (`scripts/run_stage1_oos_eval.py`) across Table 5.1 models and Table 5.2 ablations (including `--calibration-mode raw`, `static_split_cqr`, `asymmetric_cqr_aci`).
+> 4. **Phase 4 (Harvest & Mandatory Teardown):** download only `artifacts/runs/<run_id>/summary.json` (plus `oos_report.json` if emitted), aggregate locally with `uv run python scripts/compare_runs.py`, and stop the Runpod pod immediately via Runpod MCP.
 
 ## 4. Deferred Prompt Template for Sprint 5 (Stage 2 Conformal Portfolio SOCP & LoRA)
 
-> *(Run only after Sprint 4 and the full Stage 1 Runpod experimental matrix are completed.)*
+> *(Run ONLY after the complete Stage 1 GPU matrix and OOS statistical audit are finished.)*
 > Run `/sprint-orchestrator` in **Mode A (Plan & Split)** for **Sprint 5 (Stage 2 Conformal Portfolio SOCP & LoRA)**.
-> 1. Read `docs/STATE.md`, `docs/NEXT_STEP.md`, and the Sprint 4 ADR (`ADR-005`).
-> 2. Run the baseline audit (`ruff`, `mypy`, `pytest -m smoke`, full `pytest`).
+> 1. Read `docs/STATE.md`, `docs/NEXT_STEP.md`, and `docs/adr/ADR-005-stage1-completion-ablations-and-indexed-text-bags.md`.
+> 2. Run the baseline audit (`uv run --with ruff ruff check src/ tests/ | head -n 60`, `uv run --with mypy mypy --ignore-missing-imports src/ | head -n 60`, `uv run pytest -o "markers=smoke" -m smoke -q --tb=short`, and `uv run pytest -q --tb=short`).
 > 3. Ground Stage 2 `Cal-0..Cal-5`, `Port-0..Port-5`, Trajectory Funnel, differentiable `SOCP` portfolio optimization layer, `LoRA` adapters ($r \in \{0, 2, 4, 8\}$), Stage 2 baselines (`Strong Markowitz`, `Kato CPPS`, `Bonferroni Box CRO`, `Conformal Kelly`, `Jia & Han PGD-ACI`), and fixed-calendar portfolio backtesting against `Articles/text/Драфт_отчета_v6.md` (§6–7), `Articles/text/Диплом_v2.md` (§5.3), and `pdf-rag` MCP.
-> 4. Slice the work into 3–4 disjoint tasks in `docs/sprint-plan.json` with strict `allowed_paths`, `forbidden_paths`, and exact `interface_contract`s.
+> 4. Slice the work into 3–4 disjoint tasks in `docs/sprint-plan.json` with strict `allowed_paths`, `forbidden_paths`, and exact `interface_contract`s (preserving Stage 1 modules and `/experiment-orchestrator` `summary.json` compatibility).
