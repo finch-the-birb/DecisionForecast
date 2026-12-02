@@ -17,6 +17,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, Dataset
 
+from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.panel_dataset import SynchronizedPanelDataset
 from src.data.selective_norm import RobustExoScaler
 from src.data.stage1_cache import (
@@ -27,8 +28,11 @@ from src.data.stage1_cache import (
 )
 from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 from src.evaluation.asymmetric_cqr_aci import (
+    CALIBRATION_MODES,
     AsymmetricCQRACIResult,
     calibrate_panel_asymmetric_cqr_aci,
+    calibrate_panel_raw_passthrough,
+    calibrate_panel_static_split_cqr,
 )
 from src.evaluation.stage1_scoring import evaluate_stage1_scores
 from src.features.orthogonal_basis import EXO_MACRO_COLUMNS, EXO_TECH_COLUMNS
@@ -39,7 +43,7 @@ from src.models.baselines_neural import (
     iTransformerQR,
 )
 from src.models.quantile_losses import STAGE1_QUANTILES, Stage1QuantileHuberLoss
-from src.models.text_mil import GatedAttentionMILTextEncoder
+from src.models.text_mil import GatedAttentionMILTextEncoder, NaiveMeanTextEncoder
 from src.models.timexer_qr import TimeXerQR
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
 from src.utils.mlflow_helpers import log_cfg_params
@@ -64,6 +68,7 @@ STAGE1_MODEL_NAMES = frozenset(
     }
 )
 _TEXT_MODEL_NAMES = frozenset({"timexer_late", "dlinear_qr_timemmd", "patchtst_qr_timemmd"})
+TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder
 
 
 def _resolve_device(device_cfg: str) -> torch.device:
@@ -83,13 +88,21 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
     raw_variant_obj = cfg.model.get("variant")
     raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
 
-    if raw_name == "timexer_qr" or raw_variant in ("timexer_qr", "m0", "m1", "m3"):
-        if raw_variant in ("m0", "m1", "m3"):
+    if raw_name in ("timexer_qr", "timexer_qr_m2", "timexer_qr_d1") or raw_variant in (
+        "timexer_qr",
+        "m0",
+        "m1",
+        "m2",
+        "m3",
+    ):
+        if raw_variant in ("m0", "m1", "m2", "m3"):
             mode = raw_variant.upper()
         else:
             mode = str(cfg.model.get("mode", "M3")).strip().upper()
-        if mode not in ("M0", "M1", "M3"):
-            raise ValueError(f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, or M3")
+        if mode not in ("M0", "M1", "M2", "M3"):
+            raise ValueError(
+                f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, M2, or M3"
+            )
         return "timexer_qr", mode
 
     if raw_variant in STAGE1_MODEL_NAMES:
@@ -107,7 +120,7 @@ def _model_uses_text(cfg: DictConfig) -> bool:
     if model_key in _TEXT_MODEL_NAMES:
         return True
     if model_key == "timexer_qr":
-        return mode == "M3"
+        return mode in ("M2", "M3")
     return False
 
 
@@ -134,6 +147,17 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     kernel_size = int(cfg.model.get("kernel_size", 25))
     fusion_hidden_dim = int(cfg.model.get("fusion_hidden_dim", 64))
     fusion_dropout = float(cfg.model.get("fusion_dropout", 0.2))
+    monotonicity_mode = str(cfg.model.get("monotonicity_mode", "chernozhukov")).strip().lower()
+    if monotonicity_mode not in ("none", "softplus", "pava", "chernozhukov"):
+        raise ValueError(
+            f"Unsupported monotonicity_mode {monotonicity_mode!r}; "
+            "expected 'none', 'softplus', 'pava', or 'chernozhukov'"
+        )
+    decoding_mode = str(cfg.model.get("decoding_mode", "direct")).strip().lower()
+    if decoding_mode not in ("direct", "recursive"):
+        raise ValueError(
+            f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
+        )
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -142,7 +166,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_endo=d_endo,
             d_exo=d_exo,
             d_text=d_text,
-            mode=cast(Literal["M0", "M1", "M3"], mode),
+            mode=cast(Literal["M0", "M1", "M2", "M3"], mode),
             patch_len=patch_len,
             patch_stride=patch_stride,
             d_model=d_model,
@@ -151,6 +175,10 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_ff=d_ff,
             dropout=dropout,
             quantiles=quantiles,
+            monotonicity_mode=cast(
+                Literal["none", "softplus", "pava", "chernozhukov"], monotonicity_mode
+            ),
+            decoding_mode=cast(Literal["direct", "recursive"], decoding_mode),
         )
 
     if model_key == "dlinear_qr":
@@ -267,20 +295,44 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     raise ValueError(f"Unhandled Stage 1 model key {model_key!r}")
 
 
-def build_text_encoder(cfg: DictConfig) -> GatedAttentionMILTextEncoder | None:
-    """Return GatedAttentionMILTextEncoder for text-enabled multimodal Stage 1 models, else None."""
+def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
+    """Return GatedAttentionMILTextEncoder (T2) or NaiveMeanTextEncoder (T1) when text is active."""
     text_cfg = cfg.data.get("text", {})
     if not bool(text_cfg.get("enabled", True)):
         return None
     if not _model_uses_text(cfg):
         return None
-    return GatedAttentionMILTextEncoder(
-        raw_dim=int(text_cfg.get("raw_dim", 768)),
-        d_bot=int(text_cfg.get("d_bot", 64)),
-        d_mil=int(text_cfg.get("d_mil", 32)),
-        d_out=int(text_cfg.get("text_dim", 16)),
-        dropout=float(text_cfg.get("dropout", 0.4)),
-        layer_mode=cast(Literal["layer11", "scalar_mix"], str(text_cfg.get("layer_mode", "layer11"))),
+
+    aggregation = str(text_cfg.get("aggregation", "gated_mil")).strip().lower()
+    raw_dim = int(text_cfg.get("raw_dim", 768))
+    d_bot = int(text_cfg.get("d_bot", 64))
+    d_mil = int(text_cfg.get("d_mil", 32))
+    d_out = int(text_cfg.get("text_dim", 16))
+    dropout = float(text_cfg.get("dropout", 0.4))
+    layer_mode = cast(
+        Literal["layer11", "scalar_mix"],
+        str(text_cfg.get("layer_mode", "layer11")),
+    )
+
+    if aggregation == "gated_mil":
+        return GatedAttentionMILTextEncoder(
+            raw_dim=raw_dim,
+            d_bot=d_bot,
+            d_mil=d_mil,
+            d_out=d_out,
+            dropout=dropout,
+            layer_mode=layer_mode,
+        )
+    if aggregation == "naive_mean":
+        return NaiveMeanTextEncoder(
+            raw_dim=raw_dim,
+            d_bot=d_bot,
+            d_out=d_out,
+            dropout=dropout,
+            layer_mode=layer_mode,
+        )
+    raise ValueError(
+        f"Unsupported data.text.aggregation {aggregation!r}; expected 'gated_mil' or 'naive_mean'"
     )
 
 
@@ -311,13 +363,25 @@ def _forecast_forward(
     return model(x, text, text_seq=text_seq, ts=ts)
 
 
+def _resolve_loader_text_store(loader: DataLoader) -> IndexedTextBagStore | None:
+    ds: Any = getattr(loader, "dataset", None)
+    while ds is not None:
+        store = getattr(ds, "text_bag_store", None)
+        if isinstance(store, IndexedTextBagStore):
+            return store
+        ds = getattr(ds, "dataset", getattr(ds, "base", None))
+    return None
+
+
 def _resolve_panel_text(
     batch: dict[str, Any],
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     device: torch.device,
     b_dates: int,
     n_assets: int,
     seq_len: int,
+    *,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> torch.Tensor | None:
     if text_encoder is not None:
         if "bag_embs" in batch:
@@ -348,6 +412,19 @@ def _resolve_panel_text(
             )
             return x_text_flat.reshape(b_dates, n_assets, seq_len, -1)
 
+        if text_bag_store is not None and "date_idx" in batch:
+            x_text = text_bag_store.encode_windows(
+                batch["date_idx"],
+                seq_len,
+                text_encoder,
+                device,
+            )
+            assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected indexed x_text leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(x_text.shape[:3])}"
+            )
+            return x_text
+
         if "x_text" in batch and batch["x_text"] is not None:
             x_text = batch["x_text"].to(device)
             assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
@@ -357,7 +434,8 @@ def _resolve_panel_text(
             return x_text
 
         raise KeyError(
-            "text_encoder is active; batch must contain 'bag_embs'/'bag_mask'/'msg_count' or 'x_text'"
+            "text_encoder is active; batch must contain 'bag_embs'/'bag_mask'/'msg_count', "
+            "indexed 'date_idx' with text_bag_store, or 'x_text'"
         )
 
     if "x_text" in batch and batch["x_text"] is not None:
@@ -372,8 +450,10 @@ def _resolve_panel_text(
 
 def _unpack_panel_batch(
     batch: dict[str, Any],
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     device: torch.device,
+    *,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -421,7 +501,15 @@ def _unpack_panel_batch(
         f"Expected is_tradable {(b_dates, n_assets)}, got {tuple(is_tradable.shape)}"
     )
 
-    x_text = _resolve_panel_text(batch, text_encoder, device, b_dates, n_assets, seq_len)
+    x_text = _resolve_panel_text(
+        batch,
+        text_encoder,
+        device,
+        b_dates,
+        n_assets,
+        seq_len,
+        text_bag_store=text_bag_store,
+    )
     return x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable
 
 
@@ -451,18 +539,23 @@ def _panel_forward(
 
 def train_stage1_epoch(
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     criterion: Stage1QuantileHuberLoss,
     device: torch.device,
     *,
     grad_clip: float = 1.0,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> dict[str, float]:
     """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
     model.train()
     if text_encoder is not None:
         text_encoder.train()
+
+    resolved_store = (
+        text_bag_store if text_bag_store is not None else _resolve_loader_text_store(loader)
+    )
 
     sum_total = 0.0
     sum_huber = 0.0
@@ -476,7 +569,10 @@ def train_stage1_epoch(
 
     for batch in loader:
         x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
-            batch, text_encoder, device
+            batch,
+            text_encoder,
+            device,
+            text_bag_store=resolved_store,
         )
         optimizer.zero_grad(set_to_none=True)
         preds = _panel_forward(
@@ -519,7 +615,7 @@ def train_stage1_epoch(
 @overload
 def evaluate_stage1_panel(
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     loader: DataLoader,
     criterion: Stage1QuantileHuberLoss,
     device: torch.device,
@@ -527,13 +623,14 @@ def evaluate_stage1_panel(
     quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10,
     return_tensors: Literal[False] = False,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> dict[str, float]: ...
 
 
 @overload
 def evaluate_stage1_panel(
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     loader: DataLoader,
     criterion: Stage1QuantileHuberLoss,
     device: torch.device,
@@ -541,13 +638,14 @@ def evaluate_stage1_panel(
     quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10,
     return_tensors: Literal[True],
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> tuple[dict[str, float], dict[str, torch.Tensor]]: ...
 
 
 @torch.no_grad()
 def evaluate_stage1_panel(
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     loader: DataLoader,
     criterion: Stage1QuantileHuberLoss,
     device: torch.device,
@@ -555,11 +653,16 @@ def evaluate_stage1_panel(
     quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10,
     return_tensors: bool = False,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
-    """Evaluate Stage 1 panel predictions (eval-only Chernozhukov sorting active) and proper scores."""
+    """Evaluate Stage 1 panel predictions (eval-only sorting/projection active) and proper scores."""
     model.eval()
     if text_encoder is not None:
         text_encoder.eval()
+
+    resolved_store = (
+        text_bag_store if text_bag_store is not None else _resolve_loader_text_store(loader)
+    )
 
     preds_list: list[torch.Tensor] = []
     targets_list: list[torch.Tensor] = []
@@ -572,7 +675,10 @@ def evaluate_stage1_panel(
 
     for batch in loader:
         x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
-            batch, text_encoder, device
+            batch,
+            text_encoder,
+            device,
+            text_bag_store=resolved_store,
         )
         preds = _panel_forward(
             model,
@@ -657,21 +763,50 @@ def _calibrate_and_score_test(
     alpha: float,
     gamma: float,
     window_size: int,
+    calibration_mode: str = "asymmetric_cqr_aci",
 ) -> tuple[AsymmetricCQRACIResult, dict[str, float]]:
+    mode_norm = str(calibration_mode).strip().lower()
+    if mode_norm not in CALIBRATION_MODES:
+        raise ValueError(
+            f"Unsupported calibration.mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+        )
+
     y_test_np = test_tensors["targets"].numpy()
     valid_test_np = test_tensors["valid_mask"].numpy()
-    cal_res = calibrate_panel_asymmetric_cqr_aci(
-        val2_tensors["preds"].numpy(),
-        val2_tensors["targets"].numpy(),
-        test_tensors["preds"].numpy(),
-        y_test_np,
-        quantiles=quantiles,
-        alpha=alpha,
-        gamma=gamma,
-        window_size=window_size,
-        valid_cal=val2_tensors["valid_mask"].numpy(),
-        valid_test=valid_test_np,
-    )
+    test_preds_np = test_tensors["preds"].numpy()
+
+    if mode_norm == "raw":
+        cal_res = calibrate_panel_raw_passthrough(
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            test_valid_mask=valid_test_np,
+        )
+    elif mode_norm == "static_split_cqr":
+        cal_res = calibrate_panel_static_split_cqr(
+            val2_tensors["preds"].numpy(),
+            val2_tensors["targets"].numpy(),
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            val_valid_mask=val2_tensors["valid_mask"].numpy(),
+            test_valid_mask=valid_test_np,
+        )
+    else:
+        cal_res = calibrate_panel_asymmetric_cqr_aci(
+            val2_tensors["preds"].numpy(),
+            val2_tensors["targets"].numpy(),
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            gamma=gamma,
+            window_size=window_size,
+            valid_cal=val2_tensors["valid_mask"].numpy(),
+            valid_test=valid_test_np,
+        )
     assert cal_res.quantiles_cal is not None
     cal_scores = evaluate_stage1_scores(
         cal_res.quantiles_cal,
@@ -689,7 +824,7 @@ def _calibrate_and_score_test(
 def _save_stage1_checkpoint(
     path: Path,
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
 ) -> None:
     payload: dict[str, Any] = {"model": model.state_dict()}
     if text_encoder is not None:
@@ -700,7 +835,7 @@ def _save_stage1_checkpoint(
 def _load_stage1_checkpoint(
     path: Path,
     model: torch.nn.Module,
-    text_encoder: GatedAttentionMILTextEncoder | None,
+    text_encoder: TextEncoder | None,
     device: torch.device,
 ) -> None:
     ckpt = torch.load(path, map_location=device, weights_only=True)
@@ -731,7 +866,7 @@ def _load_optional_text_bags(
     tickers: list[str],
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     text_cfg = cfg.data.get("text", {})
-    if not bool(text_cfg.get("enabled", True)):
+    if not bool(text_cfg.get("enabled", True)) or not _model_uses_text(cfg):
         return None, None, None
 
     layer_mode = str(text_cfg.get("layer_mode", "layer11"))
@@ -813,6 +948,30 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
         tickers=tickers,
     )
 
+    text_cfg = cfg.data.get("text", {})
+    use_indexed = bool(text_cfg.get("indexed", True))
+    storage_dtype_raw = str(text_cfg.get("storage_dtype", "float16")).strip().lower()
+    if storage_dtype_raw not in ("float16", "float32"):
+        raise ValueError(
+            f"Unsupported data.text.storage_dtype {storage_dtype_raw!r}; expected 'float16' or 'float32'"
+        )
+    storage_dtype = cast(Literal["float16", "float32"], storage_dtype_raw)
+
+    text_bag_store: IndexedTextBagStore | None = None
+    text_bag_mode: Literal["dense", "indexed"] = "indexed" if use_indexed else "dense"
+    if use_indexed and bag_embs_panel is not None:
+        assert bag_mask_panel is not None
+        assert msg_count_panel is not None
+        text_bag_store = IndexedTextBagStore.from_dense_arrays(
+            bag_embs_panel,
+            bag_mask_panel,
+            msg_count_panel,
+            storage_dtype=storage_dtype,
+        )
+        bag_embs_panel = None
+        bag_mask_panel = None
+        msg_count_panel = None
+
     fw = stage1_walk_forward_splits(
         calendar,
         horizon=horizon,
@@ -845,6 +1004,8 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             bag_embs_panel=bag_embs_panel,
             bag_mask_panel=bag_mask_panel,
             msg_count_panel=msg_count_panel,
+            text_bag_mode=text_bag_mode,
+            text_bag_store=text_bag_store,
         )
         for split_idx in (train_idx, val1_idx, val2_idx, test_idx)
     ]
@@ -927,6 +1088,7 @@ def run_stage1_training(
     device: torch.device | None = None,
     run_id: str | None = None,
     runs_dir: Path | str | None = None,
+    text_bag_store: IndexedTextBagStore | None = None,
 ) -> dict[str, float]:
     """Execute full Stage 1 Train -> Val-1 selection -> Val-2/Test CQR+ACI calibration."""
     resolved_run_id, resolved_runs_dir = _resolve_summary_target(
@@ -942,6 +1104,11 @@ def run_stage1_training(
 
         quantiles = _resolve_quantiles(cfg)
         cal_cfg = cfg.train.get("calibration", {})
+        cal_mode = str(cal_cfg.get("mode", "asymmetric_cqr_aci")).strip().lower()
+        if cal_mode not in CALIBRATION_MODES:
+            raise ValueError(
+                f"Unsupported train.calibration.mode {cal_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+            )
         alpha = float(cal_cfg.get("alpha", 0.10))
         gamma = float(cal_cfg.get("gamma", 0.005))
         window_size = int(cal_cfg.get("window_size", 250))
@@ -1004,6 +1171,7 @@ def run_stage1_training(
                     criterion,
                     resolved_device,
                     grad_clip=grad_clip,
+                    text_bag_store=text_bag_store,
                 )
                 if _has_non_finite_metric(train_stats):
                     nan_detected = True
@@ -1021,6 +1189,7 @@ def run_stage1_training(
                     quantiles=quantiles,
                     alpha=alpha,
                     return_tensors=False,
+                    text_bag_store=text_bag_store,
                 )
                 if _has_non_finite_metric(val1_metrics):
                     nan_detected = True
@@ -1067,6 +1236,7 @@ def run_stage1_training(
                 quantiles=quantiles,
                 alpha=alpha,
                 return_tensors=False,
+                text_bag_store=text_bag_store,
             )
             _, val2_tensors = evaluate_stage1_panel(
                 model,
@@ -1077,6 +1247,7 @@ def run_stage1_training(
                 quantiles=quantiles,
                 alpha=alpha,
                 return_tensors=True,
+                text_bag_store=text_bag_store,
             )
             test_raw_metrics, test_tensors = evaluate_stage1_panel(
                 model,
@@ -1087,6 +1258,7 @@ def run_stage1_training(
                 quantiles=quantiles,
                 alpha=alpha,
                 return_tensors=True,
+                text_bag_store=text_bag_store,
             )
 
             cal_res, cal_metrics = _calibrate_and_score_test(
@@ -1096,6 +1268,7 @@ def run_stage1_training(
                 alpha=alpha,
                 gamma=gamma,
                 window_size=window_size,
+                calibration_mode=cal_mode,
             )
 
             torch.save(
@@ -1139,6 +1312,7 @@ def run_stage1_training(
             metrics_payload: dict[str, Any] = {
                 "model": str(cfg.model.name),
                 "variant": str(cfg.model.get("variant", cfg.model.name)),
+                "calibration_mode": cal_mode,
                 "horizon": int(cfg.data.horizon),
                 "seed": int(cfg.train.seed),
                 "val_metric": val_metric_name,

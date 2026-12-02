@@ -200,9 +200,11 @@ def test_stage1_cache_loaders_to_summary_end_to_end_smoke(tmp_path: Path) -> Non
     assert first_batch["x_endo"].shape == (2, 4, 96, 3)
     assert first_batch["x_exo"].shape == (2, 4, 96, 19)
     assert first_batch["y"].shape == (2, 4, 10)
-    assert first_batch["bag_embs"].shape == (2, 4, 96, 2, 768)
-    assert first_batch["bag_mask"].shape == (2, 4, 96, 2)
-    assert first_batch["msg_count"].shape == (2, 4, 96)
+    assert "bag_embs" not in first_batch
+    assert "bag_mask" not in first_batch
+    assert "msg_count" not in first_batch
+    assert first_batch["date_idx"].shape == (2,)
+    assert getattr(train_loader.dataset, "text_bag_store", None) is not None
 
     combined = run_stage1_training(
         cfg,
