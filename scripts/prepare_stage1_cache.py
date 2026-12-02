@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,12 +18,14 @@ from src.data.stage1_cache import (
     build_fold_text_bag_cache,
     build_stage1_panel_arrays,
     extract_finbert_hidden_states,
+    load_stage1_panel_cache,
     load_ticker_ohlcv,
     save_stage1_panel_cache,
     save_stage1_text_bag_cache,
     stage1_panel_cache_path,
     stage1_text_bag_cache_path,
 )
+from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +66,114 @@ def _parse_close_time(close_time: str) -> tuple[int, int]:
     return int(parts[0]), int(parts[1])
 
 
+def diagnose_panel_tradable_coverage(
+    panel: Mapping[str, Any],
+    *,
+    folds: Sequence[int] = (1, 2, 3),
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 96,
+) -> dict[str, Any]:
+    """Report per-fold active-ticker count (>=2 valid Test bars) and inactive tickers."""
+    calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
+    tickers = [str(t) for t in np.asarray(panel["tickers"]).tolist()]
+    is_tradable = np.asarray(panel["is_tradable_panel"], dtype=bool)
+    n_tickers = len(tickers)
+    if is_tradable.shape != (len(calendar), n_tickers):
+        raise ValueError(
+            f"is_tradable_panel shape {is_tradable.shape} does not match ({len(calendar)}, {n_tickers})"
+        )
+
+    fold_reports: dict[int, dict[str, Any]] = {}
+    for raw_fid in folds:
+        fid = int(raw_fid)
+        if fid < 1 or fid > len(DEFAULT_FOLDS):
+            raise ValueError(f"Unsupported fold_id {fid}; expected 1..{len(DEFAULT_FOLDS)}")
+        fw = stage1_walk_forward_splits(
+            calendar,
+            horizon=int(horizon),
+            embargo=int(embargo_bars),
+            lookback=int(lookback),
+            folds=(DEFAULT_FOLDS[fid - 1],),
+        )[0]
+        val2_origins = fw.val2_end_idx - 1
+        test_origins = fw.test_end_idx - 1
+        val2_counts = np.sum(is_tradable[val2_origins], axis=0)
+        test_counts = np.sum(is_tradable[test_origins], axis=0)
+
+        n_active_tickers = int(np.sum(test_counts >= 2))
+        inactive_tickers = [
+            tickers[k]
+            for k in range(n_tickers)
+            if int(val2_counts[k]) == 0 or int(test_counts[k]) == 0
+        ]
+        fold_reports[fid] = {
+            "n_tickers": n_tickers,
+            "n_active_tickers": n_active_tickers,
+            "inactive_tickers": inactive_tickers,
+            "val2_bars": int(val2_origins.size),
+            "test_bars": int(test_origins.size),
+        }
+
+    return {
+        "n_tickers": n_tickers,
+        "folds": fold_reports,
+    }
+
+
+def _log_panel_coverage_report(report: Mapping[str, Any], *, context: str) -> None:
+    folds_map = report.get("folds", {})
+    for fid, info in sorted(folds_map.items()):
+        log.info(
+            "%s fold=%d: n_active_tickers=%d/%d (val2_bars=%d, test_bars=%d)",
+            context,
+            int(fid),
+            int(info["n_active_tickers"]),
+            int(info["n_tickers"]),
+            int(info["val2_bars"]),
+            int(info["test_bars"]),
+        )
+        inactive = info.get("inactive_tickers") or []
+        if inactive:
+            log.warning(
+                "%s fold=%d inactive_tickers (zero is_tradable on Val-2 or Test): %s",
+                context,
+                int(fid),
+                ", ".join(str(t) for t in inactive),
+            )
+
+
+def diagnose_existing_panel_caches(
+    *,
+    root: Path,
+    ticker_set: str,
+    folds: Sequence[int],
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 96,
+) -> tuple[list[Path], dict[int, dict[str, Any]]]:
+    """Load existing Stage 1 panel caches and log per-fold tradable ticker diagnostics."""
+    checked_paths: list[Path] = []
+    reports: dict[int, dict[str, Any]] = {}
+    for raw_fid in folds:
+        fid = int(raw_fid)
+        cache_path = stage1_panel_cache_path(root, ticker_set, fid)
+        if not cache_path.is_file():
+            raise FileNotFoundError(f"Stage 1 panel cache not found at {cache_path}")
+        panel = load_stage1_panel_cache(cache_path)
+        diag = diagnose_panel_tradable_coverage(
+            panel,
+            folds=(fid,),
+            horizon=horizon,
+            embargo_bars=embargo_bars,
+            lookback=lookback,
+        )
+        _log_panel_coverage_report(diag, context=f"cache[{cache_path.name}]")
+        reports[fid] = diag["folds"][fid]
+        checked_paths.append(cache_path)
+    return checked_paths, reports
+
+
 def prepare_stage1_caches(
     *,
     root: Path,
@@ -90,6 +200,9 @@ def prepare_stage1_caches(
     device: str | None = None,
     overwrite: bool = False,
     encoder_fn: Callable[[Sequence[str]], np.ndarray] | None = None,
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 96,
 ) -> list[Path]:
     """Build fold-isolated Stage 1 panel and/or FinBERT text-bag caches."""
     prices_dir = local_prices_dir(root)
@@ -134,6 +247,17 @@ def prepare_stage1_caches(
             start_date=start_date,
             end_date=end_date,
         )
+        try:
+            diag = diagnose_panel_tradable_coverage(
+                panel,
+                folds=folds,
+                horizon=horizon,
+                embargo_bars=embargo_bars,
+                lookback=lookback,
+            )
+            _log_panel_coverage_report(diag, context=f"panel[{ticker_set}]")
+        except ValueError as exc:
+            log.info("Skipping panel tradable coverage diagnostics: %s", exc)
         calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
         for fold_id in folds:
             out_path = stage1_panel_cache_path(root, ticker_set, int(fold_id))
@@ -226,6 +350,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-length", type=int, default=256)
     parser.add_argument("--device", default=None)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--diagnose-only",
+        action="store_true",
+        help="Inspect existing panel caches and report per-fold active/inactive tickers without rebuilding.",
+    )
     return parser
 
 
@@ -239,6 +368,20 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
     root = Path(args.root).resolve() if args.root else resolve_data_root(str(cfg.root))
     tickers = [str(t) for t in cfg.tickers[args.ticker_set]]
     folds = [int(f) for f in (args.folds if args.folds is not None else cfg.folds)]
+    horizon = int(cfg.get("horizon", 10))
+    embargo_bars = int(cfg.get("embargo_bars", 14))
+    lookback = int(cfg.get("lookback_T", 96))
+
+    if args.diagnose_only:
+        checked_paths, _ = diagnose_existing_panel_caches(
+            root=root,
+            ticker_set=args.ticker_set,
+            folds=folds,
+            horizon=horizon,
+            embargo_bars=embargo_bars,
+            lookback=lookback,
+        )
+        return checked_paths
 
     text_cfg = cfg.get("text", {})
     text_enabled = bool(text_cfg.get("enabled", True))
@@ -274,6 +417,9 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         max_length=args.max_length,
         device=args.device,
         overwrite=args.overwrite,
+        horizon=horizon,
+        embargo_bars=embargo_bars,
+        lookback=lookback,
     )
 
 

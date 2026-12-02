@@ -153,7 +153,7 @@ def test_stage1_hydra_configs_and_builders(
     assert cfg.model.chernozhukov_sort_eval_only is True
 
     assert "proto" not in cfg.train
-    assert cfg.train.val_metric == "wql"
+    assert cfg.train.val_metric == "crps"
     assert cfg.train.calibration.alpha == pytest.approx(0.10)
     assert cfg.train.calibration.gamma == pytest.approx(0.005)
     assert cfg.train.calibration.window_size == 250
