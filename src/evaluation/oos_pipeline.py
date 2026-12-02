@@ -402,9 +402,11 @@ def audit_stitched_oos_model(
         valid_mask=valid_mask,
     )
 
+    n_active_tickers = int(np.sum(np.sum(valid_mask, axis=0) >= 2))
     out: dict[str, float] = {
         "n_oos_days": float(t_oos),
         "n_tickers": float(n_tickers),
+        "n_active_tickers": float(n_active_tickers),
     }
     out.update({f"raw_{k}": float(v) for k, v in raw_scores.items()})
     out.update({f"cal_{k}": float(v) for k, v in cal_scores.items()})
@@ -418,6 +420,7 @@ def audit_stitched_oos_model(
         "right_dq_oos_pass_rate": [],
         "left_z2_pass_rate": [],
     }
+    z2_mean_accum: list[float] = []
 
     for h in anchor_horizons:
         h_int = int(h)
@@ -433,6 +436,7 @@ def audit_stitched_oos_model(
         passes_dq_l = 0
         passes_dq_r = 0
         passes_z2_l = 0
+        z2_stats_h: list[float] = []
 
         for k in range(n_tickers):
             mask_k = (
@@ -505,6 +509,9 @@ def audit_stitched_oos_model(
             passes_dq_l += int(float(dq_l["p_value"]) >= _PASS_RATE_ALPHA)
             passes_dq_r += int(float(dq_r["p_value"]) >= _PASS_RATE_ALPHA)
             passes_z2_l += int(float(z2_l["p_value"]) >= _PASS_RATE_ALPHA)
+            z2_stat = float(z2_l["statistic"])
+            if math.isfinite(z2_stat):
+                z2_stats_h.append(z2_stat)
 
         denom = float(n_eval) if n_eval > 0 else 1.0
         rates_h = {
@@ -520,29 +527,37 @@ def audit_stitched_oos_model(
             out[f"{key}_h{h_int}"] = float(rate)
             pass_rate_accum[key].append(float(rate))
 
+        left_z2_mean_h = float(np.mean(z2_stats_h)) if z2_stats_h else 0.0
+        out[f"left_z2_mean_h{h_int}"] = left_z2_mean_h
+        if z2_stats_h:
+            z2_mean_accum.append(left_z2_mean_h)
+
     for key, values in pass_rate_accum.items():
         if values:
             out[key] = float(np.mean(values))
+    out["left_z2_mean"] = float(np.mean(z2_mean_accum)) if z2_mean_accum else 0.0
 
     return out
 
 
-def _compute_panel_loss_cubes(
-    stitched: Mapping[str, np.ndarray],
+def _compute_loss_cubes_from_arrays(
+    preds: np.ndarray,
+    targets: np.ndarray,
+    valid_mask: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    es: np.ndarray,
     taus: np.ndarray,
     alpha: float,
-) -> tuple[dict[str, np.ndarray], np.ndarray]:
+) -> dict[str, np.ndarray]:
     """Compute pointwise panel loss cubes [T, N, H] for L_FZ0, WQL, Winkler, and CRPS."""
-    _, cal_preds, targets, valid_mask, lower_cal, upper_cal, es_cal = (
-        _extract_stitched_arrays(stitched, taus, alpha)
-    )
     beta = 0.5 * float(alpha)
 
-    fz0 = patton_fz0_loss(targets, lower_cal, -es_cal, beta=beta)  # [T, N, H]
-    winkler = winkler_interval_score(lower_cal, upper_cal, targets, alpha=alpha)  # [T, N, H]
-    crps = trapezoidal_crps(cal_preds, targets, taus.tolist())  # [T, N, H]
+    fz0 = patton_fz0_loss(targets, lower, -es, beta=beta)  # [T, N, H]
+    winkler = winkler_interval_score(lower, upper, targets, alpha=alpha)  # [T, N, H]
+    crps = trapezoidal_crps(preds, targets, taus.tolist())  # [T, N, H]
 
-    u = targets[..., None] - cal_preds  # [T, N, H, Q]
+    u = targets[..., None] - preds  # [T, N, H, Q]
     rho = np.maximum(taus * u, (taus - 1.0) * u)  # [T, N, H, Q]
     pinball_2x = 2.0 * np.mean(rho, axis=-1)  # [T, N, H]
     wql = np.empty_like(pinball_2x)
@@ -560,7 +575,47 @@ def _compute_panel_loss_cubes(
         "wql": wql,
         "winkler": winkler,
         "crps": crps,
-    }, valid_mask
+    }
+
+
+def _compute_panel_loss_cubes(
+    stitched: Mapping[str, np.ndarray],
+    taus: np.ndarray,
+    alpha: float,
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """Compute calibrated pointwise panel loss cubes [T, N, H]."""
+    _, cal_preds, targets, valid_mask, lower_cal, upper_cal, es_cal = (
+        _extract_stitched_arrays(stitched, taus, alpha)
+    )
+    cubes = _compute_loss_cubes_from_arrays(
+        cal_preds, targets, valid_mask, lower_cal, upper_cal, es_cal, taus, alpha
+    )
+    return cubes, valid_mask
+
+
+def _compute_both_panel_loss_cubes(
+    stitched: Mapping[str, np.ndarray],
+    taus: np.ndarray,
+    alpha: float,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray]:
+    """Compute calibrated and raw pointwise panel loss cubes [T, N, H]."""
+    raw_preds, cal_preds, targets, valid_mask, lower_cal, upper_cal, es_cal = (
+        _extract_stitched_arrays(stitched, taus, alpha)
+    )
+    beta = 0.5 * float(alpha)
+    low_idx = _find_quantile_index(taus, beta)
+    high_idx = _find_quantile_index(taus, 1.0 - beta)
+    lower_raw = raw_preds[..., low_idx]
+    upper_raw = raw_preds[..., high_idx]
+    es_raw = trapezoidal_es(raw_preds, taus.tolist(), beta=beta)
+
+    cal_cubes = _compute_loss_cubes_from_arrays(
+        cal_preds, targets, valid_mask, lower_cal, upper_cal, es_cal, taus, alpha
+    )
+    raw_cubes = _compute_loss_cubes_from_arrays(
+        raw_preds, targets, valid_mask, lower_raw, upper_raw, es_raw, taus, alpha
+    )
+    return cal_cubes, raw_cubes, valid_mask
 
 
 def _resolve_gw_instruments(
@@ -584,67 +639,20 @@ def _resolve_gw_instruments(
     return np.column_stack([np.ones(n_kept, dtype=np.float64), *cols])
 
 
-def compare_stitched_oos_models(
-    stitched_by_model: Mapping[str, Mapping[str, np.ndarray]],
+def _run_panel_comparison_suite(
+    loss_cubes: Mapping[str, Mapping[str, np.ndarray]],
     *,
+    model_names: Sequence[str],
     reference_model: str,
-    quantiles: Sequence[float] = STAGE1_QUANTILES,
-    alpha: float = 0.10,
-    anchor_horizons: Sequence[int] = (1, 5, 10),
-    mc_samples: int = 500,
-    n_boot: int = 300,
-    seed: int = 0,
-) -> dict[str, Any]:
-    """Audit each model and run pairwise panel DM/GW (NW-HAC), Holm-Bonferroni, and Hansen MCS."""
-    if not stitched_by_model:
-        raise ValueError("stitched_by_model must be non-empty")
-    if reference_model not in stitched_by_model:
-        raise KeyError(
-            f"reference_model {reference_model!r} not in stitched_by_model {list(stitched_by_model)}"
-        )
-
-    taus = _validate_quantiles(quantiles)
-    model_names = list(stitched_by_model.keys())
-
-    audits: dict[str, dict[str, float]] = {}
-    loss_cubes: dict[str, dict[str, np.ndarray]] = {}
-    valid_masks: dict[str, np.ndarray] = {}
-
-    ref_shape: tuple[int, int, int] | None = None
-    for name in model_names:
-        stitched = stitched_by_model[name]
-        audits[name] = audit_stitched_oos_model(
-            stitched,
-            quantiles=taus.tolist(),
-            alpha=alpha,
-            anchor_horizons=anchor_horizons,
-            mc_samples=mc_samples,
-            seed=seed,
-        )
-        cubes, vmask = _compute_panel_loss_cubes(stitched, taus, alpha)
-        shape_3d = cubes["fz0"].shape
-        if ref_shape is None:
-            ref_shape = shape_3d
-        elif shape_3d != ref_shape:
-            raise ValueError(
-                f"Model {name!r} panel shape {shape_3d} does not match {ref_shape}"
-            )
-        loss_cubes[name] = cubes
-        valid_masks[name] = vmask
-
-    assert ref_shape is not None
-    t_oos, _, n_horizons = ref_shape
-    joint_valid = valid_masks[reference_model].copy()
-    for name in model_names:
-        joint_valid &= valid_masks[name]
-
-    keep_days = np.any(joint_valid, axis=1)
-    if not np.any(keep_days):
-        raise ValueError("No valid days shared across models for panel comparison")
-
-    instruments = _resolve_gw_instruments(stitched_by_model[reference_model], joint_valid)
-    active_horizons = [int(h) for h in anchor_horizons if 1 <= int(h) <= n_horizons]
-
+    active_horizons: Sequence[int],
+    joint_valid: np.ndarray,
+    keep_days: np.ndarray,
+    instruments: np.ndarray | None,
+    alpha: float,
+    n_boot: int,
+    seed: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Run pairwise DM/GW, Holm-Bonferroni FWER adjustment, and Hansen MCS on one loss cube set."""
     pairwise: dict[str, dict[str, Any]] = {}
     other_models = [name for name in model_names if name != reference_model]
 
@@ -756,12 +764,110 @@ def compare_stitched_oos_models(
                 "block_len": int(mcs_raw["block_len"]),
             }
 
+    return pairwise, holm_summary, mcs_results
+
+
+def compare_stitched_oos_models(
+    stitched_by_model: Mapping[str, Mapping[str, np.ndarray]],
+    *,
+    reference_model: str,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    anchor_horizons: Sequence[int] = (1, 5, 10),
+    mc_samples: int = 500,
+    n_boot: int = 1000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Audit each model and run raw + calibrated pairwise DM/GW (NW-HAC), Holm, and Hansen MCS."""
+    if not stitched_by_model:
+        raise ValueError("stitched_by_model must be non-empty")
+    if reference_model not in stitched_by_model:
+        raise KeyError(
+            f"reference_model {reference_model!r} not in stitched_by_model {list(stitched_by_model)}"
+        )
+
+    taus = _validate_quantiles(quantiles)
+    model_names = list(stitched_by_model.keys())
+
+    audits: dict[str, dict[str, float]] = {}
+    cal_loss_cubes: dict[str, dict[str, np.ndarray]] = {}
+    raw_loss_cubes: dict[str, dict[str, np.ndarray]] = {}
+    valid_masks: dict[str, np.ndarray] = {}
+
+    ref_shape: tuple[int, int, int] | None = None
+    for name in model_names:
+        stitched = stitched_by_model[name]
+        audits[name] = audit_stitched_oos_model(
+            stitched,
+            quantiles=taus.tolist(),
+            alpha=alpha,
+            anchor_horizons=anchor_horizons,
+            mc_samples=mc_samples,
+            seed=seed,
+        )
+        cal_cubes, raw_cubes, vmask = _compute_both_panel_loss_cubes(stitched, taus, alpha)
+        shape_3d = cal_cubes["fz0"].shape
+        if ref_shape is None:
+            ref_shape = shape_3d
+        elif shape_3d != ref_shape:
+            raise ValueError(
+                f"Model {name!r} panel shape {shape_3d} does not match {ref_shape}"
+            )
+        cal_loss_cubes[name] = cal_cubes
+        raw_loss_cubes[name] = raw_cubes
+        valid_masks[name] = vmask
+
+    assert ref_shape is not None
+    t_oos, _, n_horizons = ref_shape
+    active_horizons = [int(h) for h in anchor_horizons if 1 <= int(h) <= n_horizons]
+
+    joint_valid = valid_masks[reference_model].copy()
+    for name in model_names:
+        joint_valid &= valid_masks[name]
+        for cubes in (cal_loss_cubes[name], raw_loss_cubes[name]):
+            for metric in _COMPARISON_METRICS:
+                for h_int in active_horizons:
+                    joint_valid &= np.isfinite(cubes[metric][:, :, h_int - 1])
+
+    keep_days = np.any(joint_valid, axis=1)
+    if not np.any(keep_days):
+        raise ValueError("No valid days shared across models for panel comparison")
+
+    instruments = _resolve_gw_instruments(stitched_by_model[reference_model], joint_valid)
+    pairwise, holm_summary, mcs_results = _run_panel_comparison_suite(
+        cal_loss_cubes,
+        model_names=model_names,
+        reference_model=reference_model,
+        active_horizons=active_horizons,
+        joint_valid=joint_valid,
+        keep_days=keep_days,
+        instruments=instruments,
+        alpha=alpha,
+        n_boot=n_boot,
+        seed=seed,
+    )
+    pairwise_raw, holm_raw, mcs_raw = _run_panel_comparison_suite(
+        raw_loss_cubes,
+        model_names=model_names,
+        reference_model=reference_model,
+        active_horizons=active_horizons,
+        joint_valid=joint_valid,
+        keep_days=keep_days,
+        instruments=instruments,
+        alpha=alpha,
+        n_boot=n_boot,
+        seed=seed,
+    )
+
     return {
         "reference_model": reference_model,
         "models": audits,
         "pairwise": pairwise,
         "holm": holm_summary,
         "mcs": mcs_results,
+        "pairwise_raw": pairwise_raw,
+        "holm_raw": holm_raw,
+        "mcs_raw": mcs_raw,
         "config": {
             "alpha": float(alpha),
             "anchor_horizons": active_horizons,
@@ -769,6 +875,7 @@ def compare_stitched_oos_models(
             "n_boot": int(n_boot),
             "seed": int(seed),
             "n_oos_days": int(t_oos),
+            "gw_has_instruments": bool(instruments is not None),
         },
     }
 
@@ -836,13 +943,43 @@ def _build_flat_summary_metrics(
     for key, val in ref_audit.items():
         flat[str(key)] = float(val)
 
-    mcs_dict: Mapping[str, Mapping[str, Mapping[str, Any]]] = report["mcs"]
-    for h_key, metrics_map in mcs_dict.items():
-        for metric_name, mcs_entry in metrics_map.items():
-            p_by_name = mcs_entry["p_values_by_name"]
-            in_mcs = reference_model in mcs_entry["mcs_names"]
-            flat[f"ref_mcs_{metric_name}_{h_key}"] = bool(in_mcs)
-            flat[f"ref_mcs_p_{metric_name}_{h_key}"] = float(p_by_name[reference_model])
+    config_dict: Mapping[str, Any] = report.get("config", {})
+    flat["gw_has_instruments"] = bool(config_dict.get("gw_has_instruments", False))
+
+    for prefix, mcs_key, emit_legacy in (
+        ("cal", "mcs", True),
+        ("raw", "mcs_raw", False),
+    ):
+        mcs_dict: Mapping[str, Mapping[str, Mapping[str, Any]]] = report.get(mcs_key, {})
+        for h_key, metrics_map in mcs_dict.items():
+            for metric_name, mcs_entry in metrics_map.items():
+                p_by_name = mcs_entry["p_values_by_name"]
+                in_mcs = bool(reference_model in mcs_entry["mcs_names"])
+                ref_p = float(p_by_name[reference_model])
+                comp_ps = [
+                    float(p) for name, p in p_by_name.items() if name != reference_model
+                ]
+                best_comp_p = max(comp_ps) if comp_ps else 0.0
+                if emit_legacy:
+                    flat[f"ref_mcs_{metric_name}_{h_key}"] = in_mcs
+                    flat[f"ref_mcs_p_{metric_name}_{h_key}"] = ref_p
+                flat[f"{prefix}_mcs_{metric_name}_{h_key}"] = in_mcs
+                flat[f"{prefix}_mcs_p_{metric_name}_{h_key}"] = ref_p
+                flat[f"best_comp_{prefix}_mcs_p_{metric_name}_{h_key}"] = best_comp_p
+
+    for prefix, pair_key in (("cal", "pairwise"), ("raw", "pairwise_raw")):
+        pairwise_dict: Mapping[str, Mapping[str, Mapping[str, Mapping[str, Any]]]] = (
+            report.get(pair_key, {})
+        )
+        for other, h_map in pairwise_dict.items():
+            for h_key, metrics_map in h_map.items():
+                for metric_name, rec in metrics_map.items():
+                    flat[f"{prefix}_dm_p_holm_{other}_{metric_name}_{h_key}"] = float(
+                        rec["dm_p_value_holm"]
+                    )
+                    flat[f"{prefix}_gw_p_holm_{other}_{metric_name}_{h_key}"] = float(
+                        rec["gw_p_value_holm"]
+                    )
 
     return flat
 
@@ -857,7 +994,7 @@ def run_oos_evaluation_and_emit_summary(
     alpha: float = 0.10,
     anchor_horizons: Sequence[int] = (1, 5, 10),
     mc_samples: int = 500,
-    n_boot: int = 300,
+    n_boot: int = 1000,
     seed: int = 0,
 ) -> tuple[dict[str, Any], Path]:
     """Run OOS evaluation, write oos_report.json, and emit deterministic summary.json."""

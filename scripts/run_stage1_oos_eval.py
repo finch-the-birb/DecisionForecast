@@ -172,8 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--n-boot",
         type=int,
-        default=300,
-        help="Block bootstrap replications for Hansen MCS (default: 300).",
+        default=1000,
+        help="Block bootstrap replications for Hansen MCS (default: 1000).",
     )
     parser.add_argument(
         "--anchor-horizons",

@@ -481,6 +481,8 @@ def panel_giacomini_white(
             raise ValueError(
                 f"instruments first dim {z_raw.shape[0]} must match time steps {t_len}"
             )
+        if not np.all(np.isfinite(z_raw)):
+            raise ValueError("instruments must contain only finite values")
         has_intercept = any(
             np.allclose(z_raw[:, col], 1.0) for col in range(z_raw.shape[1])
         )
@@ -490,10 +492,22 @@ def panel_giacomini_white(
     m_mat = z_mat * d_bar[:, None]  # [T, q]
     m_bar = np.mean(m_mat, axis=0)  # [q]
     omega = _newey_west_hac_cov(m_mat, lags=lags)  # [q, q]
-    omega_inv = np.linalg.pinv(omega, rcond=1e-12)
-    gw_stat = max(float(t_len * (m_bar @ omega_inv @ m_bar)), 0.0)
-    df = int(np.linalg.matrix_rank(omega))
-    p_val = float(stats.chi2.sf(gw_stat, df=df)) if df > 0 else 1.0
+    eigvals, eigvecs = np.linalg.eigh(omega)
+    max_ev = float(np.max(eigvals)) if eigvals.size > 0 else 0.0
+    if max_ev <= 1e-15:
+        df = 0
+        gw_stat = 0.0
+        p_val = 1.0
+    else:
+        keep = eigvals > (1e-12 * max_ev)
+        df = int(np.sum(keep))
+        if df > 0:
+            proj = eigvecs[:, keep].T @ m_bar
+            gw_stat = max(float(t_len * np.sum((proj**2) / eigvals[keep])), 0.0)
+            p_val = float(stats.chi2.sf(gw_stat, df=df))
+        else:
+            gw_stat = 0.0
+            p_val = 1.0
 
     return {
         "statistic": gw_stat,
@@ -559,7 +573,14 @@ def model_confidence_set(
         for name in names:
             arr = np.asarray(losses[name], dtype=np.float64)
             if arr.ndim == 2:
-                arr = np.nanmean(arr, axis=1)
+                finite_mask = np.isfinite(arr)
+                valid_counts = np.sum(finite_mask, axis=1)
+                row_sums = np.sum(np.where(finite_mask, arr, 0.0), axis=1)
+                arr = np.where(
+                    valid_counts > 0,
+                    row_sums / np.maximum(valid_counts, 1),
+                    np.nan,
+                )
             elif arr.ndim != 1:
                 raise ValueError(f"Loss series for {name!r} must be 1D or 2D, got {arr.shape}")
             cols.append(arr)
@@ -570,6 +591,8 @@ def model_confidence_set(
             raise ValueError(f"losses must be 2D [T, M], got shape {loss_mat.shape}")
         names = [f"model_{i}" for i in range(loss_mat.shape[1])]
 
+    finite_rows = np.all(np.isfinite(loss_mat), axis=1)
+    loss_mat = loss_mat[finite_rows]
     t_len, n_models = loss_mat.shape
     if t_len < 2 or n_models < 1:
         raise ValueError(f"Need T >= 2 and M >= 1, got shape {loss_mat.shape}")
@@ -636,7 +659,11 @@ def model_confidence_set(
             d_i = mu_act - np.mean(mu_act)
             d_i_boot = b_act - np.mean(b_act, axis=1, keepdims=True)
             var_i = np.mean((d_i_boot - d_i[None, :]) ** 2, axis=0)
-            t_i = d_i / np.sqrt(np.maximum(var_i, 1e-15))
+            t_i = np.where(
+                (var_i <= 1e-15) & (np.abs(d_i) <= 1e-15),
+                0.0,
+                d_i / np.sqrt(np.maximum(var_i, 1e-15)),
+            )
             worst_pos = int(np.argmax(t_i))
 
         step_p = float((1 + np.sum(boot_stats >= obs_stat - 1e-12)) / (n_boot + 1))
