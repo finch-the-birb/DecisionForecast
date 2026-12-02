@@ -1,4 +1,4 @@
-"""FinBERT layer mixer, regularized bottleneck, and Gated Attention MIL text encoder."""
+"""FinBERT layer mixer, regularized bottleneck, Gated Attention MIL, and Naive Mean text encoders."""
 
 from __future__ import annotations
 
@@ -163,4 +163,113 @@ class GatedAttentionMILTextEncoder(nn.Module):
         if return_weights:
             assert attn_weights.shape == (bsz, seq_len, max_items)
             return text_exo, attn_weights
+        return text_exo
+
+
+class NaiveMeanTextEncoder(nn.Module):
+    """Axis 2 T1 baseline: uniform masked daily mean pooling + regularized projection + ln(1 + MsgVol).
+
+    Architecture mirrors GatedAttentionMILTextEncoder's input/output contract without
+    Gated Attention MIL, grounded in [Articles/text/Драфт_отчета_v6.md | Sec 5.2]
+    and [Articles/text/Диплом_v2.md | Sec 5.2.2 Table 5.2].
+    """
+
+    def __init__(
+        self,
+        raw_dim: int = 768,
+        d_bot: int = 64,
+        d_out: int = 16,
+        dropout: float = 0.4,
+        layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+    ) -> None:
+        super().__init__()
+        if raw_dim < 1:
+            raise ValueError(f"raw_dim must be >= 1, got {raw_dim}")
+        if d_bot < 1 or d_out < 1:
+            raise ValueError(f"d_bot and d_out must be >= 1, got d_bot={d_bot}, d_out={d_out}")
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
+
+        self.raw_dim = int(raw_dim)
+        self.d_bot = int(d_bot)
+        self.d_out = int(d_out)
+        self.dropout_p = float(dropout)
+        self.layer_mode = layer_mode
+
+        self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
+        self.bottleneck = nn.Sequential(
+            nn.Linear(self.raw_dim, self.d_bot),
+            nn.LayerNorm(self.d_bot),
+            nn.GELU(),
+            nn.Dropout(self.dropout_p),
+        )
+        self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
+
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        msg_count: torch.Tensor,
+        *,
+        return_weights: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.layer_mode == "layer11":
+            assert bag_embs.ndim == 4 and bag_embs.shape[-1] == self.raw_dim, (
+                f"Expected bag_embs [B, L, M, {self.raw_dim}], got {bag_embs.shape}"
+            )
+        else:
+            assert bag_embs.ndim == 5 and bag_embs.shape[-2:] == (
+                self.layer_mixer.n_layers,
+                self.raw_dim,
+            ), (
+                f"Expected bag_embs [B, L, M, {self.layer_mixer.n_layers}, {self.raw_dim}], "
+                f"got {bag_embs.shape}"
+            )
+
+        bsz, seq_len, max_items = bag_embs.shape[:3]
+        assert bag_mask.shape == (bsz, seq_len, max_items), (
+            f"Expected bag_mask {(bsz, seq_len, max_items)}, got {bag_mask.shape}"
+        )
+        assert msg_count.shape == (bsz, seq_len), (
+            f"Expected msg_count {(bsz, seq_len)}, got {msg_count.shape}"
+        )
+
+        bag_mask_bool = bag_mask.to(dtype=torch.bool)
+        has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)  # [B, L]
+
+        if max_items == 0:
+            s_zero = bag_embs.new_zeros((bsz, seq_len, self.d_out), dtype=torch.float32)
+            msg_vol = bag_embs.new_zeros((bsz, seq_len, 1), dtype=torch.float32)
+            text_exo = torch.cat([s_zero, msg_vol], dim=-1)
+            if return_weights:
+                return text_exo, bag_embs.new_zeros((bsz, seq_len, 0), dtype=torch.float32)
+            return text_exo
+
+        mixed = self.layer_mixer(bag_embs)  # [B, L, M, raw_dim]
+        target_dtype = self.proj.weight.dtype
+        mixed = mixed.to(dtype=target_dtype)
+        active_mask = bag_mask_bool & has_news.unsqueeze(-1)  # [B, L, M]
+        mixed_safe = torch.where(active_mask.unsqueeze(-1), mixed, mixed.new_zeros(()))
+
+        mask_f = active_mask.to(dtype=target_dtype)
+        valid_counts = mask_f.sum(dim=-1, keepdim=True)  # [B, L, 1]
+        weights = mask_f / valid_counts.clamp_min(1.0)  # [B, L, M]
+        mean_emb = torch.einsum("blm,blmd->bld", weights, mixed_safe)  # [B, L, raw_dim]
+
+        h_bot = self.bottleneck(mean_emb)  # [B, L, d_bot]
+        s_text = self.proj(h_bot)  # [B, L, d_out]
+        s_text = s_text * has_news.unsqueeze(-1).to(dtype=s_text.dtype)
+
+        effective_count = torch.where(
+            has_news,
+            msg_count.to(dtype=s_text.dtype).clamp_min(0.0),
+            torch.zeros((bsz, seq_len), dtype=s_text.dtype, device=s_text.device),
+        )
+        msg_vol = torch.log1p(effective_count).unsqueeze(-1)  # [B, L, 1]
+        text_exo = torch.cat([s_text, msg_vol], dim=-1).to(dtype=torch.float32)  # [B, L, d_out + 1]
+
+        assert text_exo.shape == (bsz, seq_len, self.d_out + 1)
+        if return_weights:
+            assert weights.shape == (bsz, seq_len, max_items)
+            return text_exo, weights.to(dtype=torch.float32)
         return text_exo
