@@ -1,6 +1,6 @@
 {
-  "sprint": 3,
-  "goal": "Complete Stage 1 real-data cache construction (FNSPID OHLCV + SPY/VIX + fold-isolated FinBERT hidden-state bags), OOS 2021-2023 stitched statistical evaluation runner, and deterministic artifacts/runs/<run_id>/summary.json emission compatible with scripts/compare_runs.py (/experiment-orchestrator); defer Stage 2 SOCP + LoRA cleanly to Sprint 4.",
+  "sprint": 4,
+  "goal": "Complete Stage 1 (all Table 5.1 models and Table 5.2 4-axis ablations) before Stage 2: add econometric baselines CLI runner (QR-Ridge, GJR-GARCH Skew-t, CAViaR-AS), implement missing Stage 1 ablations (M2, T1, N0/N1/N2, D1, C0/C1), eliminate the ~4.6 GB/batch dense bag_embs /dev/shm bottleneck via indexed compact text bags, and add a resume-safe Stage 1 matrix driver compatible with /experiment-orchestrator and scripts/compare_runs.py. Stage 2 (SOCP + LoRA) remains deferred to Sprint 5.",
   "tooling_notes": {
     "ruff_cmd": "uv run --with ruff ruff check <paths> | head -n 60",
     "mypy_cmd": "uv run --with mypy mypy --ignore-missing-imports <paths> | head -n 60",
@@ -24,18 +24,20 @@
     "src/utils/__init__.py",
     "src/models/__init__.py",
     "src/features/__init__.py",
-    "src/evaluation/__init__.py"
+    "src/evaluation/__init__.py",
+    "src/training/__init__.py"
   ],
   "tasks": [
     {
-      "task_id": "t1-run-summary-envelope",
-      "branch_name": "sprint-3/t1-run-summary-envelope",
+      "task_id": "t1-econometric-cli-runner",
+      "branch_name": "sprint-4/t1-econometric-cli-runner",
       "depends_on": [],
-      "summary": "Implement deterministic artifacts/runs/<run_id>/summary.json envelope writer (run_id, git_sha, status in {ok, failed, oom}, nan_detected, flat metrics) strictly compatible with scripts/compare_runs.py and /experiment-orchestrator.",
+      "summary": "Implement Stage 1 econometric baselines runner and CLI (scripts/run_stage1_econometric.py) wrapping QRRidgeBaseline, GJRGARCHSkewTBaseline, and CAViaRASBaseline on stage1_panel_{ticker_set}_fold{f}.npz, exporting val2_predictions.pt, test_predictions.pt, calibrated_predictions.pt, metrics.json, and deterministic artifacts/runs/<run_id>/summary.json.",
       "allowed_paths": [
-        "src/utils/run_summary.py",
-        "tests/test_run_summary_smoke.py",
-        "docs/reports/sprint-3/task-t1-run-summary-envelope.md"
+        "src/training/econometric_runner.py",
+        "scripts/run_stage1_econometric.py",
+        "tests/test_econometric_runner_smoke.py",
+        "docs/reports/sprint-4/task-t1-econometric-cli-runner.md"
       ],
       "forbidden_paths": [
         "Articles/**",
@@ -53,247 +55,70 @@
         "src/models/__init__.py",
         "src/features/__init__.py",
         "src/evaluation/__init__.py",
-        "src/data/stage1_cache.py",
-        "src/data/panel_dataset.py",
-        "scripts/prepare_stage1_cache.py",
-        "src/evaluation/oos_pipeline.py",
-        "scripts/run_stage1_oos_eval.py",
-        "src/training/train.py",
-        "configs/**"
-      ],
-      "interface_contract": {
-        "symbols": [
-          {
-            "symbol": "src.utils.run_summary.VALID_STATUSES",
-            "signature": "frozenset[str] = frozenset({'ok', 'failed', 'oom'})"
-          },
-          {
-            "symbol": "src.utils.run_summary.resolve_git_sha",
-            "signature": "(repo_root: Path | None = None) -> str",
-            "notes": "Returns 12-char git commit SHA via `git rev-parse --short=12 HEAD`, falling back to 'unknown' if git is unavailable."
-          },
-          {
-            "symbol": "src.utils.run_summary.sanitize_flat_metrics",
-            "signature": "(metrics: Mapping[str, Any]) -> tuple[dict[str, float | int | bool | None], bool]",
-            "notes": "Coerces 0D torch/numpy scalars to native Python primitives, detects any NaN/Inf returning (clean_dict, has_non_finite), and replaces non-finite floats with None so output JSON is strict RFC-8259 (`allow_nan=False`) while nan_detected=True triggers `INVALID (nan)` in scripts/compare_runs.py."
-          },
-          {
-            "symbol": "src.utils.run_summary.classify_exception_status",
-            "signature": "(exc: BaseException) -> str",
-            "notes": "Returns 'oom' for torch.cuda.OutOfMemoryError / MemoryError / messages containing 'out of memory', else 'failed'."
-          },
-          {
-            "symbol": "src.utils.run_summary.write_run_summary",
-            "signature": "(run_id: str, metrics: Mapping[str, Any], *, status: str = 'ok', nan_detected: bool = False, git_sha: str | None = None, runs_dir: Path | str = Path('artifacts/runs')) -> Path",
-            "notes": "Atomically writes runs_dir / run_id / 'summary.json' via temporary sibling file + os.replace with exact minimal envelope {run_id, git_sha, status, nan_detected, metrics}. Validates status in VALID_STATUSES and non-empty run_id."
-          }
-        ],
-        "invariants": [
-          "Written summary.json strictly matches .agent/skills/05-remote-experiments/references/metrics-contract.md and parses with json.loads(..., allow_nan=False equivalent)",
-          "scripts.compare_runs.load_run_summary returns exact status_label: 'OK' for clean ok, 'INVALID (nan)' when nan_detected=True or non-finite metric passed, 'OOM' for status='oom', 'FAILED' for status='failed'",
-          "scripts.compare_runs.build_markdown_table renders a valid Markdown table from emitted summary.json files in tmp_path (zero writes to repo artifacts/ during tests)"
-        ]
-      },
-      "grounding_refs": [
-        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema & Agnostic Aggregation",
-        "scripts/compare_runs.py | load_run_summary, _resolve_status_label, build_markdown_table"
-      ]
-    },
-    {
-      "task_id": "t2-stage1-panel-cache-and-finbert",
-      "branch_name": "sprint-3/t2-stage1-panel-cache-and-finbert",
-      "depends_on": [],
-      "summary": "Implement Stage 1 real-data panel cache builder (FNSPID 61-ticker OHLCV + SPY/VIX on unified NYSE calendar + fold-isolated _fold{f} FinBERT hidden-state news bags with 16:00 America/New_York binding), extend SynchronizedPanelDataset with optional text-bag tensors, and add scripts/prepare_stage1_cache.py CLI.",
-      "allowed_paths": [
-        "src/data/stage1_cache.py",
-        "src/data/panel_dataset.py",
-        "scripts/prepare_stage1_cache.py",
-        "tests/test_stage1_panel_cache_smoke.py",
-        "docs/reports/sprint-3/task-t2-stage1-panel-cache-and-finbert.md"
-      ],
-      "forbidden_paths": [
-        "Articles/**",
-        "data/**",
-        "outputs/**",
-        "mlruns/**",
-        "artifacts/**",
-        "docs/STATE.md",
-        "docs/NEXT_STEP.md",
-        "pyproject.toml",
-        "uv.lock",
-        "scripts/compare_runs.py",
-        "src/data/__init__.py",
-        "src/utils/__init__.py",
-        "src/models/__init__.py",
-        "src/features/__init__.py",
-        "src/evaluation/__init__.py",
-        "src/utils/run_summary.py",
-        "src/evaluation/oos_pipeline.py",
-        "scripts/run_stage1_oos_eval.py",
-        "src/training/train.py",
-        "configs/**"
-      ],
-      "interface_contract": {
-        "symbols": [
-          {
-            "symbol": "src.data.stage1_cache.stage1_panel_cache_path & stage1_text_bag_cache_path",
-            "signature": "stage1_panel_cache_path(root: Path, ticker_set: str, fold_id: int) -> Path; stage1_text_bag_cache_path(root: Path, ticker_set: str, fold_id: int, *, layer_mode: str = 'layer11') -> Path",
-            "notes": "Panel path strictly matches train.py: root / 'cache' / f'stage1_panel_{ticker_set}_fold{fold_id}.npz'. Text bag path strictly enforces fold_id >= 1: root / 'cache' / f'stage1_text_bags_{ticker_set}_{layer_mode}_fold{fold_id}.npz'."
-          },
-          {
-            "symbol": "src.data.stage1_cache.load_ticker_ohlcv",
-            "signature": "(prices_dir: Path, ticker: str) -> pd.DataFrame",
-            "notes": "Reads FNSPID per-ticker CSV (case-insensitive Date/Open/High/Low/Close/Volume), normalizes dates, sorts ascending, drops duplicate dates."
-          },
-          {
-            "symbol": "src.data.stage1_cache.build_stage1_panel_arrays",
-            "signature": "(ticker_frames: Mapping[str, pd.DataFrame], spy_df: pd.DataFrame, vix_series: pd.Series | pd.DataFrame, tickers: Sequence[str], *, start_date: str | None = '2015-01-01', end_date: str | None = '2023-12-31') -> dict[str, np.ndarray]",
-            "shapes": {
-              "calendar": "[T] datetime64[ns] (or ISO string array on save)",
-              "tickers": "[N] str",
-              "endo_panel": "[T, N, 3] float32",
-              "exo_panel": "[T, N, 19] float32 (12 orthogonal tech + 7 SPY/VIX macro)",
-              "close_panel": "[T, N] float64",
-              "is_tradable_panel": "[T, N] bool"
-            },
-            "notes": "Aligns all N tickers onto SPY's NYSE calendar without lookahead; missing ticker-days set is_tradable_panel[t, k] = False and zero-fill features."
-          },
-          {
-            "symbol": "src.data.stage1_cache.save_stage1_panel_cache & load_stage1_panel_cache",
-            "signature": "save_stage1_panel_cache(cache_path: Path, panel: Mapping[str, Any]) -> Path; load_stage1_panel_cache(cache_path: Path) -> dict[str, Any]"
-          },
-          {
-            "symbol": "src.data.stage1_cache.extract_finbert_hidden_states",
-            "signature": "(texts: Sequence[str], *, model_name: str = 'ProsusAI/finbert', layer_mode: Literal['layer11', 'scalar_mix'] = 'layer11', batch_size: int = 32, max_length: int = 256, device: str | torch.device | None = None) -> np.ndarray",
-            "shapes": {
-              "return (layer11)": "[N_articles, 768] float32 (attention-masked token mean pooling of layer 11)",
-              "return (scalar_mix)": "[N_articles, 4, 768] float32 (attention-masked token mean pooling of layers 9..12)"
-            },
-            "notes": "Lazy-imports transformers so unit/smoke tests never download HuggingFace weights."
-          },
-          {
-            "symbol": "src.data.stage1_cache.build_fold_text_bag_cache & save_stage1_text_bag_cache & load_stage1_text_bag_cache",
-            "signature": "build_fold_text_bag_cache(news_by_ticker: Mapping[str, pd.DataFrame], calendar: pd.DatetimeIndex, tickers: Sequence[str], fold_id: int, *, encoder_fn: Callable[[Sequence[str]], np.ndarray], max_articles_per_day: int = 8, article_field: str = 'Lsa_summary', article_fallback: str = 'title', market_tz: str = 'America/New_York', close_hour: int = 16, close_minute: int = 0) -> dict[str, Any]",
-            "shapes": {
-              "bag_embs": "[T, N, M_max, 768] or [T, N, M_max, 4, 768] float32",
-              "bag_mask": "[T, N, M_max] bool",
-              "msg_count": "[T, N] int64"
-            },
-            "notes": "Uses bind_news_to_sessions (16:00 America/New_York) and pack_daily_news_bags per ticker; injectable encoder_fn enables offline synthetic tests."
-          },
-          {
-            "symbol": "src.data.panel_dataset.SynchronizedPanelDataset",
-            "signature": "Add optional keyword args bag_embs_panel: np.ndarray | None = None, bag_mask_panel: np.ndarray | None = None, msg_count_panel: np.ndarray | None = None (backward-compatible). When provided, __getitem__ includes bag_embs [N, L, M, ...], bag_mask [N, L, M] bool, msg_count [N, L] int64.",
-            "notes": "Existing tests/test_panel_basis_revin_smoke.py must remain 100% green without changes."
-          }
-        ],
-        "invariants": [
-          "Zero TreeSHAP and zero rFFT; SPY/VIX strictly aligned causally onto NYSE calendar",
-          "Fold-isolated cache filenames (_fold{f}) enforced for both panel and FinBERT text bags",
-          "16:00 America/New_York Next-Session Binding applied to all news rows before packing daily bags",
-          "Zero HuggingFace downloads and zero reads from data/ in smoke tests"
-        ]
-      },
-      "grounding_refs": [
-        "Articles/text/Диплом_v2.md | Section 5.1.1 (N=61 NYSE synchronized panel, is_tradable[t, k], FinBERT layer 11 / Scalar Mix 9-12, 16:00 America/New_York, _fold{f} cache)",
-        "Articles/text/Драфт_отчета_v6.md | Section 3.1 & 3.3",
-        "Articles/data/fnspid.pdf | page 4-5 | Table 2 & News schema (Date, Symbol, Headline, Lsa_summary)",
-        "Articles/models/text/FinBERT_Araci_2019.pdf | page 4 | Section 3.1.5 (12 layers, 768D)"
-      ]
-    },
-    {
-      "task_id": "t3-stage1-oos-eval-runner",
-      "branch_name": "sprint-3/t3-stage1-oos-eval-runner",
-      "depends_on": [
-        "t1-run-summary-envelope"
-      ],
-      "summary": "Implement Stage 1 OOS 2021-2023 stitched statistical evaluation runner (fold-isolated Val-2 -> Test asymmetric CQR+ACI, Phase 1/2 scoring, per-ticker LR_uc/LR_cc/DQ_OOS via Wilson HMP, one-sided left-tail Z2, panel DM/Giacomini-White HAC, Holm-Bonferroni, Hansen MCS) emitting artifacts/runs/<run_id>/summary.json compatible with scripts/compare_runs.py.",
-      "allowed_paths": [
-        "src/evaluation/oos_pipeline.py",
-        "scripts/run_stage1_oos_eval.py",
-        "tests/test_stage1_oos_eval_smoke.py",
-        "docs/reports/sprint-3/task-t3-stage1-oos-eval-runner.md"
-      ],
-      "forbidden_paths": [
-        "Articles/**",
-        "data/**",
-        "outputs/**",
-        "mlruns/**",
-        "artifacts/**",
-        "docs/STATE.md",
-        "docs/NEXT_STEP.md",
-        "pyproject.toml",
-        "uv.lock",
-        "scripts/compare_runs.py",
-        "src/data/__init__.py",
-        "src/utils/__init__.py",
-        "src/models/__init__.py",
-        "src/features/__init__.py",
-        "src/evaluation/__init__.py",
-        "src/utils/run_summary.py",
+        "src/training/__init__.py",
+        "src/models/baselines_econometric.py",
+        "src/models/timexer_qr.py",
+        "src/models/text_mil.py",
         "src/evaluation/asymmetric_cqr_aci.py",
-        "src/evaluation/stage1_scoring.py",
-        "src/evaluation/econometric_tests.py",
-        "src/data/stage1_cache.py",
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
+        "src/data/indexed_text_bags.py",
         "src/data/panel_dataset.py",
         "src/training/train.py",
+        "scripts/run_stage1_matrix.py",
         "configs/**"
       ],
       "interface_contract": {
         "symbols": [
           {
-            "symbol": "src.evaluation.oos_pipeline.FoldPredictions",
-            "signature": "@dataclass(frozen=True) with fields: fold_id: int, val2_preds [T_val2, N, H, Q], val2_targets [T_val2, N, H], val2_valid [T_val2, N], test_preds [T_test, N, H, Q], test_targets [T_test, N, H], test_valid [T_test, N], msg_vol_test [T_test] | None = None, sigma_test [T_test] | None = None"
+            "symbol": "src.training.econometric_runner.ECONOMETRIC_MODELS",
+            "signature": "frozenset[str] = frozenset({'qr_ridge', 'gjr_garch', 'caviar_as'})"
           },
           {
-            "symbol": "src.evaluation.oos_pipeline.stitch_calibrated_oos_folds",
-            "signature": "(folds: Sequence[FoldPredictions], *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250) -> dict[str, np.ndarray]",
-            "notes": "Calibrates EACH fold strictly isolated on its OWN Val-2 split via calibrate_panel_asymmetric_cqr_aci, then concatenates OOS test trajectories chronologically along axis 0 (2021-2023 stitched OOS)."
+            "symbol": "src.training.econometric_runner.predict_econometric_split",
+            "signature": "(model_name: Literal['qr_ridge', 'gjr_garch', 'caviar_as'], *, endo_panel: np.ndarray, exo_panel: np.ndarray, close_panel: np.ndarray, is_tradable_panel: np.ndarray, train_indices: np.ndarray, eval_indices: np.ndarray, lookback: int = 96, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, l2_alpha: float = 1e-2, qr_max_iter: int = 100, min_history: int = 120, max_history: int | None = None, refit_every: int = 1, max_train_windows: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]",
+            "shapes": {
+              "preds": "[T_eval, N, H, Q] float64",
+              "targets": "[T_eval, N, H] float64",
+              "valid_mask": "[T_eval, N] bool"
+            },
+            "notes": "Strictly causal: for qr_ridge fits RobustExoScaler + QRRidgeBaseline strictly on train_indices (with selective_revin_stage1 per window and direct cumulative log-return targets); for gjr_garch and caviar_as passes causal return history returns[:end_idx, k] (optionally capped to last max_history bars) to GJRGARCHSkewTBaseline.fit_predict / CAViaRASBaseline.fit_predict without touching future bars."
           },
           {
-            "symbol": "src.evaluation.oos_pipeline.audit_stitched_oos_model",
-            "signature": "(stitched: Mapping[str, np.ndarray], *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, seed: int = 0) -> dict[str, float]",
-            "notes": "Computes Phase 1 (raw_*) & Phase 2 (cal_*) scores via evaluate_stage1_scores, plus per-ticker pass rates (p >= 0.05) for left & right LR_uc, LR_cc, DQ_OOS via non_overlapping_hmp_test (Wilson HMP), and left-tail-only acerbi_szekely_z2 pass rates across anchor horizons h in {1, 5, 10}."
+            "symbol": "src.training.econometric_runner.run_stage1_econometric_fold",
+            "signature": "(model_name: Literal['qr_ridge', 'gjr_garch', 'caviar_as'], *, data_root: Path | str, output_dir: Path | str, run_id: str, runs_dir: Path | str = Path('artifacts/runs'), ticker_set: str = 'paper', fold_id: int = 3, lookback: int = 96, horizon: int = 10, embargo_bars: int = 14, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250, l2_alpha: float = 1e-2, qr_max_iter: int = 100, min_history: int = 120, max_history: int | None = None, refit_every: int = 1, max_train_windows: int | None = None, max_eval_windows: int | None = None) -> dict[str, float]",
+            "notes": "Loads stage1_panel_{ticker_set}_fold{fold_id}.npz via stage1_panel_cache_path/load_stage1_panel_cache, splits via stage1_walk_forward_splits, generates Val-2 & Test predictions, runs calibrate_panel_asymmetric_cqr_aci and evaluate_stage1_scores, saves val2_predictions.pt, test_predictions.pt, calibrated_predictions.pt (exact dict keys: preds, targets, valid_mask, quantiles matching run_stage1_training), metrics.json, and emits runs_dir/run_id/summary.json via write_run_summary (wrapping exceptions to emit status='oom'/'failed' before re-raising)."
           },
           {
-            "symbol": "src.evaluation.oos_pipeline.compare_stitched_oos_models",
-            "signature": "(stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 300, seed: int = 0) -> dict[str, Any]",
-            "notes": "Computes per-model audit_stitched_oos_model, pairwise panel_diebold_mariano & panel_giacomini_white (Newey-West HAC, L_HAC = h - 1) on L_FZ0/WQL/Winkler/CRPS, holm_bonferroni FWER adjustment, and Hansen model_confidence_set (block_len = max(h, 10))."
-          },
-          {
-            "symbol": "src.evaluation.oos_pipeline.run_oos_evaluation_and_emit_summary",
-            "signature": "(run_id: str, stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str, runs_dir: Path | str = Path('artifacts/runs'), quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 300, seed: int = 0) -> tuple[dict[str, Any], Path]",
-            "notes": "Writes full oos_report.json and deterministic summary.json via src.utils.run_summary.write_run_summary; catches runtime/OOM exceptions to emit status='oom'/'failed' cleanly."
-          },
-          {
-            "symbol": "scripts/run_stage1_oos_eval.py",
-            "signature": "CLI accepting --run-id, --model-spec NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR (loading val2_predictions.pt & test_predictions.pt), --reference-model, --runs-dir, --alpha, --gamma, --window-size, --mc-samples, --n-boot"
+            "symbol": "scripts/run_stage1_econometric.py",
+            "signature": "CLI accepting --model {qr_ridge,gjr_garch,caviar_as}, --data-root, --ticker-set {dev,paper}, --fold {1,2,3}, --output-dir, --run-id, --runs-dir, --lookback, --horizon, --embargo-bars, --alpha, --gamma, --window-size, --l2-alpha, --qr-max-iter, --min-history, --max-history, --refit-every, --max-train-windows, --max-eval-windows"
           }
         ],
         "invariants": [
-          "Fold-isolated Val-2 warmup: perturbing Fold 2 Val-2 produces zero change in Fold 1 or Fold 3 calibrated OOS outputs",
-          "Left-tail-only Acerbi-Szekely Z2 and separate left/right tail LR_uc, LR_cc, DQ_OOS pass rates in [0, 1]",
-          "Emitted summary.json parses cleanly via scripts.compare_runs.load_run_summary with status_label == 'OK' and finite metrics"
+          "Saved val2_predictions.pt and test_predictions.pt load cleanly into scripts/run_stage1_oos_eval.py::_load_model_folds",
+          "Emitted summary.json parses cleanly via scripts.compare_runs.load_run_summary with status_label == 'OK' and finite metrics",
+          "Strict causality: perturbing Test prices/returns produces zero change in Val-2 predictions or earlier Test origins",
+          "Smoke tests run exclusively on synthetic tmp_path caches (N=3, L=32/96, H=10, Q=15) with zero reads from data/ and zero writes to repo artifacts/"
         ]
       },
       "grounding_refs": [
-        "Articles/text/Диплом_v2.md | Section 5.1.2 & 5.2.1-5.2.3 (Expanding Walk-Forward OOS 2021-2023 stitching, fold-isolated M=250 warmup, exact/MC non-overlapping Wilson HMP, left-tail Z2, panel DM/GW NW-HAC, Holm, MCS)",
-        "Articles/text/Драфт_отчета_v6.md | Section 4.1-4.4",
+        "Articles/text/Диплом_v2.md | Section 5.1.3 Table 5.1 (QR-Ridge, GJR-GARCH(1,1) Skew-t, CAViaR-AS)",
+        "Articles/models/TSmodels/Engle_Manganelli_2004_CAViaR_correct.pdf | p. 9, 33 | Eq. 5",
         ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema"
       ]
     },
     {
-      "task_id": "t4-train-summary-and-text-cache-wiring",
-      "branch_name": "sprint-3/t4-train-summary-and-text-cache-wiring",
-      "depends_on": [
-        "t1-run-summary-envelope",
-        "t2-stage1-panel-cache-and-finbert"
-      ],
-      "summary": "Wire fold-isolated FinBERT text-bag caches into build_stage1_panel_loaders, save val2_predictions.pt for OOS stitching, and emit deterministic artifacts/runs/<run_id>/summary.json (ok/failed/oom/nan_detected) in run_stage1_training, verified by a 1-batch smoke test against scripts/compare_runs.py.",
+      "task_id": "t2-stage1-model-ablations",
+      "branch_name": "sprint-4/t2-stage1-model-ablations",
+      "depends_on": [],
+      "summary": "Implement Stage 1 model-side ablations across Axes 1-4: TimeXerQR mode='M2' (early text concat), NaiveMeanTextEncoder (T1), monotonicity_mode in {none, softplus, pava, chernozhukov} (N0/N1/N2/N3), and decoding_mode in {direct, recursive} (D2/D1), plus Hydra configs timexer_qr_m2.yaml and timexer_qr_d1.yaml.",
       "allowed_paths": [
-        "src/training/train.py",
-        "tests/test_train_summary_smoke.py",
-        "docs/reports/sprint-3/task-t4-train-summary-and-text-cache-wiring.md"
+        "src/models/timexer_qr.py",
+        "src/models/text_mil.py",
+        "configs/model/timexer_qr_m2.yaml",
+        "configs/model/timexer_qr_d1.yaml",
+        "tests/test_stage1_ablations_models_smoke.py",
+        "docs/reports/sprint-4/task-t2-stage1-model-ablations.md"
       ],
       "forbidden_paths": [
         "Articles/**",
@@ -311,35 +136,209 @@
         "src/models/__init__.py",
         "src/features/__init__.py",
         "src/evaluation/__init__.py",
-        "src/utils/run_summary.py",
-        "src/data/stage1_cache.py",
-        "src/data/panel_dataset.py",
+        "src/training/__init__.py",
+        "configs/model/timexer_qr.yaml",
+        "src/training/econometric_runner.py",
+        "scripts/run_stage1_econometric.py",
+        "src/evaluation/asymmetric_cqr_aci.py",
         "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
+        "src/data/indexed_text_bags.py",
+        "src/data/panel_dataset.py",
+        "src/training/train.py",
+        "scripts/run_stage1_matrix.py"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.models.timexer_qr.pava_isotonic_projection",
+            "signature": "(q: torch.Tensor) -> torch.Tensor",
+            "notes": "Non-decreasing Pool Adjacent Violators Algorithm (PAVA) projection along last dim Q for [..., Q] tensor; preserves dtype/device, exact L2 projection onto monotone cone {q_1 <= ... <= q_Q}, producing flat averaged blocks on violated segments [Chernozhukov_2010_Noncrossing_correct.pdf | p. 3, 19, 21]."
+          },
+          {
+            "symbol": "src.models.timexer_qr.TimeXerQR",
+            "signature": "Extend __init__ backward-compatibly with mode: Literal['M0', 'M1', 'M2', 'M3'] = 'M3', monotonicity_mode: Literal['none', 'softplus', 'pava', 'chernozhukov'] = 'chernozhukov', decoding_mode: Literal['direct', 'recursive'] = 'direct'.",
+            "notes": "M2 (early concat): concatenates x_text [B, L, d_text] with x_endo [B, L, d_endo] before patch_proj ((d_endo + d_text) * patch_len -> d_model), while x_exo uses exo_embed + Cross-Attention (no text variate tokens in Cross-Attention). N1 (softplus): q_tilde[..., 0] = raw[..., 0], q_tilde[..., 1:] = cumsum(softplus(raw[..., 1:])) + q_tilde[..., :1] (always monotone in train & eval). N2 (pava): raw in train(), pava_isotonic_projection(q_hat) in eval(). N0 (none): no post-hoc sorting. N3 (chernozhukov, default): torch.sort in eval() only. D1 (recursive): 1-step head [B, 1, Q] rolled iteratively h=1..H by feeding back predicted 1-step standardized median into endogenous return channel (sliding lookback by 1 bar, carrying non-return endo/exo/text causally) and accumulating cumulative standardized quantiles before diffusion denormalization."
+          },
+          {
+            "symbol": "src.models.text_mil.NaiveMeanTextEncoder",
+            "signature": "class NaiveMeanTextEncoder(nn.Module) with __init__(raw_dim: int = 768, d_bot: int = 64, d_out: int = 16, dropout: float = 0.4, layer_mode: Literal['layer11', 'scalar_mix'] = 'layer11') and forward(bag_embs, bag_mask, msg_count, *, return_weights: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]",
+            "shapes": {
+              "output": "[B, L, d_out + 1] float32 (16D daily mean-pooled FinBERT projection + ln(1 + MsgVol), s_empty = 0 on empty days)"
+            },
+            "notes": "Axis 2 T1 baseline: uniform masked arithmetic mean over valid articles in each day's bag (no Gated Attention MIL), followed by regularized projection to d_out and zero-masking for empty days."
+          },
+          {
+            "symbol": "configs/model/timexer_qr_m2.yaml & configs/model/timexer_qr_d1.yaml",
+            "signature": "Hydra model configs for M2 (mode: M2) and D1 (decoding_mode: recursive), matching configs/model/timexer_qr.yaml structure."
+          }
+        ],
+        "invariants": [
+          "All existing TimeXerQR defaults (M3, chernozhukov, direct) preserve exact behavior; tests/test_timexer_qr_smoke.py and tests/test_text_mil_smoke.py remain 100% green",
+          "M2, T1 (NaiveMeanTextEncoder), N0/N1/N2/N3, and D1 all pass 1-batch forward + backward smoke tests (batch_size=2, L=96, H=10, Q=15) with finite gradients and zero NaN/Inf",
+          "N1 guarantees zero crossing in both train() and eval(); N2 and N3 guarantee zero crossing in eval() while keeping raw gradients in train(); PAVA produces flat plateaus on inverted inputs whereas Chernozhukov preserves sorted values"
+        ]
+      },
+      "grounding_refs": [
+        "Articles/text/Диплом_v2.md | Section 5.2.2 Table 5.2 (Axes 1-4: M2, T1, N0-N3, D1 vs D2) & Glossary (p. 1108, 1119)",
+        "Articles/text/Драфт_отчета_v6.md | Section 3.2 (Softplus increments from tau_1=0.005, PAVA flat segments) & Section 5.2 (T1 Naive Daily Mean Pooling, M2 Early Concat)",
+        "Articles/models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | p. 3, 19, 21 | Isotonization (PAVA) vs Rearrangement"
+      ]
+    },
+    {
+      "task_id": "t3-static-split-cqr-and-oos-axis4",
+      "branch_name": "sprint-4/t3-static-split-cqr-and-oos-axis4",
+      "depends_on": [],
+      "summary": "Implement Axis 4 calibration ablations C0 (raw passthrough) and C1 (static Split-CQR fitted once on Val-2) alongside C2 (h-lagged asymmetric CQR+ACI) in asymmetric_cqr_aci.py, oos_pipeline.py, and scripts/run_stage1_oos_eval.py.",
+      "allowed_paths": [
+        "src/evaluation/asymmetric_cqr_aci.py",
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
+        "tests/test_axis4_calibration_modes_smoke.py",
+        "docs/reports/sprint-4/task-t3-static-split-cqr-and-oos-axis4.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "artifacts/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/compare_runs.py",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/training/__init__.py",
+        "src/training/econometric_runner.py",
+        "scripts/run_stage1_econometric.py",
+        "src/models/timexer_qr.py",
+        "src/models/text_mil.py",
+        "src/data/indexed_text_bags.py",
+        "src/data/panel_dataset.py",
+        "src/training/train.py",
+        "scripts/run_stage1_matrix.py",
         "configs/**"
       ],
       "interface_contract": {
         "symbols": [
           {
-            "symbol": "src.training.train.build_stage1_panel_loaders",
-            "signature": "(cfg: DictConfig) -> tuple[DataLoader, DataLoader, DataLoader, DataLoader]",
-            "notes": "Uses load_stage1_panel_cache(stage1_panel_cache_path(...)) and, when cfg.data.text.enabled is true and stage1_text_bag_cache_path(...) exists, loads fold-isolated FinBERT bag_embs/bag_mask/msg_count into SynchronizedPanelDataset (raising clear FileNotFoundError if a multimodal model requiring text has no text bag cache)."
+            "symbol": "src.evaluation.asymmetric_cqr_aci.CALIBRATION_MODES",
+            "signature": "frozenset[str] = frozenset({'raw', 'static_split_cqr', 'asymmetric_cqr_aci'})"
           },
           {
-            "symbol": "src.training.train.run_stage1_training",
-            "signature": "(cfg: DictConfig, train_loader: DataLoader, val1_loader: DataLoader, val2_loader: DataLoader, test_loader: DataLoader, *, device: torch.device | None = None, run_id: str | None = None, runs_dir: Path | str | None = None) -> dict[str, float]",
-            "notes": "Saves val2_predictions.pt alongside test_predictions.pt and calibrated_predictions.pt. Emits deterministic summary.json via write_run_summary at resolved runs_dir / run_id / 'summary.json' (defaulting run_id to cfg.experiment.get('run_id') or cfg.experiment.name and runs_dir to cfg.paths.get('runs_dir', 'artifacts/runs')). Detects non-finite losses/metrics (nan_detected) and wraps execution so OOM/runtime failures still emit status='oom'/'failed' summary.json before re-raising."
+            "symbol": "src.evaluation.asymmetric_cqr_aci.calibrate_panel_static_split_cqr",
+            "signature": "(val_preds: np.ndarray, val_targets: np.ndarray, test_preds: np.ndarray, test_targets: np.ndarray, *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, val_valid_mask: np.ndarray | None = None, test_valid_mask: np.ndarray | None = None) -> AsymmetricCQRACIResult",
+            "notes": "Axis 4 C1 (Cal-1 Static Split-CQR, Romano et al. 2019 Eq. 9-11): per ticker k and horizon h independently, computes static finite_sample_conformal_quantile at level alpha/2 on Val-2 left residuals (q_low - y) and right residuals (y - q_high), applies constant eta_left[t, k, h] and eta_right[t, k, h] across all Test dates with zero online ACI adaptation (alpha_left_traj == alpha/2, alpha_right_traj == alpha/2, es_cal = es_raw + eta_left). Zero cross-ticker pooling and zero Test leakage."
+          },
+          {
+            "symbol": "src.evaluation.asymmetric_cqr_aci.calibrate_panel_raw_passthrough",
+            "signature": "(test_preds: np.ndarray, test_targets: np.ndarray, *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, test_valid_mask: np.ndarray | None = None) -> AsymmetricCQRACIResult",
+            "notes": "Axis 4 C0 (Cal-0 Raw QR): zero conformal shift (eta_left = 0, eta_right = 0, lower_cal = q_low, upper_cal = q_high, es_cal = es_raw) in the exact AsymmetricCQRACIResult contract."
+          },
+          {
+            "symbol": "src.evaluation.oos_pipeline.stitch_calibrated_oos_folds",
+            "signature": "Add backward-compatible keyword arg calibration_mode: Literal['raw', 'static_split_cqr', 'asymmetric_cqr_aci'] = 'asymmetric_cqr_aci' dispatching cleanly to calibrate_panel_raw_passthrough (C0), calibrate_panel_static_split_cqr (C1), or calibrate_panel_asymmetric_cqr_aci (C2)."
+          },
+          {
+            "symbol": "scripts/run_stage1_oos_eval.py",
+            "signature": "Add --calibration-mode {raw,static_split_cqr,asymmetric_cqr_aci} (default asymmetric_cqr_aci) forwarded to stitch_calibrated_oos_folds."
           }
         ],
         "invariants": [
-          "1-batch synthetic smoke test builds panel + FinBERT text-bag caches in tmp_path, loads via build_stage1_panel_loaders, runs run_stage1_training (1 epoch, batch_size=2, N=4, L=96, H=10, Q=15, num_workers=0), verifies val2_predictions.pt + summary.json creation, and checks scripts.compare_runs.load_run_summary == 'OK' and build_markdown_table output",
-          "Failure/NaN smoke test verifies status='failed' and nan_detected=True emit valid JSON recognized by scripts.compare_runs",
-          "Existing tests/test_stage1_train_wiring_smoke.py and full pytest suite remain 100% green without writing into repo artifacts/"
+          "C1 static Split-CQR eta_left and eta_right are strictly constant over Test time axis t and invariant to any perturbation of Test targets (zero Test leakage) and to other tickers (strict ticker isolation)",
+          "C0 raw passthrough satisfies eta_left == 0, eta_right == 0, lower_cal == q_low, upper_cal == q_high",
+          "Existing tests/test_asymmetric_cqr_aci_smoke.py and tests/test_stage1_oos_eval_smoke.py remain 100% green"
         ]
       },
       "grounding_refs": [
-        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema & Separation of Concerns",
-        "scripts/compare_runs.py | load_run_summary & build_markdown_table",
-        "Articles/text/Диплом_v2.md | Section 5.1.1-5.1.2 (4-stage split, Val-2 predictions for fold-isolated OOS stitching)"
+        "Articles/text/Диплом_v2.md | Section 5.2.2 Table 5.2 (Axis 4: C0 Raw, C1 Static Split-CQR, C2 Asymmetric CQR+ACI) & Section 5.3.1 Table 5.3 (Cal-0, Cal-1)",
+        "Articles/models/TSmodels/Romano_2019_CQR.pdf | p. 4-5, 18 | Eq. (9)-(11), Lemma 2"
+      ]
+    },
+    {
+      "task_id": "t4-indexed-text-bags-wiring-and-matrix-driver",
+      "branch_name": "sprint-4/t4-indexed-text-bags-wiring-and-matrix-driver",
+      "depends_on": [
+        "t1-econometric-cli-runner",
+        "t2-stage1-model-ablations",
+        "t3-static-split-cqr-and-oos-axis4"
+      ],
+      "summary": "Eliminate the ~4.6 GB/batch dense bag_embs /dev/shm bottleneck via compact IndexedTextBagStore (encoding only unique non-empty (date, ticker) slots per batch with optional fp16 storage), wire all Stage 1 ablations (M2, T1, N0-N3, D1, C0-C2) into src/training/train.py, and add resume-safe scripts/run_stage1_matrix.py for /experiment-orchestrator.",
+      "allowed_paths": [
+        "src/data/indexed_text_bags.py",
+        "src/data/panel_dataset.py",
+        "src/training/train.py",
+        "scripts/run_stage1_matrix.py",
+        "tests/test_indexed_text_and_matrix_smoke.py",
+        "docs/reports/sprint-4/task-t4-indexed-text-bags-wiring-and-matrix-driver.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "artifacts/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/compare_runs.py",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/training/__init__.py",
+        "src/training/econometric_runner.py",
+        "scripts/run_stage1_econometric.py",
+        "src/models/timexer_qr.py",
+        "src/models/text_mil.py",
+        "src/evaluation/asymmetric_cqr_aci.py",
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
+        "configs/**"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.data.indexed_text_bags.IndexedTextBagStore",
+            "signature": "class IndexedTextBagStore with from_dense_arrays(bag_embs: np.ndarray, bag_mask: np.ndarray, msg_count: np.ndarray, *, storage_dtype: Literal['float16', 'float32'] = 'float16') -> IndexedTextBagStore and encode_windows(date_idx: torch.Tensor, lookback: int, text_encoder: nn.Module, device: torch.device) -> torch.Tensor",
+            "shapes": {
+              "encode_windows output": "[B_dates, N, lookback, d_out + 1] float32"
+            },
+            "notes": "Compacts [T, N, M, ...] dense arrays from existing stage1_text_bags_*.npz caches into compact non-empty slot arrays + int32 cell_to_slot [T, N] (-1 for empty days). encode_windows finds unique dates across [end_idx - lookback, end_idx), encodes ONLY unique non-empty (date, ticker) slots once via text_encoder, scatters into [U_dates, N, d_out + 1] (zeros for empty cells), and gathers [B_dates, N, lookback, d_out + 1]. Exact mathematical match with dense text_encoder in eval() mode."
+          },
+          {
+            "symbol": "src.data.panel_dataset.SynchronizedPanelDataset",
+            "signature": "Add backward-compatible kwargs text_bag_mode: Literal['dense', 'indexed'] = 'dense' and text_bag_store: IndexedTextBagStore | None = None. In 'indexed' mode, __getitem__ omits dense bag_embs/bag_mask/msg_count so DataLoader batches pass only date_idx [B_dates] through /dev/shm.",
+            "notes": "Default text_bag_mode='dense' keeps all existing tests (test_panel_basis_revin_smoke.py, test_stage1_panel_cache_smoke.py) 100% green without modification."
+          },
+          {
+            "symbol": "src.training.train",
+            "signature": "Update _resolve_model_spec, _model_uses_text, build_model, build_text_encoder, build_stage1_panel_loaders, _resolve_panel_text, train_stage1_epoch, evaluate_stage1_panel, and run_stage1_training to: (1) support M2, monotonicity_mode (N0/N1/N2/N3), decoding_mode (D1/D2), text.aggregation ('gated_mil' vs 'naive_mean' T1), and calibration.mode ('raw'/'static_split_cqr'/'asymmetric_cqr_aci'); (2) use IndexedTextBagStore + text_bag_mode='indexed' in build_stage1_panel_loaders by default (preserving dense batch fallback in _resolve_panel_text for synthetic tests).",
+            "notes": "Existing tests/test_stage1_train_wiring_smoke.py and tests/test_train_summary_smoke.py must remain 100% green."
+          },
+          {
+            "symbol": "scripts/run_stage1_matrix.py",
+            "signature": "Resume-safe Stage 1 matrix generator & CLI (--suite {core,ablations,econometric,all}, --models, --folds, --seeds, --ticker-set, --data-root, --runs-dir, --outputs-root, --dry-run, --execute) building deterministic Stage1Job specs for all Table 5.1 models and Table 5.2 ablations across folds 1-3 and seeds (42, 123, 456, 789, 2024), automatically skipping runs whose runs_dir/<run_id>/summary.json already has status=='ok' and nan_detected==False."
+          }
+        ],
+        "invariants": [
+          "In eval() mode with storage_dtype='float32', IndexedTextBagStore.encode_windows matches dense text_encoder(bag_embs, bag_mask, msg_count) within atol=1e-5 for both GatedAttentionMILTextEncoder (T2) and NaiveMeanTextEncoder (T1), and matches within atol=1e-2 with storage_dtype='float16'",
+          "Indexed DataLoader batches contain zero bag_embs tensors (eliminating ~4.6 GB/batch /dev/shm pressure) while preserving gradients to text_encoder parameters during train_stage1_epoch",
+          "run_stage1_matrix.py skips completed status=='ok' summary.json runs and retries failed/missing/nan runs cleanly in --dry-run and --execute modes",
+          "1-batch smoke tests verify M2, T1, N1, N2, D1, C1 end-to-end through run_stage1_training and scripts.compare_runs.load_run_summary == 'OK' in tmp_path (zero writes to repo artifacts/)"
+        ]
+      },
+      "grounding_refs": [
+        "Articles/text/Диплом_v2.md | Section 5.1.3 Table 5.1 & Section 5.2.2 Table 5.2",
+        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema",
+        "scripts/compare_runs.py | load_run_summary"
       ]
     }
   ]
