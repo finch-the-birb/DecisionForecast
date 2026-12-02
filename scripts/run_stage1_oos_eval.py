@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from src.evaluation.asymmetric_cqr_aci import CALIBRATION_MODES
 from src.evaluation.oos_pipeline import (
     FoldPredictions,
     run_oos_evaluation_and_emit_summary,
@@ -157,6 +158,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rolling conformal residual window size M (default: 250).",
     )
     parser.add_argument(
+        "--calibration-mode",
+        choices=("raw", "static_split_cqr", "asymmetric_cqr_aci"),
+        default="asymmetric_cqr_aci",
+        help="Axis 4 calibration mode: raw (C0), static_split_cqr (C1), or asymmetric_cqr_aci (C2, default).",
+    )
+    parser.add_argument(
         "--mc-samples",
         type=int,
         default=500,
@@ -210,6 +217,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         anchor_horizons = _parse_anchor_horizons(args.anchor_horizons)
+        calibration_mode = str(args.calibration_mode)
+        if calibration_mode not in CALIBRATION_MODES:
+            raise ValueError(
+                f"Unsupported --calibration-mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+            )
         stitched_by_model: dict[str, dict[str, np.ndarray]] = {}
         for name, fold_dirs in model_specs.items():
             folds = _load_model_folds(fold_dirs)
@@ -219,6 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 alpha=float(args.alpha),
                 gamma=float(args.gamma),
                 window_size=int(args.window_size),
+                calibration_mode=args.calibration_mode,
             )
 
         summary_emitted = True

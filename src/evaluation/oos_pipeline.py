@@ -18,11 +18,16 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
-from src.evaluation.asymmetric_cqr_aci import calibrate_panel_asymmetric_cqr_aci
+from src.evaluation.asymmetric_cqr_aci import (
+    CALIBRATION_MODES,
+    calibrate_panel_asymmetric_cqr_aci,
+    calibrate_panel_raw_passthrough,
+    calibrate_panel_static_split_cqr,
+)
 from src.evaluation.econometric_tests import (
     acerbi_szekely_z2,
     holm_bonferroni,
@@ -136,10 +141,17 @@ def stitch_calibrated_oos_folds(
     alpha: float = 0.10,
     gamma: float = 0.005,
     window_size: int = 250,
+    calibration_mode: Literal[
+        "raw", "static_split_cqr", "asymmetric_cqr_aci"
+    ] = "asymmetric_cqr_aci",
 ) -> dict[str, np.ndarray]:
     """Calibrate each fold isolated on its own Val-2 split and stitch Test trajectories chronologically."""
     if not folds:
         raise ValueError("folds must be a non-empty sequence")
+    if calibration_mode not in CALIBRATION_MODES:
+        raise ValueError(
+            f"Unsupported calibration_mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+        )
 
     taus = _validate_quantiles(quantiles)
     ordered_folds = sorted(folds, key=lambda f: int(f.fold_id))
@@ -189,19 +201,39 @@ def stitch_calibrated_oos_folds(
                 f"Fold {fid} dims (N, H, Q)={panel_dims} do not match fold 1 dims {ref_shape}"
             )
 
-        # Strictly fold-isolated Val-2 -> Test CQR+ACI calibration (zero cross-fold leakage).
-        cal_res = calibrate_panel_asymmetric_cqr_aci(
-            val2_preds,
-            val2_targets,
-            test_preds,
-            test_targets,
-            quantiles=taus.tolist(),
-            alpha=alpha,
-            gamma=gamma,
-            window_size=window_size,
-            valid_cal=val2_valid,
-            valid_test=test_valid,
-        )
+        # Strictly fold-isolated Val-2 -> Test Axis 4 calibration (zero cross-fold leakage).
+        if calibration_mode == "raw":
+            cal_res = calibrate_panel_raw_passthrough(
+                test_preds,
+                test_targets,
+                quantiles=taus.tolist(),
+                alpha=alpha,
+                test_valid_mask=test_valid,
+            )
+        elif calibration_mode == "static_split_cqr":
+            cal_res = calibrate_panel_static_split_cqr(
+                val2_preds,
+                val2_targets,
+                test_preds,
+                test_targets,
+                quantiles=taus.tolist(),
+                alpha=alpha,
+                val_valid_mask=val2_valid,
+                test_valid_mask=test_valid,
+            )
+        else:
+            cal_res = calibrate_panel_asymmetric_cqr_aci(
+                val2_preds,
+                val2_targets,
+                test_preds,
+                test_targets,
+                quantiles=taus.tolist(),
+                alpha=alpha,
+                gamma=gamma,
+                window_size=window_size,
+                valid_cal=val2_valid,
+                valid_test=test_valid,
+            )
         assert cal_res.quantiles_cal is not None
         assert cal_res.es_cal is not None
 
