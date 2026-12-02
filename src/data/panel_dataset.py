@@ -39,6 +39,9 @@ class SynchronizedPanelDataset(Dataset):
         horizon: int = 10,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
+        bag_embs_panel: np.ndarray | None = None,
+        bag_mask_panel: np.ndarray | None = None,
+        msg_count_panel: np.ndarray | None = None,
     ) -> None:
         super().__init__()
         self.calendar = pd.DatetimeIndex(pd.to_datetime(calendar)).normalize()
@@ -106,6 +109,44 @@ class SynchronizedPanelDataset(Dataset):
                 )
         self.sample_indices = idx_arr
 
+        bag_flags = (
+            bag_embs_panel is not None,
+            bag_mask_panel is not None,
+            msg_count_panel is not None,
+        )
+        if any(bag_flags) and not all(bag_flags):
+            raise ValueError(
+                "bag_embs_panel, bag_mask_panel, and msg_count_panel must all be provided or all be None"
+            )
+        self._has_text_bags = all(bag_flags)
+        if self._has_text_bags:
+            bag_embs_arr = np.asarray(bag_embs_panel, dtype=np.float32)
+            bag_mask_arr = np.asarray(bag_mask_panel, dtype=bool)
+            msg_count_arr = np.asarray(msg_count_panel, dtype=np.int64)
+            if bag_embs_arr.ndim not in (4, 5) or bag_embs_arr.shape[:2] != (n_dates, n_tickers):
+                raise ValueError(
+                    f"bag_embs_panel must have shape ({n_dates}, {n_tickers}, M, 768[, 4]), "
+                    f"got {bag_embs_arr.shape}"
+                )
+            max_items = bag_embs_arr.shape[2]
+            if bag_mask_arr.shape != (n_dates, n_tickers, max_items):
+                raise ValueError(
+                    f"bag_mask_panel must have shape ({n_dates}, {n_tickers}, {max_items}), "
+                    f"got {bag_mask_arr.shape}"
+                )
+            if msg_count_arr.shape != (n_dates, n_tickers):
+                raise ValueError(
+                    f"msg_count_panel must have shape ({n_dates}, {n_tickers}), "
+                    f"got {msg_count_arr.shape}"
+                )
+            self.bag_embs_panel: np.ndarray | None = bag_embs_arr
+            self.bag_mask_panel: np.ndarray | None = bag_mask_arr
+            self.msg_count_panel: np.ndarray | None = msg_count_arr
+        else:
+            self.bag_embs_panel = None
+            self.bag_mask_panel = None
+            self.msg_count_panel = None
+
     def __len__(self) -> int:
         return int(self.sample_indices.shape[0])
 
@@ -156,7 +197,7 @@ class SynchronizedPanelDataset(Dataset):
         assert sigma_out.shape == (n_tickers,)
         assert tradable.shape == (n_tickers,)
 
-        return {
+        out: dict[str, torch.Tensor] = {
             "x_endo": torch.from_numpy(x_endo_out),
             "x_exo": torch.from_numpy(x_exo_out),
             "y": torch.from_numpy(y_out),
@@ -165,3 +206,30 @@ class SynchronizedPanelDataset(Dataset):
             "is_tradable": torch.from_numpy(tradable),
             "date_idx": torch.tensor(end_idx, dtype=torch.int64),
         }
+        if self._has_text_bags:
+            assert self.bag_embs_panel is not None
+            assert self.bag_mask_panel is not None
+            assert self.msg_count_panel is not None
+            max_items = self.bag_embs_panel.shape[2]
+            bag_embs_out = np.ascontiguousarray(
+                np.swapaxes(self.bag_embs_panel[start_idx:end_idx], 0, 1),
+                dtype=np.float32,
+            )
+            if not np.isfinite(bag_embs_out).all():
+                bag_embs_out = np.nan_to_num(bag_embs_out, nan=0.0, posinf=0.0, neginf=0.0)
+            bag_mask_out = np.ascontiguousarray(
+                np.swapaxes(self.bag_mask_panel[start_idx:end_idx], 0, 1),
+                dtype=bool,
+            )
+            msg_count_out = np.ascontiguousarray(
+                np.swapaxes(self.msg_count_panel[start_idx:end_idx], 0, 1),
+                dtype=np.int64,
+            )
+            assert bag_embs_out.shape[:3] == (n_tickers, self.lookback, max_items)
+            assert bag_mask_out.shape == (n_tickers, self.lookback, max_items)
+            assert msg_count_out.shape == (n_tickers, self.lookback)
+            out["bag_embs"] = torch.from_numpy(bag_embs_out)
+            out["bag_mask"] = torch.from_numpy(bag_mask_out)
+            out["msg_count"] = torch.from_numpy(msg_count_out)
+
+        return out
