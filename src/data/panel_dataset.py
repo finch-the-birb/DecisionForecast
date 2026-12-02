@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
+from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.selective_norm import selective_revin_stage1
 
 
@@ -42,6 +44,8 @@ class SynchronizedPanelDataset(Dataset):
         bag_embs_panel: np.ndarray | None = None,
         bag_mask_panel: np.ndarray | None = None,
         msg_count_panel: np.ndarray | None = None,
+        text_bag_mode: Literal["dense", "indexed"] = "dense",
+        text_bag_store: IndexedTextBagStore | None = None,
     ) -> None:
         super().__init__()
         self.calendar = pd.DatetimeIndex(pd.to_datetime(calendar)).normalize()
@@ -109,6 +113,15 @@ class SynchronizedPanelDataset(Dataset):
                 )
         self.sample_indices = idx_arr
 
+        if text_bag_mode not in ("dense", "indexed"):
+            raise ValueError(
+                f"text_bag_mode must be 'dense' or 'indexed', got {text_bag_mode!r}"
+            )
+        if text_bag_mode == "dense" and text_bag_store is not None:
+            raise ValueError("text_bag_store requires text_bag_mode='indexed'")
+        self.text_bag_mode: Literal["dense", "indexed"] = text_bag_mode
+        self.text_bag_store: IndexedTextBagStore | None = None
+
         bag_flags = (
             bag_embs_panel is not None,
             bag_mask_panel is not None,
@@ -118,34 +131,55 @@ class SynchronizedPanelDataset(Dataset):
             raise ValueError(
                 "bag_embs_panel, bag_mask_panel, and msg_count_panel must all be provided or all be None"
             )
-        self._has_text_bags = all(bag_flags)
-        if self._has_text_bags:
-            bag_embs_arr = np.asarray(bag_embs_panel, dtype=np.float32)
-            bag_mask_arr = np.asarray(bag_mask_panel, dtype=bool)
-            msg_count_arr = np.asarray(msg_count_panel, dtype=np.int64)
-            if bag_embs_arr.ndim not in (4, 5) or bag_embs_arr.shape[:2] != (n_dates, n_tickers):
-                raise ValueError(
-                    f"bag_embs_panel must have shape ({n_dates}, {n_tickers}, M, 768[, 4]), "
-                    f"got {bag_embs_arr.shape}"
+
+        if text_bag_mode == "indexed":
+            self._has_text_bags = False
+            self.bag_embs_panel: np.ndarray | None = None
+            self.bag_mask_panel: np.ndarray | None = None
+            self.msg_count_panel: np.ndarray | None = None
+            if text_bag_store is not None:
+                if (text_bag_store.n_dates, text_bag_store.n_tickers) != (n_dates, n_tickers):
+                    raise ValueError(
+                        f"text_bag_store shape {(text_bag_store.n_dates, text_bag_store.n_tickers)} "
+                        f"does not match panel {(n_dates, n_tickers)}"
+                    )
+                self.text_bag_store = text_bag_store
+            elif all(bag_flags):
+                assert bag_embs_panel is not None
+                assert bag_mask_panel is not None
+                assert msg_count_panel is not None
+                self.text_bag_store = IndexedTextBagStore.from_dense_arrays(
+                    bag_embs_panel, bag_mask_panel, msg_count_panel
                 )
-            max_items = bag_embs_arr.shape[2]
-            if bag_mask_arr.shape != (n_dates, n_tickers, max_items):
-                raise ValueError(
-                    f"bag_mask_panel must have shape ({n_dates}, {n_tickers}, {max_items}), "
-                    f"got {bag_mask_arr.shape}"
-                )
-            if msg_count_arr.shape != (n_dates, n_tickers):
-                raise ValueError(
-                    f"msg_count_panel must have shape ({n_dates}, {n_tickers}), "
-                    f"got {msg_count_arr.shape}"
-                )
-            self.bag_embs_panel: np.ndarray | None = bag_embs_arr
-            self.bag_mask_panel: np.ndarray | None = bag_mask_arr
-            self.msg_count_panel: np.ndarray | None = msg_count_arr
         else:
-            self.bag_embs_panel = None
-            self.bag_mask_panel = None
-            self.msg_count_panel = None
+            self._has_text_bags = all(bag_flags)
+            if self.text_bag_mode == "dense" and self._has_text_bags:
+                bag_embs_arr = np.asarray(bag_embs_panel, dtype=np.float32)
+                bag_mask_arr = np.asarray(bag_mask_panel, dtype=bool)
+                msg_count_arr = np.asarray(msg_count_panel, dtype=np.int64)
+                if bag_embs_arr.ndim not in (4, 5) or bag_embs_arr.shape[:2] != (n_dates, n_tickers):
+                    raise ValueError(
+                        f"bag_embs_panel must have shape ({n_dates}, {n_tickers}, M, 768[, 4]), "
+                        f"got {bag_embs_arr.shape}"
+                    )
+                max_items = bag_embs_arr.shape[2]
+                if bag_mask_arr.shape != (n_dates, n_tickers, max_items):
+                    raise ValueError(
+                        f"bag_mask_panel must have shape ({n_dates}, {n_tickers}, {max_items}), "
+                        f"got {bag_mask_arr.shape}"
+                    )
+                if msg_count_arr.shape != (n_dates, n_tickers):
+                    raise ValueError(
+                        f"msg_count_panel must have shape ({n_dates}, {n_tickers}), "
+                        f"got {msg_count_arr.shape}"
+                    )
+                self.bag_embs_panel = bag_embs_arr
+                self.bag_mask_panel = bag_mask_arr
+                self.msg_count_panel = msg_count_arr
+            else:
+                self.bag_embs_panel = None
+                self.bag_mask_panel = None
+                self.msg_count_panel = None
 
     def __len__(self) -> int:
         return int(self.sample_indices.shape[0])
@@ -206,7 +240,7 @@ class SynchronizedPanelDataset(Dataset):
             "is_tradable": torch.from_numpy(tradable),
             "date_idx": torch.tensor(end_idx, dtype=torch.int64),
         }
-        if self._has_text_bags:
+        if self.text_bag_mode == "dense" and self._has_text_bags:
             assert self.bag_embs_panel is not None
             assert self.bag_mask_panel is not None
             assert self.msg_count_panel is not None
