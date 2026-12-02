@@ -75,7 +75,7 @@ def _sinusoidal_pos_encoding(length: int, d_model: int) -> torch.Tensor:
 
 
 class _TimeXerEncoderBlock(nn.Module):
-    """Self-attention on [E_patch; g], variate-to-global cross-attention on g, and FFN."""
+    """Self-attention on [E_patch; g], numeric variate-to-global, and gated text cross-attention."""
 
     def __init__(
         self,
@@ -84,6 +84,8 @@ class _TimeXerEncoderBlock(nn.Module):
         d_ff: int,
         dropout: float,
         use_cross_attn: bool,
+        use_text_cross_attn: bool = False,
+        text_gate_init: float = 0.0,
     ) -> None:
         super().__init__()
         self.self_attn = nn.MultiheadAttention(
@@ -96,6 +98,17 @@ class _TimeXerEncoderBlock(nn.Module):
             else None
         )
         self.norm2 = nn.LayerNorm(d_model) if use_cross_attn else None
+        self.norm_text = nn.LayerNorm(d_model) if use_text_cross_attn else None
+        self.text_cross_attn = (
+            nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+            if use_text_cross_attn
+            else None
+        )
+        self.text_gate = (
+            nn.Parameter(torch.full((1,), float(text_gate_init)))
+            if use_text_cross_attn
+            else None
+        )
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_ff),
             nn.GELU(),
@@ -111,6 +124,8 @@ class _TimeXerEncoderBlock(nn.Module):
         patches: torch.Tensor,
         g: torch.Tensor,
         v_exo: torch.Tensor | None,
+        v_txt: torch.Tensor | None = None,
+        text_has_news: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # [TimeXer.pdf | p. 5 | Eq. (5)] Self-attention over [P; G]
         tokens = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
@@ -118,10 +133,26 @@ class _TimeXerEncoderBlock(nn.Module):
         tokens = self.norm1(tokens + self.dropout(sa_out))
         patches, g = tokens[:, :-1, :], tokens[:, -1:, :]
 
-        # [TimeXer.pdf | p. 5 | Eq. (6)] Variate-to-Global cross-attention updates ONLY g
+        # [TimeXer.pdf | p. 5 | Eq. (6)] Numeric variate-to-global cross-attention updates ONLY g
         if self.cross_attn is not None and self.norm2 is not None and v_exo is not None:
             ca_out, _ = self.cross_attn(g, v_exo, v_exo, need_weights=False)
             g = self.norm2(g + self.dropout(ca_out))
+
+        # Gated pre-norm text cross-attention with empty-news window zero-masking
+        if (
+            self.text_cross_attn is not None
+            and self.norm_text is not None
+            and self.text_gate is not None
+            and v_txt is not None
+        ):
+            g_norm = self.norm_text(g)
+            txt_out, _ = self.text_cross_attn(g_norm, v_txt, v_txt, need_weights=False)
+            gate = torch.tanh(self.text_gate).to(device=g.device, dtype=g.dtype)
+            if text_has_news is None:
+                news_mask = g.new_ones((g.size(0), 1, 1))
+            else:
+                news_mask = text_has_news.to(device=g.device, dtype=g.dtype).view(g.size(0), 1, 1)
+            g = g + gate * self.dropout(txt_out) * news_mask
 
         # [TimeXer.pdf | p. 6 | Eq. (7)] Feed-forward block on patches and g
         y = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
@@ -155,6 +186,7 @@ class TimeXerQR(nn.Module):
         monotonicity_mode: Literal["none", "softplus", "pava", "chernozhukov"] = "chernozhukov",
         decoding_mode: Literal["direct", "recursive"] = "direct",
         endo_ret_idx: int = 0,
+        text_gate_init: float = 0.0,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -189,6 +221,7 @@ class TimeXerQR(nn.Module):
         self.monotonicity_mode = monotonicity_mode
         self.decoding_mode = decoding_mode
         self.endo_ret_idx = int(endo_ret_idx)
+        self.text_gate_init = float(text_gate_init)
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
         self.d_model = int(d_model)
@@ -222,9 +255,15 @@ class TimeXerQR(nn.Module):
             self.exo_embed = None
 
         if self.mode == "M3":
-            self.text_embed: nn.Linear | None = nn.Linear(self.seq_len, self.d_model)
+            self.text_embed: nn.Linear | None = nn.Linear(
+                self.seq_len, self.d_model, bias=False
+            )
+            self.msg_vol_embed: nn.Linear | None = (
+                nn.Linear(self.seq_len, self.d_model, bias=False) if self.d_text > 1 else None
+            )
         else:
             self.text_embed = None
+            self.msg_vol_embed = None
 
         self.layers = nn.ModuleList(
             [
@@ -234,6 +273,8 @@ class TimeXerQR(nn.Module):
                     d_ff=d_ff,
                     dropout=dropout,
                     use_cross_attn=use_cross,
+                    use_text_cross_attn=(self.mode == "M3"),
+                    text_gate_init=self.text_gate_init,
                 )
                 for _ in range(e_layers)
             ]
@@ -253,8 +294,9 @@ class TimeXerQR(nn.Module):
         self,
         bsz: int,
         x_exo: torch.Tensor | None,
-        x_text: torch.Tensor | None,
+        x_text: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        del x_text  # M3 text channels are routed through _encode_text and text_cross_attn.
         if self.mode == "M0":
             return None
 
@@ -265,18 +307,47 @@ class TimeXerQR(nn.Module):
         )
         assert self.exo_embed is not None
         v_num = self.exo_embed(x_exo.transpose(1, 2))  # [B, d_exo, D]
+        return self.embed_dropout(v_num)
 
-        if self.mode in ("M1", "M2"):
-            return self.embed_dropout(v_num)
-
+    def _encode_text(
+        self,
+        bsz: int,
+        x_text: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self.mode != "M3":
+            return None, None
         if x_text is None:
             raise ValueError("x_text is required when mode='M3'")
         assert x_text.shape == (bsz, self.seq_len, self.d_text), (
             f"Expected x_text shape {(bsz, self.seq_len, self.d_text)}, got {tuple(x_text.shape)}"
         )
         assert self.text_embed is not None
-        v_txt = self.text_embed(x_text.transpose(1, 2))  # [B, d_text, D]
-        return self.embed_dropout(torch.cat([v_num, v_txt], dim=1))  # [B, d_exo + d_text, D]
+        if self.d_text > 1:
+            assert self.msg_vol_embed is not None
+            v_sem = self.text_embed(x_text[:, :, :-1].transpose(1, 2))
+            v_vol = self.msg_vol_embed(x_text[:, :, -1:].transpose(1, 2))
+            v_txt = torch.cat([v_sem, v_vol], dim=1)
+        else:
+            v_txt = self.text_embed(x_text.transpose(1, 2))
+        text_has_news = (x_text.abs().amax(dim=(1, 2)) > 0).view(bsz, 1, 1)
+        return self.embed_dropout(v_txt), text_has_news
+
+    def get_text_gate_values(self) -> dict[str, float]:
+        """Return per-layer tanh(text_gate) values and mean_abs for mode='M3'."""
+        if self.mode != "M3":
+            return {}
+        out: dict[str, float] = {}
+        abs_vals: list[float] = []
+        for idx, layer in enumerate(self.layers):
+            gate_param = getattr(layer, "text_gate", None)
+            if gate_param is None:
+                continue
+            val = float(torch.tanh(gate_param.detach()).item())
+            out[f"layer_{idx}"] = val
+            abs_vals.append(abs(val))
+        if abs_vals:
+            out["mean_abs"] = sum(abs_vals) / len(abs_vals)
+        return out
 
     def _encode_representation(
         self,
@@ -308,8 +379,15 @@ class TimeXerQR(nn.Module):
         g = self.global_token.expand(bsz, 1, self.d_model).to(dtype=x_endo.dtype)  # [B, 1, D]
 
         v_exo = self._encode_exogenous(bsz, x_exo, x_text)
+        v_txt, text_has_news = self._encode_text(bsz, x_text)
         for layer in self.layers:
-            patch_emb, g = layer(patch_emb, g, v_exo)
+            patch_emb, g = layer(
+                patch_emb,
+                g,
+                v_exo,
+                v_txt=v_txt,
+                text_has_news=text_has_news,
+            )
 
         enc_tokens = torch.cat([patch_emb, g], dim=1)  # [B, N_p + 1, D]
         return enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)

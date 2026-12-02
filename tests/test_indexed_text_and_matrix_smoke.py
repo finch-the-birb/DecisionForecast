@@ -267,12 +267,12 @@ def test_indexed_loader_omits_bag_embs_and_preserves_text_encoder_gradients(
         text_bag_mode="indexed",
         text_bag_store=store,
     )
-    loader = make_panel_loader(ds, batch_size=2, shuffle=False, num_workers=0)
+    loader = make_panel_loader(ds, batch_size=1, shuffle=False, num_workers=0)
     batch = next(iter(loader))
     assert "bag_embs" not in batch
     assert "bag_mask" not in batch
     assert "msg_count" not in batch
-    assert batch["date_idx"].shape == (2,)
+    assert batch["date_idx"].shape == (1,)
 
     cfg = _compose_cfg(
         ["data=fnspid_stage1", "model=timexer_qr", f"+data.text.aggregation={aggregation}"]

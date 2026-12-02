@@ -333,7 +333,7 @@ def test_naive_mean_text_encoder_t1_smoke(layer_mode: str) -> None:
     assert torch.allclose(out[0, 5, 16], torch.log1p(torch.tensor(6.0)))
 
     # End-to-end backward through TimeXerQR(M3)
-    forecaster = TimeXerQR(seq_len=seq_len, horizon=10, mode="M3")
+    forecaster = TimeXerQR(seq_len=seq_len, horizon=10, mode="M3", text_gate_init=0.1)
     forecaster.train()
     x_endo = torch.randn(bsz, seq_len, 3)
     x_exo = torch.randn(bsz, seq_len, 19)
