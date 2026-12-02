@@ -1,23 +1,25 @@
 {
-  "sprint": 2,
-  "goal": "Implement Stage 1 asymmetric h-lagged CQR+ACI calibration (M=250 & ES shift), proper scoring rules and econometric backtesting suite (CRPS/ES/WQL/Winkler/L_FZ0, LR_uc/LR_cc/DQ_OOS/Z2/DM/GW HAC/HMP/Holm/MCS), Stage 1 econometric and neural baselines (QR-Ridge, GJR-GARCH Skew-t, CAViaR-AS, DLinear-QR, PatchTST-QR, iTransformer-QR, Time-MMD Late Fusion, TimeXer-Late), and full Stage 1 training/evaluation wiring in src/training/train.py (excluding Stage 2 SOCP/portfolio backtesting).",
+  "sprint": 3,
+  "goal": "Complete Stage 1 real-data cache construction (FNSPID OHLCV + SPY/VIX + fold-isolated FinBERT hidden-state bags), OOS 2021-2023 stitched statistical evaluation runner, and deterministic artifacts/runs/<run_id>/summary.json emission compatible with scripts/compare_runs.py (/experiment-orchestrator); defer Stage 2 SOCP + LoRA cleanly to Sprint 4.",
   "tooling_notes": {
     "ruff_cmd": "uv run --with ruff ruff check <paths> | head -n 60",
     "mypy_cmd": "uv run --with mypy mypy --ignore-missing-imports <paths> | head -n 60",
     "smoke_pytest_cmd": "uv run pytest -o \"markers=smoke\" -m smoke <test_file> -q --tb=short",
     "full_pytest_cmd": "uv run pytest -q --tb=short",
     "worktree_uv_prefix": "UV_PROJECT_ENVIRONMENT=/home/finch/dev/DecisionForecast/.venv",
-    "note": "ruff and mypy are not installed in .venv and pyproject.toml does not declare the smoke marker; workers MUST NOT edit pyproject.toml."
+    "note": "ruff and mypy are not installed in .venv and pyproject.toml does not declare the smoke marker; workers MUST NOT edit pyproject.toml or scripts/compare_runs.py."
   },
   "global_forbidden_paths": [
     "Articles/**",
     "data/**",
     "outputs/**",
     "mlruns/**",
+    "artifacts/**",
     "docs/STATE.md",
     "docs/NEXT_STEP.md",
     "pyproject.toml",
     "uv.lock",
+    "scripts/compare_runs.py",
     "src/data/__init__.py",
     "src/utils/__init__.py",
     "src/models/__init__.py",
@@ -26,347 +28,318 @@
   ],
   "tasks": [
     {
-      "task_id": "t1-asymmetric-cqr-aci",
-      "branch_name": "sprint-2/t1-asymmetric-cqr-aci",
+      "task_id": "t1-run-summary-envelope",
+      "branch_name": "sprint-3/t1-run-summary-envelope",
       "depends_on": [],
-      "summary": "Implement strictly per-ticker, fold-isolated, h-lagged asymmetric CQR + Online ACI calibrator (M=250 rolling Val-2 warmup, non-parametric finite-sample empirical quantiles with zero norm.ppf scaling) and left-tail eta translation to calibrated Expected Shortfall (ES_cal = ES_raw + eta_left).",
+      "summary": "Implement deterministic artifacts/runs/<run_id>/summary.json envelope writer (run_id, git_sha, status in {ok, failed, oom}, nan_detected, flat metrics) strictly compatible with scripts/compare_runs.py and /experiment-orchestrator.",
       "allowed_paths": [
-        "src/evaluation/asymmetric_cqr_aci.py",
-        "tests/test_asymmetric_cqr_aci_smoke.py",
-        "docs/reports/sprint-2/task-t1-asymmetric-cqr-aci.md"
+        "src/utils/run_summary.py",
+        "tests/test_run_summary_smoke.py",
+        "docs/reports/sprint-3/task-t1-run-summary-envelope.md"
       ],
       "forbidden_paths": [
         "Articles/**",
         "data/**",
         "outputs/**",
         "mlruns/**",
+        "artifacts/**",
         "docs/STATE.md",
         "docs/NEXT_STEP.md",
         "pyproject.toml",
         "uv.lock",
+        "scripts/compare_runs.py",
         "src/data/__init__.py",
         "src/utils/__init__.py",
         "src/models/__init__.py",
         "src/features/__init__.py",
         "src/evaluation/__init__.py",
-        "src/evaluation/conformal.py",
-        "src/evaluation/stage1_scoring.py",
-        "src/evaluation/econometric_tests.py",
-        "src/models/baselines_econometric.py",
-        "src/models/baselines_neural.py",
+        "src/data/stage1_cache.py",
+        "src/data/panel_dataset.py",
+        "scripts/prepare_stage1_cache.py",
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
         "src/training/train.py",
         "configs/**"
       ],
       "interface_contract": {
         "symbols": [
           {
-            "symbol": "src.evaluation.asymmetric_cqr_aci.finite_sample_conformal_quantile",
-            "signature": "(scores: np.ndarray, alpha_tail: float) -> float",
-            "notes": "Non-parametric finite-sample empirical quantile at level min(1.0, ceil((1 - alpha_tail) * (M + 1)) / M) over finite 1D residual buffer of length M. Strictly NO Gaussian norm.ppf."
+            "symbol": "src.utils.run_summary.VALID_STATUSES",
+            "signature": "frozenset[str] = frozenset({'ok', 'failed', 'oom'})"
           },
           {
-            "symbol": "src.evaluation.asymmetric_cqr_aci.AsymmetricCQRACIResult",
-            "signature": "@dataclass(frozen=True) with fields: lower_cal [T_test, ...], upper_cal [T_test, ...], eta_left [T_test, ...], eta_right [T_test, ...], alpha_left_traj [T_test, ...], alpha_right_traj [T_test, ...], es_cal [T_test, ...] | None, quantiles_cal [T_test, ..., Q] | None, summary: dict[str, float]"
+            "symbol": "src.utils.run_summary.resolve_git_sha",
+            "signature": "(repo_root: Path | None = None) -> str",
+            "notes": "Returns 12-char git commit SHA via `git rev-parse --short=12 HEAD`, falling back to 'unknown' if git is unavailable."
           },
           {
-            "symbol": "src.evaluation.asymmetric_cqr_aci.calibrate_series_asymmetric_cqr_aci",
-            "signature": "(q_low_cal: np.ndarray, q_high_cal: np.ndarray, y_cal: np.ndarray, q_low_test: np.ndarray, q_high_test: np.ndarray, y_test: np.ndarray, *, horizon: int, alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250, alpha_bounds: tuple[float, float] = (0.001, 0.499), es_raw_test: np.ndarray | None = None, valid_cal: np.ndarray | None = None, valid_test: np.ndarray | None = None) -> AsymmetricCQRACIResult",
-            "shapes": {
-              "q_low_cal / q_high_cal / y_cal": "[T_cal] float64 (fold-isolated Val-2 warmup)",
-              "q_low_test / q_high_test / y_test": "[T_test] float64 (OOS Test)",
-              "es_raw_test": "[T_test] float64 or None (positive loss magnitude ES_{alpha/2}^raw)"
-            },
-            "notes": "Strictly h-lagged rolling calibration window I_cal^(t,h) = {t - h - M + 1 .. t - h} and h-lagged err_{t|t-h}^(h,s). Supports static Split-CQR (gamma=0.0) and Online ACI (gamma>0.0). Computes es_cal = es_raw_test + eta_left when es_raw_test is provided."
+            "symbol": "src.utils.run_summary.sanitize_flat_metrics",
+            "signature": "(metrics: Mapping[str, Any]) -> tuple[dict[str, float | int | bool | None], bool]",
+            "notes": "Coerces 0D torch/numpy scalars to native Python primitives, detects any NaN/Inf returning (clean_dict, has_non_finite), and replaces non-finite floats with None so output JSON is strict RFC-8259 (`allow_nan=False`) while nan_detected=True triggers `INVALID (nan)` in scripts/compare_runs.py."
           },
           {
-            "symbol": "src.evaluation.asymmetric_cqr_aci.calibrate_panel_asymmetric_cqr_aci",
-            "signature": "(q_cal: np.ndarray, y_cal: np.ndarray, q_test: np.ndarray, y_test: np.ndarray, *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250, alpha_bounds: tuple[float, float] = (0.001, 0.499), valid_cal: np.ndarray | None = None, valid_test: np.ndarray | None = None) -> AsymmetricCQRACIResult",
-            "shapes": {
-              "q_cal": "[T_cal, N, H, Q] float32/float64",
-              "y_cal": "[T_cal, N, H] float32/float64",
-              "q_test": "[T_test, N, H, Q] float32/float64",
-              "y_test": "[T_test, N, H] float32/float64",
-              "valid_cal": "[T_cal, N] bool or None",
-              "valid_test": "[T_test, N] bool or None"
-            },
-            "notes": "Runs calibrate_series_asymmetric_cqr_aci independently per ticker k in 0..N-1 and per horizon h in 1..H (ZERO cross-ticker pooling of residuals or alpha_t state). Translates eta_left onto all embedded left-tail quantiles tau_j <= alpha/2 and computes calibrated ES via composite trapezoidal rule + eta_left."
+            "symbol": "src.utils.run_summary.classify_exception_status",
+            "signature": "(exc: BaseException) -> str",
+            "notes": "Returns 'oom' for torch.cuda.OutOfMemoryError / MemoryError / messages containing 'out of memory', else 'failed'."
+          },
+          {
+            "symbol": "src.utils.run_summary.write_run_summary",
+            "signature": "(run_id: str, metrics: Mapping[str, Any], *, status: str = 'ok', nan_detected: bool = False, git_sha: str | None = None, runs_dir: Path | str = Path('artifacts/runs')) -> Path",
+            "notes": "Atomically writes runs_dir / run_id / 'summary.json' via temporary sibling file + os.replace with exact minimal envelope {run_id, git_sha, status, nan_detected, metrics}. Validates status in VALID_STATUSES and non-empty run_id."
           }
         ],
         "invariants": [
-          "Zero lookahead: perturbing y_test at indices >= t - h + 1 produces zero change in lower_cal[t], upper_cal[t], eta_left[t], eta_right[t], alpha_left_traj[t], alpha_right_traj[t]",
-          "Strict ticker isolation: perturbing ticker k=1 produces zero change in ticker k=0 calibrated intervals and alpha trajectories",
-          "Zero Gaussian norm.ppf calls anywhere in src/evaluation/asymmetric_cqr_aci.py",
-          "Exact ES shift identity: es_cal == es_raw + eta_left and MPIW_cal == MPIW_raw + mean(eta_left) + mean(eta_right)",
-          "Existing src/evaluation/conformal.py and tests/test_conformal_aci.py stay untouched and green"
+          "Written summary.json strictly matches .agent/skills/05-remote-experiments/references/metrics-contract.md and parses with json.loads(..., allow_nan=False equivalent)",
+          "scripts.compare_runs.load_run_summary returns exact status_label: 'OK' for clean ok, 'INVALID (nan)' when nan_detected=True or non-finite metric passed, 'OOM' for status='oom', 'FAILED' for status='failed'",
+          "scripts.compare_runs.build_markdown_table renders a valid Markdown table from emitted summary.json files in tmp_path (zero writes to repo artifacts/ during tests)"
         ]
       },
       "grounding_refs": [
-        "Articles/models/TSmodels/Romano_2019_CQR.pdf | page 4-5 | Eq. (9)-(11) (CQR conformity score and finite-sample quantile)",
-        "Articles/models/TSmodels/Gibbs_Candes_2021_ACI.pdf | page 3 | Eq. (2) (Online ACI alpha_{t+1} update)",
-        "Articles/text/Драфт_отчета_v6.md | Section 4.1-4.2 (Per-ticker fold-isolated h-lagged asymmetric CQR+ACI, M=250, ES_cal = ES_raw + eta_left, MPIW_cal)"
+        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema & Agnostic Aggregation",
+        "scripts/compare_runs.py | load_run_summary, _resolve_status_label, build_markdown_table"
       ]
     },
     {
-      "task_id": "t2-stage1-scoring-and-backtesting",
-      "branch_name": "sprint-2/t2-stage1-scoring-and-backtesting",
+      "task_id": "t2-stage1-panel-cache-and-finbert",
+      "branch_name": "sprint-3/t2-stage1-panel-cache-and-finbert",
       "depends_on": [],
-      "summary": "Implement Stage 1 proper scoring rules (trapezoidal ES & CRPS, WQL, Winkler, Patton-Fissler-Ziegel L_FZ0) and econometric backtesting suite (Kupiec LR_uc, Christoffersen LR_cc, Engle-Manganelli DQ_OOS with non-overlapping Wilson HMP exact/MC p-values, left-tail-only Acerbi-Szekely Z2, cross-sectional panel DM & Giacomini-White with Newey-West HAC, Holm-Bonferroni, and Hansen MCS).",
+      "summary": "Implement Stage 1 real-data panel cache builder (FNSPID 61-ticker OHLCV + SPY/VIX on unified NYSE calendar + fold-isolated _fold{f} FinBERT hidden-state news bags with 16:00 America/New_York binding), extend SynchronizedPanelDataset with optional text-bag tensors, and add scripts/prepare_stage1_cache.py CLI.",
       "allowed_paths": [
-        "src/evaluation/stage1_scoring.py",
-        "src/evaluation/econometric_tests.py",
-        "tests/test_stage1_eval_smoke.py",
-        "docs/reports/sprint-2/task-t2-stage1-scoring-and-backtesting.md"
+        "src/data/stage1_cache.py",
+        "src/data/panel_dataset.py",
+        "scripts/prepare_stage1_cache.py",
+        "tests/test_stage1_panel_cache_smoke.py",
+        "docs/reports/sprint-3/task-t2-stage1-panel-cache-and-finbert.md"
       ],
       "forbidden_paths": [
         "Articles/**",
         "data/**",
         "outputs/**",
         "mlruns/**",
+        "artifacts/**",
         "docs/STATE.md",
         "docs/NEXT_STEP.md",
         "pyproject.toml",
         "uv.lock",
+        "scripts/compare_runs.py",
         "src/data/__init__.py",
         "src/utils/__init__.py",
         "src/models/__init__.py",
         "src/features/__init__.py",
         "src/evaluation/__init__.py",
-        "src/evaluation/metrics.py",
-        "src/evaluation/conformal.py",
-        "src/evaluation/asymmetric_cqr_aci.py",
-        "src/models/baselines_econometric.py",
-        "src/models/baselines_neural.py",
+        "src/utils/run_summary.py",
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
         "src/training/train.py",
         "configs/**"
       ],
       "interface_contract": {
         "symbols": [
           {
-            "symbol": "src.evaluation.stage1_scoring.trapezoidal_es",
-            "signature": "(q_preds: np.ndarray, quantiles: Sequence[float] = STAGE1_QUANTILES, *, beta: float = 0.05) -> np.ndarray",
+            "symbol": "src.data.stage1_cache.stage1_panel_cache_path & stage1_text_bag_cache_path",
+            "signature": "stage1_panel_cache_path(root: Path, ticker_set: str, fold_id: int) -> Path; stage1_text_bag_cache_path(root: Path, ticker_set: str, fold_id: int, *, layer_mode: str = 'layer11') -> Path",
+            "notes": "Panel path strictly matches train.py: root / 'cache' / f'stage1_panel_{ticker_set}_fold{fold_id}.npz'. Text bag path strictly enforces fold_id >= 1: root / 'cache' / f'stage1_text_bags_{ticker_set}_{layer_mode}_fold{fold_id}.npz'."
+          },
+          {
+            "symbol": "src.data.stage1_cache.load_ticker_ohlcv",
+            "signature": "(prices_dir: Path, ticker: str) -> pd.DataFrame",
+            "notes": "Reads FNSPID per-ticker CSV (case-insensitive Date/Open/High/Low/Close/Volume), normalizes dates, sorts ascending, drops duplicate dates."
+          },
+          {
+            "symbol": "src.data.stage1_cache.build_stage1_panel_arrays",
+            "signature": "(ticker_frames: Mapping[str, pd.DataFrame], spy_df: pd.DataFrame, vix_series: pd.Series | pd.DataFrame, tickers: Sequence[str], *, start_date: str | None = '2015-01-01', end_date: str | None = '2023-12-31') -> dict[str, np.ndarray]",
             "shapes": {
-              "q_preds": "[..., Q] float64/float32",
-              "return": "[...] float64 (positive expected shortfall magnitude ES_beta)"
+              "calendar": "[T] datetime64[ns] (or ISO string array on save)",
+              "tickers": "[N] str",
+              "endo_panel": "[T, N, 3] float32",
+              "exo_panel": "[T, N, 19] float32 (12 orthogonal tech + 7 SPY/VIX macro)",
+              "close_panel": "[T, N] float64",
+              "is_tradable_panel": "[T, N] bool"
             },
-            "notes": "Exact composite trapezoidal rule over all tau_j <= beta: -(1/beta) * (tau_1*q_1 + sum_{j=1}^{m-1} ((tau_{j+1}-tau_j)/2)*(q_j + q_{j+1}))."
+            "notes": "Aligns all N tickers onto SPY's NYSE calendar without lookahead; missing ticker-days set is_tradable_panel[t, k] = False and zero-fill features."
           },
           {
-            "symbol": "src.evaluation.stage1_scoring.trapezoidal_crps",
-            "signature": "(q_preds: np.ndarray, target: np.ndarray, quantiles: Sequence[float] = STAGE1_QUANTILES) -> np.ndarray",
+            "symbol": "src.data.stage1_cache.save_stage1_panel_cache & load_stage1_panel_cache",
+            "signature": "save_stage1_panel_cache(cache_path: Path, panel: Mapping[str, Any]) -> Path; load_stage1_panel_cache(cache_path: Path) -> dict[str, Any]"
+          },
+          {
+            "symbol": "src.data.stage1_cache.extract_finbert_hidden_states",
+            "signature": "(texts: Sequence[str], *, model_name: str = 'ProsusAI/finbert', layer_mode: Literal['layer11', 'scalar_mix'] = 'layer11', batch_size: int = 32, max_length: int = 256, device: str | torch.device | None = None) -> np.ndarray",
             "shapes": {
-              "q_preds": "[..., Q] float64/float32",
-              "target": "[...] float64/float32",
-              "return": "[...] float64 (per-observation trapezoidal CRPS)"
+              "return (layer11)": "[N_articles, 768] float32 (attention-masked token mean pooling of layer 11)",
+              "return (scalar_mix)": "[N_articles, 4, 768] float32 (attention-masked token mean pooling of layers 9..12)"
             },
-            "notes": "2 * [tau_1*rho_1 + sum_{m=1}^{Q-1} ((tau_{m+1}-tau_m)/2)*(rho_m + rho_{m+1}) + (1 - tau_Q)*rho_Q]."
+            "notes": "Lazy-imports transformers so unit/smoke tests never download HuggingFace weights."
           },
           {
-            "symbol": "src.evaluation.stage1_scoring.weighted_quantile_loss",
-            "signature": "(q_preds: np.ndarray, target: np.ndarray, quantiles: Sequence[float] = STAGE1_QUANTILES, *, valid_mask: np.ndarray | None = None) -> float",
-            "notes": "Standard WQL = 2 * sum_valid(sum_q rho_{tau_q}(y - q_hat)) / (Q * sum_valid(|y|)) or mean normalized pinball; also provide mean_pinball helper."
-          },
-          {
-            "symbol": "src.evaluation.stage1_scoring.winkler_interval_score",
-            "signature": "(lower: np.ndarray, upper: np.ndarray, target: np.ndarray, *, alpha: float = 0.10) -> np.ndarray",
-            "notes": "(u - l) + (2/alpha)*(l - y)*I{y < l} + (2/alpha)*(y - u)*I{y > u}."
-          },
-          {
-            "symbol": "src.evaluation.stage1_scoring.patton_fz0_loss",
-            "signature": "(target: np.ndarray, var_q: np.ndarray, neg_es: np.ndarray, *, beta: float = 0.05, eps: float = 1e-6) -> np.ndarray",
-            "notes": "Patton et al. (2019) Eq. (6): -(1/(beta*e))*I{y <= v}*(v - y) + v/e + ln(-e) - 1, where v = q^(beta) and e = min(neg_es, -eps) < 0."
-          },
-          {
-            "symbol": "src.evaluation.stage1_scoring.evaluate_stage1_scores",
-            "signature": "(q_preds: np.ndarray, target: np.ndarray, *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), valid_mask: np.ndarray | None = None) -> dict[str, float]",
+            "symbol": "src.data.stage1_cache.build_fold_text_bag_cache & save_stage1_text_bag_cache & load_stage1_text_bag_cache",
+            "signature": "build_fold_text_bag_cache(news_by_ticker: Mapping[str, pd.DataFrame], calendar: pd.DatetimeIndex, tickers: Sequence[str], fold_id: int, *, encoder_fn: Callable[[Sequence[str]], np.ndarray], max_articles_per_day: int = 8, article_field: str = 'Lsa_summary', article_fallback: str = 'title', market_tz: str = 'America/New_York', close_hour: int = 16, close_minute: int = 0) -> dict[str, Any]",
             "shapes": {
-              "q_preds": "[..., H, Q]",
-              "target": "[..., H]",
-              "valid_mask": "[...] bool or None"
-            }
+              "bag_embs": "[T, N, M_max, 768] or [T, N, M_max, 4, 768] float32",
+              "bag_mask": "[T, N, M_max] bool",
+              "msg_count": "[T, N] int64"
+            },
+            "notes": "Uses bind_news_to_sessions (16:00 America/New_York) and pack_daily_news_bags per ticker; injectable encoder_fn enables offline synthetic tests."
           },
           {
-            "symbol": "src.evaluation.econometric_tests",
-            "signature": "kupiec_lr_uc, christoffersen_lr_cc, dynamic_quantile_oos_test, wilson_hmp, non_overlapping_hmp_test, acerbi_szekely_z2, newey_west_hac_var, panel_diebold_mariano, panel_giacomini_white, holm_bonferroni, model_confidence_set",
-            "notes": "Exact/Monte-Carlo p-values under i.i.d. Bernoulli(beta) for non-overlapping subsamples aggregated via Wilson HMP; one-sided Z2 strictly for left-tail ES (H1: Z2 < 0); cross-sectional daily mean d_bar_t for DM and Giacomini-White with Newey-West HAC (L_HAC = h - 1); Holm-Bonferroni FWER; Hansen MCS with circular block bootstrap b = max(h, 10)."
+            "symbol": "src.data.panel_dataset.SynchronizedPanelDataset",
+            "signature": "Add optional keyword args bag_embs_panel: np.ndarray | None = None, bag_mask_panel: np.ndarray | None = None, msg_count_panel: np.ndarray | None = None (backward-compatible). When provided, __getitem__ includes bag_embs [N, L, M, ...], bag_mask [N, L, M] bool, msg_count [N, L] int64.",
+            "notes": "Existing tests/test_panel_basis_revin_smoke.py must remain 100% green without changes."
           }
         ],
         "invariants": [
-          "Patton L_FZ0 loss differences are zero-degree homogeneous: scaling (y, v, e) by any c > 0 leaves L_FZ0(c*y, c*v1, c*e1) - L_FZ0(c*y, c*v2, c*e2) invariant",
-          "Trapezoidal CRPS and ES are strictly non-negative (CRPS >= 0) and exact on known synthetic piecewise distributions",
-          "Acerbi-Szekely Z2 rejects strongly underestimated ES (Z2 < 0, p < 0.05) and does not reject well-calibrated ES",
-          "Non-overlapping HMP handles h=1, 5, 10 without chi-square small-sample breakdown",
-          "Existing src/evaluation/metrics.py and tests/test_metrics.py stay untouched and green"
+          "Zero TreeSHAP and zero rFFT; SPY/VIX strictly aligned causally onto NYSE calendar",
+          "Fold-isolated cache filenames (_fold{f}) enforced for both panel and FinBERT text bags",
+          "16:00 America/New_York Next-Session Binding applied to all news rows before packing daily bags",
+          "Zero HuggingFace downloads and zero reads from data/ in smoke tests"
         ]
       },
       "grounding_refs": [
-        "Articles/models/TSmodels/Patton_Ziegel_Chen_2019_FZ0_ES.pdf | page 5-6 | Eq. (4)-(6) (Zero-homogeneous FZ0 loss)",
-        "Articles/models/TSmodels/Fissler_Ziegel_2016_Elicitability.pdf | page 2 & 30 | Corollary 5.5 (Joint elicitability of VaR and ES)",
-        "Articles/models/TSmodels/Engle_Manganelli_2004_CAViaR_correct.pdf | page 11, 25-26 | Eq. (7)-(9) (DQ_OOS regression test)",
-        "Articles/text/Драфт_отчета_v6.md | Section 3.1 & 4.3-4.4 (Trapezoidal ES & CRPS, WQL, Winkler, L_FZ0, LR_uc, LR_cc, DQ_OOS, Z2, DM/GW HAC, Wilson HMP, Holm, MCS)"
+        "Articles/text/Диплом_v2.md | Section 5.1.1 (N=61 NYSE synchronized panel, is_tradable[t, k], FinBERT layer 11 / Scalar Mix 9-12, 16:00 America/New_York, _fold{f} cache)",
+        "Articles/text/Драфт_отчета_v6.md | Section 3.1 & 3.3",
+        "Articles/data/fnspid.pdf | page 4-5 | Table 2 & News schema (Date, Symbol, Headline, Lsa_summary)",
+        "Articles/models/text/FinBERT_Araci_2019.pdf | page 4 | Section 3.1.5 (12 layers, 768D)"
       ]
     },
     {
-      "task_id": "t3-stage1-baselines",
-      "branch_name": "sprint-2/t3-stage1-baselines",
-      "depends_on": [],
-      "summary": "Implement all Stage 1 econometric and neural baselines on the unified H=10, Q=15 protocol: QR-Ridge, GJR-GARCH(1,1) Skew-t, CAViaR-AS, DLinear-QR, PatchTST-QR, iTransformer-QR, and modular Time-MMD Late Fusion wrapper (covering DLinear-QR+Time-MMD, PatchTST-QR+Time-MMD, and TimeXer-Late).",
-      "allowed_paths": [
-        "src/models/baselines_econometric.py",
-        "src/models/baselines_neural.py",
-        "tests/test_stage1_baselines_smoke.py",
-        "docs/reports/sprint-2/task-t3-stage1-baselines.md"
-      ],
-      "forbidden_paths": [
-        "Articles/**",
-        "data/**",
-        "outputs/**",
-        "mlruns/**",
-        "docs/STATE.md",
-        "docs/NEXT_STEP.md",
-        "pyproject.toml",
-        "uv.lock",
-        "src/data/__init__.py",
-        "src/utils/__init__.py",
-        "src/models/__init__.py",
-        "src/features/__init__.py",
-        "src/evaluation/__init__.py",
-        "src/models/timexer_qr.py",
-        "src/models/quantile_losses.py",
-        "src/models/text_mil.py",
-        "src/evaluation/garch_baseline.py",
-        "src/training/train.py",
-        "configs/**"
-      ],
-      "interface_contract": {
-        "symbols": [
-          {
-            "symbol": "src.models.baselines_econometric.QRRidgeBaseline",
-            "signature": "(horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, l2_alpha: float = 1e-2, delta: float = 1e-3, max_iter: int = 100) -> fit(X, Y) -> self; predict(X) -> np.ndarray [N, H, Q]",
-            "notes": "Flattened window linear quantile regression with L2 penalty trained via L-BFGS on Quantile Huber Loss; inference sorted via Chernozhukov."
-          },
-          {
-            "symbol": "src.models.baselines_econometric.GJRGARCHSkewTBaseline",
-            "signature": "(horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, min_history: int = 120) -> fit_predict(returns_1d: np.ndarray) -> np.ndarray [H, Q]",
-            "notes": "Uses arch_model(..., mean='Constant', vol='Garch', p=1, o=1, q=1, dist='skewt') with safe empirical/Skew-t fallback on short or flat series; outputs sorted cumulative log-return quantiles [H, Q]."
-          },
-          {
-            "symbol": "src.models.baselines_econometric.CAViaRASBaseline",
-            "signature": "(horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES) -> fit_predict(returns_1d: np.ndarray) -> np.ndarray [H, Q]",
-            "notes": "Engle & Manganelli (2004) Asymmetric Slope: q_t = b0 + b1*q_{t-1} + b2*max(r_{t-1}, 0) + b3*max(-r_{t-1}, 0), fit by minimizing quantile loss on history and projected across h=1..H with sqrt(h) scaling + eval sorting."
-          },
-          {
-            "symbol": "src.models.baselines_neural.DLinearQR",
-            "signature": "(seq_len: int = 96, horizon: int = 10, d_endo: int = 3, d_exo: int = 19, kernel_size: int = 25, quantiles: Sequence[float] = STAGE1_QUANTILES) -> forward / forward_panel -> [B, H, Q] / [B_dates, N, H, Q]",
-            "notes": "Moving-average trend/seasonal decomposition + linear projections, diffusion denormalization h*mu + sqrt(h)*sigma*q_tilde, Chernozhukov torch.sort strictly under `if not self.training:`."
-          },
-          {
-            "symbol": "src.models.baselines_neural.PatchTSTQR",
-            "signature": "(seq_len: int = 96, horizon: int = 10, d_endo: int = 3, d_exo: int = 19, patch_len: int = 16, patch_stride: int = 8, d_model: int = 64, n_heads: int = 4, e_layers: int = 2, d_ff: int = 256, dropout: float = 0.1, quantiles: Sequence[float] = STAGE1_QUANTILES) -> forward / forward_panel",
-            "notes": "Channel-independent patching + shared Transformer encoder across channels, diffusion denormalization, eval-only Chernozhukov sorting."
-          },
-          {
-            "symbol": "src.models.baselines_neural.iTransformerQR",
-            "signature": "(seq_len: int = 96, horizon: int = 10, d_endo: int = 3, d_exo: int = 19, d_model: int = 64, n_heads: int = 4, e_layers: int = 2, d_ff: int = 256, dropout: float = 0.1, quantiles: Sequence[float] = STAGE1_QUANTILES) -> forward / forward_panel",
-            "notes": "Inverted variate tokenization Linear(L, d_model) + cross-variate Transformer blocks, diffusion denormalization, eval-only Chernozhukov sorting."
-          },
-          {
-            "symbol": "src.models.baselines_neural.TimeMMDLateFusionWrapper",
-            "signature": "(backbone: nn.Module, seq_len: int = 96, horizon: int = 10, d_text: int = 17, hidden_dim: int = 64, dropout: float = 0.2, quantiles: Sequence[float] = STAGE1_QUANTILES) -> forward / forward_panel",
-            "notes": "Model-agnostic Late Fusion wrapper per Time-MMD (Liu et al., NeurIPS 2024): combines unimodal backbone standardized/denormalized output with pooled/projected text residual via learnable gate/weights (supports DLinearQR, PatchTSTQR, and TimeXerQR(mode='M1') as TimeXer-Late), with eval-only Chernozhukov sorting."
-          }
-        ],
-        "invariants": [
-          "All neural baselines accept the exact TimeXerQR signature: forward(x_endo, x_exo=None, x_text=None, revin_mu=None, revin_sigma=None) -> [B, H, Q] and forward_panel(...) -> [B_dates, N, H, Q]",
-          "All neural baselines apply diffusion denormalization h*mu + sqrt(h)*sigma*q_tilde and run torch.sort(q, dim=-1) STRICTLY under `if not self.training:`",
-          "All econometric baselines return finite, monotonically non-decreasing [H, Q] / [N, H, Q] quantiles with H=10, Q=15",
-          "1-batch synthetic smoke tests (batch_size=2) verify forward + backward finite non-zero gradients across every neural baseline and TimeMMDLateFusionWrapper (including TimeXer-Late)"
-        ]
-      },
-      "grounding_refs": [
-        "Articles/models/TSmodels/Engle_Manganelli_2004_CAViaR_correct.pdf | page 9 | Eq. 5 (CAViaR Asymmetric Slope)",
-        "Articles/models/TSmodels/Linear.pdf | page 3-4 | Section 3 (DLinear moving-average decomposition)",
-        "Articles/models/TSmodels/PatchTST.pdf | page 4 | Fig. 1 & Section 3 (Channel-independent patching + Transformer)",
-        "Articles/models/TSmodels/iTransformer.pdf | page 4 | Eq. (1) & Fig. 4 (Inverted variate tokenization)",
-        "Articles/models/multimodal/Time-MMD.pdf | page 6-7 | Section 3.1-3.2 & Fig. 5 (Model-agnostic multimodal late fusion)",
-        "Articles/text/Драфт_отчета_v6.md | Section 2 & 5.1 (Stage 1 model pool and two-level fusion protocol)"
-      ]
-    },
-    {
-      "task_id": "t4-stage1-training-wiring",
-      "branch_name": "sprint-2/t4-stage1-training-wiring",
+      "task_id": "t3-stage1-oos-eval-runner",
+      "branch_name": "sprint-3/t3-stage1-oos-eval-runner",
       "depends_on": [
-        "t1-asymmetric-cqr-aci",
-        "t2-stage1-scoring-and-backtesting",
-        "t3-stage1-baselines"
+        "t1-run-summary-envelope"
       ],
-      "summary": "Wire full Stage 1 panel training, Val-1 evaluation (WQL/CRPS/Winkler/L_FZ0), and Val-2 -> Test asymmetric CQR+ACI calibration in src/training/train.py for TimeXer-QR (M0/M1/M3) and all Stage 1 neural baselines; add Hydra model configs for Stage 1 baselines and update configs/train/default.yaml; fix legacy P0 bugs (model_variant NameError and quantiles passthrough).",
+      "summary": "Implement Stage 1 OOS 2021-2023 stitched statistical evaluation runner (fold-isolated Val-2 -> Test asymmetric CQR+ACI, Phase 1/2 scoring, per-ticker LR_uc/LR_cc/DQ_OOS via Wilson HMP, one-sided left-tail Z2, panel DM/Giacomini-White HAC, Holm-Bonferroni, Hansen MCS) emitting artifacts/runs/<run_id>/summary.json compatible with scripts/compare_runs.py.",
       "allowed_paths": [
-        "src/training/train.py",
-        "configs/train/default.yaml",
-        "configs/model/dlinear_qr.yaml",
-        "configs/model/patchtst_qr.yaml",
-        "configs/model/itransformer_qr.yaml",
-        "configs/model/timexer_late.yaml",
-        "configs/model/dlinear_qr_timemmd.yaml",
-        "configs/model/patchtst_qr_timemmd.yaml",
-        "tests/test_stage1_train_wiring_smoke.py",
-        "docs/reports/sprint-2/task-t4-stage1-training-wiring.md"
+        "src/evaluation/oos_pipeline.py",
+        "scripts/run_stage1_oos_eval.py",
+        "tests/test_stage1_oos_eval_smoke.py",
+        "docs/reports/sprint-3/task-t3-stage1-oos-eval-runner.md"
       ],
       "forbidden_paths": [
         "Articles/**",
         "data/**",
         "outputs/**",
         "mlruns/**",
+        "artifacts/**",
         "docs/STATE.md",
         "docs/NEXT_STEP.md",
         "pyproject.toml",
         "uv.lock",
+        "scripts/compare_runs.py",
         "src/data/__init__.py",
         "src/utils/__init__.py",
         "src/models/__init__.py",
         "src/features/__init__.py",
         "src/evaluation/__init__.py",
+        "src/utils/run_summary.py",
         "src/evaluation/asymmetric_cqr_aci.py",
         "src/evaluation/stage1_scoring.py",
         "src/evaluation/econometric_tests.py",
-        "src/models/baselines_econometric.py",
-        "src/models/baselines_neural.py",
-        "src/models/timexer_qr.py",
-        "src/models/quantile_losses.py",
-        "src/models/text_mil.py",
-        "configs/config.yaml",
-        "configs/data/fnspid_stage1.yaml",
-        "configs/model/timexer_qr.yaml"
+        "src/data/stage1_cache.py",
+        "src/data/panel_dataset.py",
+        "src/training/train.py",
+        "configs/**"
       ],
       "interface_contract": {
         "symbols": [
           {
-            "symbol": "src.training.train.build_model",
-            "signature": "(cfg: DictConfig) -> torch.nn.Module",
-            "notes": "Constructs Stage 1 neural models cleanly from cfg.model.name / cfg.model.variant: 'timexer_qr' (M0/M1/M3), 'timexer_late', 'dlinear_qr', 'patchtst_qr', 'itransformer_qr', 'dlinear_qr_timemmd', 'patchtst_qr_timemmd' — forwarding cfg.model.quantiles (Q=15), seq_len=cfg.data.lookback_T, horizon=cfg.data.horizon."
+            "symbol": "src.evaluation.oos_pipeline.FoldPredictions",
+            "signature": "@dataclass(frozen=True) with fields: fold_id: int, val2_preds [T_val2, N, H, Q], val2_targets [T_val2, N, H], val2_valid [T_val2, N], test_preds [T_test, N, H, Q], test_targets [T_test, N, H], test_valid [T_test, N], msg_vol_test [T_test] | None = None, sigma_test [T_test] | None = None"
           },
           {
-            "symbol": "src.training.train.build_text_encoder",
-            "signature": "(cfg: DictConfig) -> GatedAttentionMILTextEncoder | None",
-            "notes": "Returns GatedAttentionMILTextEncoder when model uses text modality (M3, timexer_late, *_timemmd) and cfg.data.text.enabled is true; None for unimodal models (M0, M1, unimodal baselines)."
+            "symbol": "src.evaluation.oos_pipeline.stitch_calibrated_oos_folds",
+            "signature": "(folds: Sequence[FoldPredictions], *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250) -> dict[str, np.ndarray]",
+            "notes": "Calibrates EACH fold strictly isolated on its OWN Val-2 split via calibrate_panel_asymmetric_cqr_aci, then concatenates OOS test trajectories chronologically along axis 0 (2021-2023 stitched OOS)."
           },
           {
-            "symbol": "src.training.train.train_stage1_epoch & evaluate_stage1_panel",
-            "signature": "train_stage1_epoch(model, text_encoder, loader, optimizer, criterion, device, *, grad_clip=1.0) -> dict[str, float]; evaluate_stage1_panel(model, text_encoder, loader, criterion, device, *, quantiles=STAGE1_QUANTILES, alpha=0.10, return_tensors=False)",
-            "notes": "Consumes SynchronizedPanelDataset batches ([B_dates, N, L, C], is_tradable), jointly trains text_encoder + model on Stage1QuantileHuberLoss with valid_mask=is_tradable, evaluates WQL/CRPS/Winkler/L_FZ0 on Val-1, and runs calibrate_panel_asymmetric_cqr_aci on Val-2 -> Test when test predictions are evaluated."
+            "symbol": "src.evaluation.oos_pipeline.audit_stitched_oos_model",
+            "signature": "(stitched: Mapping[str, np.ndarray], *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, seed: int = 0) -> dict[str, float]",
+            "notes": "Computes Phase 1 (raw_*) & Phase 2 (cal_*) scores via evaluate_stage1_scores, plus per-ticker pass rates (p >= 0.05) for left & right LR_uc, LR_cc, DQ_OOS via non_overlapping_hmp_test (Wilson HMP), and left-tail-only acerbi_szekely_z2 pass rates across anchor horizons h in {1, 5, 10}."
+          },
+          {
+            "symbol": "src.evaluation.oos_pipeline.compare_stitched_oos_models",
+            "signature": "(stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 300, seed: int = 0) -> dict[str, Any]",
+            "notes": "Computes per-model audit_stitched_oos_model, pairwise panel_diebold_mariano & panel_giacomini_white (Newey-West HAC, L_HAC = h - 1) on L_FZ0/WQL/Winkler/CRPS, holm_bonferroni FWER adjustment, and Hansen model_confidence_set (block_len = max(h, 10))."
+          },
+          {
+            "symbol": "src.evaluation.oos_pipeline.run_oos_evaluation_and_emit_summary",
+            "signature": "(run_id: str, stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str, runs_dir: Path | str = Path('artifacts/runs'), quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 300, seed: int = 0) -> tuple[dict[str, Any], Path]",
+            "notes": "Writes full oos_report.json and deterministic summary.json via src.utils.run_summary.write_run_summary; catches runtime/OOM exceptions to emit status='oom'/'failed' cleanly."
+          },
+          {
+            "symbol": "scripts/run_stage1_oos_eval.py",
+            "signature": "CLI accepting --run-id, --model-spec NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR (loading val2_predictions.pt & test_predictions.pt), --reference-model, --runs-dir, --alpha, --gamma, --window-size, --mc-samples, --n-boot"
           }
         ],
         "invariants": [
-          "All 7 Stage 1 neural model configs compose cleanly via Hydra with data=fnspid_stage1",
-          "Zero P0 bugs: cfg.model.quantiles is always forwarded to both model and Stage1QuantileHuberLoss; no undefined model_variant",
-          "Synthetic 1-epoch / 2-batch smoke test (batch_size=2, N=4, L=96, H=10, Q=15, num_workers=0, zero disk/dataset reads) trains, evaluates Val-1 scores, and runs Val-2 -> Test asymmetric CQR+ACI calibration end-to-end without NaN/Inf",
-          "Existing tests/test_stage1_configs_smoke.py and full pytest suite remain 100% green"
+          "Fold-isolated Val-2 warmup: perturbing Fold 2 Val-2 produces zero change in Fold 1 or Fold 3 calibrated OOS outputs",
+          "Left-tail-only Acerbi-Szekely Z2 and separate left/right tail LR_uc, LR_cc, DQ_OOS pass rates in [0, 1]",
+          "Emitted summary.json parses cleanly via scripts.compare_runs.load_run_summary with status_label == 'OK' and finite metrics"
         ]
       },
       "grounding_refs": [
-        "AUDIT_REPORT_2026-11-21.md | Section R2 Node 4 (P0 train.py bugs: model_variant NameError and quantiles passthrough)",
-        "Articles/text/Драфт_отчета_v6.md | Section 3.3, 4.1, 4.3, 5.1 (Direct H=10 Q=15 training, Val-1 selection, Val-2 calibration warmup, Test OOS evaluation)",
-        "Articles/text/Диплом_v2.md | Section 5.1.1-5.1.3 (4-stage split protocol and Stage 1 model matrix)"
+        "Articles/text/Диплом_v2.md | Section 5.1.2 & 5.2.1-5.2.3 (Expanding Walk-Forward OOS 2021-2023 stitching, fold-isolated M=250 warmup, exact/MC non-overlapping Wilson HMP, left-tail Z2, panel DM/GW NW-HAC, Holm, MCS)",
+        "Articles/text/Драфт_отчета_v6.md | Section 4.1-4.4",
+        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema"
+      ]
+    },
+    {
+      "task_id": "t4-train-summary-and-text-cache-wiring",
+      "branch_name": "sprint-3/t4-train-summary-and-text-cache-wiring",
+      "depends_on": [
+        "t1-run-summary-envelope",
+        "t2-stage1-panel-cache-and-finbert"
+      ],
+      "summary": "Wire fold-isolated FinBERT text-bag caches into build_stage1_panel_loaders, save val2_predictions.pt for OOS stitching, and emit deterministic artifacts/runs/<run_id>/summary.json (ok/failed/oom/nan_detected) in run_stage1_training, verified by a 1-batch smoke test against scripts/compare_runs.py.",
+      "allowed_paths": [
+        "src/training/train.py",
+        "tests/test_train_summary_smoke.py",
+        "docs/reports/sprint-3/task-t4-train-summary-and-text-cache-wiring.md"
+      ],
+      "forbidden_paths": [
+        "Articles/**",
+        "data/**",
+        "outputs/**",
+        "mlruns/**",
+        "artifacts/**",
+        "docs/STATE.md",
+        "docs/NEXT_STEP.md",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/compare_runs.py",
+        "src/data/__init__.py",
+        "src/utils/__init__.py",
+        "src/models/__init__.py",
+        "src/features/__init__.py",
+        "src/evaluation/__init__.py",
+        "src/utils/run_summary.py",
+        "src/data/stage1_cache.py",
+        "src/data/panel_dataset.py",
+        "src/evaluation/oos_pipeline.py",
+        "configs/**"
+      ],
+      "interface_contract": {
+        "symbols": [
+          {
+            "symbol": "src.training.train.build_stage1_panel_loaders",
+            "signature": "(cfg: DictConfig) -> tuple[DataLoader, DataLoader, DataLoader, DataLoader]",
+            "notes": "Uses load_stage1_panel_cache(stage1_panel_cache_path(...)) and, when cfg.data.text.enabled is true and stage1_text_bag_cache_path(...) exists, loads fold-isolated FinBERT bag_embs/bag_mask/msg_count into SynchronizedPanelDataset (raising clear FileNotFoundError if a multimodal model requiring text has no text bag cache)."
+          },
+          {
+            "symbol": "src.training.train.run_stage1_training",
+            "signature": "(cfg: DictConfig, train_loader: DataLoader, val1_loader: DataLoader, val2_loader: DataLoader, test_loader: DataLoader, *, device: torch.device | None = None, run_id: str | None = None, runs_dir: Path | str | None = None) -> dict[str, float]",
+            "notes": "Saves val2_predictions.pt alongside test_predictions.pt and calibrated_predictions.pt. Emits deterministic summary.json via write_run_summary at resolved runs_dir / run_id / 'summary.json' (defaulting run_id to cfg.experiment.get('run_id') or cfg.experiment.name and runs_dir to cfg.paths.get('runs_dir', 'artifacts/runs')). Detects non-finite losses/metrics (nan_detected) and wraps execution so OOM/runtime failures still emit status='oom'/'failed' summary.json before re-raising."
+          }
+        ],
+        "invariants": [
+          "1-batch synthetic smoke test builds panel + FinBERT text-bag caches in tmp_path, loads via build_stage1_panel_loaders, runs run_stage1_training (1 epoch, batch_size=2, N=4, L=96, H=10, Q=15, num_workers=0), verifies val2_predictions.pt + summary.json creation, and checks scripts.compare_runs.load_run_summary == 'OK' and build_markdown_table output",
+          "Failure/NaN smoke test verifies status='failed' and nan_detected=True emit valid JSON recognized by scripts.compare_runs",
+          "Existing tests/test_stage1_train_wiring_smoke.py and full pytest suite remain 100% green without writing into repo artifacts/"
+        ]
+      },
+      "grounding_refs": [
+        ".agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema & Separation of Concerns",
+        "scripts/compare_runs.py | load_run_summary & build_markdown_table",
+        "Articles/text/Диплом_v2.md | Section 5.1.1-5.1.2 (4-stage split, Val-2 predictions for fold-isolated OOS stitching)"
       ]
     }
   ]
