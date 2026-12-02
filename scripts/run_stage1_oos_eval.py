@@ -1,0 +1,264 @@
+"""CLI runner for Stage 1 OOS (2021-2023) stitched statistical evaluation."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from src.evaluation.oos_pipeline import (
+    FoldPredictions,
+    run_oos_evaluation_and_emit_summary,
+    stitch_calibrated_oos_folds,
+)
+from src.models.quantile_losses import STAGE1_QUANTILES
+from src.utils.run_summary import classify_exception_status, write_run_summary
+
+log = logging.getLogger("run_stage1_oos_eval")
+
+
+def _to_numpy(value: Any, *, dtype: np.dtype[Any] | type[Any] | None = None) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        arr = value.detach().cpu().numpy()
+    else:
+        arr = np.asarray(value)
+    return arr.astype(dtype, copy=False) if dtype is not None else arr
+
+
+def _load_prediction_bundle(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing prediction file: {path}")
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        raise TypeError(f"Expected dict payload in {path}, got {type(payload).__name__}")
+    for key in ("preds", "targets"):
+        if key not in payload:
+            raise KeyError(f"Missing {key!r} in {path}")
+    return payload
+
+
+def _parse_model_spec(spec: str) -> tuple[str, list[Path]]:
+    if "=" not in spec:
+        raise ValueError(
+            f"Invalid --model-spec {spec!r}; expected NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR"
+        )
+    name_raw, dirs_raw = spec.split("=", 1)
+    name = name_raw.strip()
+    if not name:
+        raise ValueError(f"Empty model name in --model-spec {spec!r}")
+    fold_dirs = [Path(part.strip()) for part in dirs_raw.split(",") if part.strip()]
+    if not fold_dirs:
+        raise ValueError(f"No fold directories provided in --model-spec {spec!r}")
+    return name, fold_dirs
+
+
+def _load_model_folds(fold_dirs: Sequence[Path]) -> list[FoldPredictions]:
+    folds: list[FoldPredictions] = []
+    for idx, fold_dir in enumerate(fold_dirs, start=1):
+        val2_data = _load_prediction_bundle(fold_dir / "val2_predictions.pt")
+        test_data = _load_prediction_bundle(fold_dir / "test_predictions.pt")
+
+        val2_preds = _to_numpy(val2_data["preds"], dtype=np.float64)
+        val2_targets = _to_numpy(val2_data["targets"], dtype=np.float64)
+        val2_valid = (
+            _to_numpy(val2_data["valid_mask"], dtype=bool)
+            if val2_data.get("valid_mask") is not None
+            else np.ones(val2_preds.shape[:2], dtype=bool)
+        )
+
+        test_preds = _to_numpy(test_data["preds"], dtype=np.float64)
+        test_targets = _to_numpy(test_data["targets"], dtype=np.float64)
+        test_valid = (
+            _to_numpy(test_data["valid_mask"], dtype=bool)
+            if test_data.get("valid_mask") is not None
+            else np.ones(test_preds.shape[:2], dtype=bool)
+        )
+
+        msg_vol_raw = test_data.get("msg_vol", test_data.get("msg_vol_test"))
+        sigma_raw = test_data.get("sigma", test_data.get("sigma_test"))
+        msg_vol_test = (
+            _to_numpy(msg_vol_raw, dtype=np.float64) if msg_vol_raw is not None else None
+        )
+        sigma_test = (
+            _to_numpy(sigma_raw, dtype=np.float64) if sigma_raw is not None else None
+        )
+
+        folds.append(
+            FoldPredictions(
+                fold_id=idx,
+                val2_preds=val2_preds,
+                val2_targets=val2_targets,
+                val2_valid=val2_valid,
+                test_preds=test_preds,
+                test_targets=test_targets,
+                test_valid=test_valid,
+                msg_vol_test=msg_vol_test,
+                sigma_test=sigma_test,
+            )
+        )
+    return folds
+
+
+def _parse_anchor_horizons(raw: str) -> tuple[int, ...]:
+    horizons = tuple(int(part.strip()) for part in raw.split(",") if part.strip())
+    if not horizons:
+        raise ValueError("--anchor-horizons must specify at least one positive integer")
+    return horizons
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run Stage 1 fold-isolated CQR+ACI OOS stitching and econometric evaluation."
+    )
+    parser.add_argument(
+        "--run-id",
+        required=True,
+        help="Run identifier for artifacts/runs/<run_id>/{summary.json,oos_report.json}.",
+    )
+    parser.add_argument(
+        "--model-spec",
+        nargs="+",
+        action="extend",
+        required=True,
+        help="Model fold directories as NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR.",
+    )
+    parser.add_argument(
+        "--reference-model",
+        default=None,
+        help="Reference model name for pairwise DM/GW tests (defaults to first --model-spec).",
+    )
+    parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=Path("artifacts/runs"),
+        help="Output root directory for run summaries (default: artifacts/runs).",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.10,
+        help="Two-sided miscoverage level (default: 0.10 -> beta=0.05 per tail).",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=0.005,
+        help="Online ACI step size (default: 0.005).",
+    )
+    parser.add_argument(
+        "--window-size",
+        type=int,
+        default=250,
+        help="Rolling conformal residual window size M (default: 250).",
+    )
+    parser.add_argument(
+        "--mc-samples",
+        type=int,
+        default=500,
+        help="Monte-Carlo draws for non-overlapping CC/DQ HMP tests (default: 500).",
+    )
+    parser.add_argument(
+        "--n-boot",
+        type=int,
+        default=300,
+        help="Block bootstrap replications for Hansen MCS (default: 300).",
+    )
+    parser.add_argument(
+        "--anchor-horizons",
+        default="1,5,10",
+        help="Comma-separated 1-based anchor horizons (default: 1,5,10).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Deterministic PRNG seed for Monte-Carlo HMP and MCS bootstrap (default: 0).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+    )
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    summary_emitted = False
+    try:
+        model_specs: dict[str, list[Path]] = {}
+        for spec in args.model_spec:
+            name, fold_dirs = _parse_model_spec(spec)
+            if name in model_specs:
+                raise ValueError(f"Duplicate model name {name!r} in --model-spec")
+            model_specs[name] = fold_dirs
+
+        reference_model = (
+            str(args.reference_model).strip()
+            if args.reference_model is not None
+            else next(iter(model_specs.keys()))
+        )
+        if reference_model not in model_specs:
+            raise KeyError(
+                f"--reference-model {reference_model!r} not found in {list(model_specs.keys())}"
+            )
+
+        anchor_horizons = _parse_anchor_horizons(args.anchor_horizons)
+        stitched_by_model: dict[str, dict[str, np.ndarray]] = {}
+        for name, fold_dirs in model_specs.items():
+            folds = _load_model_folds(fold_dirs)
+            stitched_by_model[name] = stitch_calibrated_oos_folds(
+                folds,
+                quantiles=STAGE1_QUANTILES,
+                alpha=float(args.alpha),
+                gamma=float(args.gamma),
+                window_size=int(args.window_size),
+            )
+
+        summary_emitted = True
+        report, summary_path = run_oos_evaluation_and_emit_summary(
+            args.run_id,
+            stitched_by_model,
+            reference_model=reference_model,
+            runs_dir=args.runs_dir,
+            quantiles=STAGE1_QUANTILES,
+            alpha=float(args.alpha),
+            anchor_horizons=anchor_horizons,
+            mc_samples=int(args.mc_samples),
+            n_boot=int(args.n_boot),
+            seed=int(args.seed),
+        )
+        ref_metrics = report["models"][reference_model]
+        log.info(
+            "Stage 1 OOS evaluation complete: run_id=%s ref=%s cal_wql=%.5f cal_fz0=%.5f cal_coverage=%.4f summary=%s",
+            args.run_id,
+            reference_model,
+            ref_metrics["cal_wql"],
+            ref_metrics["cal_fz0"],
+            ref_metrics["cal_coverage"],
+            summary_path,
+        )
+        return 0
+    except Exception as exc:
+        if not summary_emitted:
+            try:
+                write_run_summary(
+                    args.run_id,
+                    {},
+                    status=classify_exception_status(exc),
+                    runs_dir=args.runs_dir,
+                )
+            except (OSError, ValueError, TypeError) as summary_exc:
+                log.warning("Could not write failure summary.json: %s", summary_exc)
+        log.exception("Stage 1 OOS evaluation failed")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
