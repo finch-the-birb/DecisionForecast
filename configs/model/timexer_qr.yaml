@@ -40,3 +40,4 @@ loss:
 
 chernozhukov_sort_eval_only: true
 text_gate_init: 0.0
+use_exo_instance_norm: false

@@ -8,6 +8,7 @@ and interquartile range, so a quiet stretch cannot explode.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -142,10 +143,18 @@ class RobustExoScaler:
     ``IQR = Q75 - Q25`` (clamped to ``1.0`` when ``IQR < IQR_FLOOR``).
     """
 
-    def __init__(self, *, iqr_floor: float = IQR_FLOOR) -> None:
+    def __init__(
+        self,
+        *,
+        iqr_floor: float = IQR_FLOOR,
+        clip_value: float | None = 10.0,
+    ) -> None:
         if iqr_floor <= 0.0:
             raise ValueError("iqr_floor must be positive")
+        if clip_value is not None and not (clip_value > 0.0):
+            raise ValueError("clip_value must be positive or None")
         self.iqr_floor = float(iqr_floor)
+        self.clip_value: float | None = float(clip_value) if clip_value is not None else None
         self.names_: tuple[str, ...] = ()
         self.roles_: tuple[str, ...] = ()
         self.stat_idx_: list[int] = []
@@ -225,6 +234,10 @@ class RobustExoScaler:
         if self.stat_idx_:
             assert self.median_ is not None and self.iqr_ is not None
             arr[..., self.stat_idx_] = (arr[..., self.stat_idx_] - self.median_) / self.iqr_
+            if self.clip_value is not None:
+                arr[..., self.stat_idx_] = np.clip(
+                    arr[..., self.stat_idx_], -self.clip_value, self.clip_value
+                )
 
         for idx, role in enumerate(self.roles_):
             if role in ("rsi", "pctb", "bounded"):
@@ -239,6 +252,9 @@ def selective_revin_stage1(
     *,
     endo_ret_idx: int = 0,
     std_floor: float = 1e-6,
+    vol_mode: Literal["window_std", "ewma"] = "window_std",
+    ewma_span: int = 20,
+    zero_drift_denorm: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Stage 1 Selective RevIN [Драфт_отчета_v6.md | Section 3.3; 2308.04791v2.pdf | p. 5].
 
@@ -249,6 +265,10 @@ def selective_revin_stage1(
     """
     if std_floor <= 0.0:
         raise ValueError("std_floor must be positive")
+    if vol_mode not in ("window_std", "ewma"):
+        raise ValueError(f"Unsupported vol_mode {vol_mode!r}; expected 'window_std' or 'ewma'")
+    if int(ewma_span) < 1:
+        raise ValueError("ewma_span must be >= 1")
     endo = np.asarray(x_endo, dtype=np.float64)
     exo = np.asarray(x_exo, dtype=np.float32)
     if endo.ndim != 2:
@@ -263,17 +283,25 @@ def selective_revin_stage1(
         raise ValueError(f"endo_ret_idx {endo_ret_idx} out of bounds for d_endo={endo.shape[1]}")
 
     ret = endo[:, int(endo_ret_idx)]
-    mu = float(np.mean(ret))
-    sigma_raw = float(np.std(ret, ddof=0))
+    input_mu = float(np.mean(ret))
+    if vol_mode == "window_std":
+        sigma_raw = float(np.std(ret, ddof=0))
+    else:
+        alpha = 2.0 / (int(ewma_span) + 1.0)
+        ewma_var = float(ret[0] * ret[0])
+        for s in range(1, ret.shape[0]):
+            ewma_var = (1.0 - alpha) * ewma_var + alpha * float(ret[s] * ret[s])
+        sigma_raw = float(np.sqrt(max(ewma_var, 0.0)))
     sigma = float(max(sigma_raw, std_floor))
 
     endo_norm = np.empty_like(endo, dtype=np.float64)
     for col in range(endo.shape[1]):
         if col == int(endo_ret_idx):
-            endo_norm[:, col] = (endo[:, col] - mu) / sigma
+            endo_norm[:, col] = (endo[:, col] - input_mu) / sigma
         else:
             # Volatility channels are strictly scaled without centering to preserve non-negativity
             endo_norm[:, col] = endo[:, col] / sigma
 
+    denorm_mu = 0.0 if zero_drift_denorm else input_mu
     exo_pass = np.array(exo, dtype=np.float32, copy=True)
-    return endo_norm.astype(np.float32), exo_pass, mu, sigma
+    return endo_norm.astype(np.float32), exo_pass, denorm_mu, sigma
