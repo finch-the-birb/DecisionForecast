@@ -52,6 +52,28 @@ def _diffusion_denormalize(
     return h_steps * mu + sqrt_h * sigma * q_tilde
 
 
+def _channel_instance_norm(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    """Detached per-window, per-channel instance normalization along time [B, L, C]."""
+    assert x.ndim == 3, f"Expected [B, L, C] tensor, got {tuple(x.shape)}"
+    x_stat = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    means = x_stat.mean(dim=1, keepdim=True).detach()
+    stdev = torch.sqrt(torch.var(x_stat, dim=1, keepdim=True, unbiased=False) + eps).detach()
+    normed = (x_stat - means) / stdev
+    return normed.to(dtype=x.dtype)
+
+
+class _Transpose(nn.Module):
+    """Transpose two tensor dimensions inside nn.Sequential."""
+
+    def __init__(self, dim0: int, dim1: int) -> None:
+        super().__init__()
+        self.dim0 = int(dim0)
+        self.dim1 = int(dim1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.transpose(self.dim0, self.dim1)
+
+
 def _prepare_numerical_input(
     x_endo: torch.Tensor,
     x_exo: torch.Tensor | None,
@@ -167,11 +189,21 @@ class _SeriesDecomp(nn.Module):
         return seasonal, trend
 
 
+def _make_uniform_linear(in_features: int, out_features: int) -> nn.Linear:
+    """Create Linear(in, out) initialized with 1/in_features weights and zero bias."""
+    layer = nn.Linear(in_features, out_features)
+    nn.init.constant_(layer.weight, 1.0 / in_features)
+    nn.init.zeros_(layer.bias)
+    return layer
+
+
 class DLinearQR(nn.Module):
     """DLinear quantile forecaster with moving-average decomposition [Linear.pdf | Sec. 3]."""
 
     _h_steps: torch.Tensor
     _sqrt_h_steps: torch.Tensor
+    linear_seasonal: nn.Linear | nn.ModuleList
+    linear_trend: nn.Linear | nn.ModuleList
 
     def __init__(
         self,
@@ -181,6 +213,7 @@ class DLinearQR(nn.Module):
         d_exo: int = 19,
         kernel_size: int = 25,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
+        individual: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
@@ -194,12 +227,21 @@ class DLinearQR(nn.Module):
         self.kernel_size = int(kernel_size)
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
+        self.individual = bool(individual)
 
         self.decomp = _SeriesDecomp(self.kernel_size)
-        in_features = self.seq_len * self.total_channels
         out_features = self.horizon * self.n_quantiles
-        self.linear_seasonal = nn.Linear(in_features, out_features)
-        self.linear_trend = nn.Linear(in_features, out_features)
+        if self.individual:
+            self.linear_seasonal = nn.ModuleList(
+                [_make_uniform_linear(self.seq_len, out_features) for _ in range(self.total_channels)]
+            )
+            self.linear_trend = nn.ModuleList(
+                [_make_uniform_linear(self.seq_len, out_features) for _ in range(self.total_channels)]
+            )
+        else:
+            self.linear_seasonal = _make_uniform_linear(self.seq_len, out_features)
+            self.linear_trend = _make_uniform_linear(self.seq_len, out_features)
+        self.channel_agg = _make_uniform_linear(self.total_channels, 1)
         _register_horizon_buffers(self, self.horizon)
 
     def _forward_raw(
@@ -210,12 +252,24 @@ class DLinearQR(nn.Module):
         x_num = _prepare_numerical_input(x_endo, x_exo, self.seq_len, self.d_endo, self.d_exo)
         bsz = x_num.size(0)
         seasonal, trend = self.decomp(x_num)  # [B, L, C], [B, L, C]
-        s_flat = seasonal.reshape(bsz, self.seq_len * self.total_channels)
-        t_flat = trend.reshape(bsz, self.seq_len * self.total_channels)
-        q_tilde = (self.linear_seasonal(s_flat) + self.linear_trend(t_flat)).reshape(
-            bsz, self.horizon, self.n_quantiles
-        )  # [B, H, Q]
-        return q_tilde
+        s_ch = seasonal.transpose(1, 2)  # [B, C, L]
+        t_ch = trend.transpose(1, 2)  # [B, C, L]
+        if self.individual:
+            assert isinstance(self.linear_seasonal, nn.ModuleList)
+            assert isinstance(self.linear_trend, nn.ModuleList)
+            per_ch = torch.stack(
+                [
+                    self.linear_seasonal[c](s_ch[:, c, :]) + self.linear_trend[c](t_ch[:, c, :])
+                    for c in range(self.total_channels)
+                ],
+                dim=1,
+            )  # [B, C, H * Q]
+        else:
+            assert isinstance(self.linear_seasonal, nn.Linear)
+            assert isinstance(self.linear_trend, nn.Linear)
+            per_ch = self.linear_seasonal(s_ch) + self.linear_trend(t_ch)  # [B, C, H * Q]
+        mixed_q = self.channel_agg(per_ch.transpose(1, 2)).squeeze(-1)  # [B, H * Q]
+        return mixed_q.reshape(bsz, self.horizon, self.n_quantiles)
 
     def forward(
         self,
@@ -278,6 +332,7 @@ class PatchTSTQR(nn.Module):
         d_ff: int = 256,
         dropout: float = 0.1,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
+        use_instance_norm: bool = True,
     ) -> None:
         super().__init__()
         if seq_len < patch_len or patch_len < 1 or patch_stride < 1:
@@ -302,6 +357,7 @@ class PatchTSTQR(nn.Module):
         self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 2
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
+        self.use_instance_norm = bool(use_instance_norm)
 
         self.patch_proj = nn.Linear(self.patch_len, self.d_model)
         self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, self.d_model) * 0.02)
@@ -314,8 +370,19 @@ class PatchTSTQR(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
+            norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=e_layers)
+        encoder_norm = nn.Sequential(
+            _Transpose(1, 2),
+            nn.BatchNorm1d(self.d_model),
+            _Transpose(1, 2),
+        )
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=e_layers,
+            norm=encoder_norm,
+            enable_nested_tensor=False,
+        )
         self.head = nn.Linear(self.n_patches * self.d_model, self.horizon * self.n_quantiles)
         self.channel_agg = nn.Linear(self.total_channels, 1)
         _register_horizon_buffers(self, self.horizon)
@@ -326,6 +393,8 @@ class PatchTSTQR(nn.Module):
         x_exo: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_num = _prepare_numerical_input(x_endo, x_exo, self.seq_len, self.d_endo, self.d_exo)
+        if self.use_instance_norm:
+            x_num = _channel_instance_norm(x_num)
         bsz = x_num.size(0)
 
         # Pad S copies of last step along time and process all C channels independently
@@ -405,6 +474,7 @@ class iTransformerQR(nn.Module):
         d_ff: int = 256,
         dropout: float = 0.1,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
+        use_instance_norm: bool = True,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
@@ -420,6 +490,7 @@ class iTransformerQR(nn.Module):
         self.d_model = int(d_model)
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
+        self.use_instance_norm = bool(use_instance_norm)
 
         # [iTransformer.pdf | p. 4 | Eq. (1)] Variate tokenization Linear(L, D) without pos emb
         self.variate_embed = nn.Linear(self.seq_len, self.d_model)
@@ -432,8 +503,14 @@ class iTransformerQR(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
+            norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=e_layers)
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=e_layers,
+            norm=nn.LayerNorm(self.d_model),
+            enable_nested_tensor=False,
+        )
         self.head = nn.Linear(self.d_model, self.horizon * self.n_quantiles)
         _register_horizon_buffers(self, self.horizon)
 
@@ -443,6 +520,8 @@ class iTransformerQR(nn.Module):
         x_exo: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_num = _prepare_numerical_input(x_endo, x_exo, self.seq_len, self.d_endo, self.d_exo)
+        if self.use_instance_norm:
+            x_num = _channel_instance_norm(x_num)
         bsz = x_num.size(0)
         variate_tokens = self.embed_dropout(self.variate_embed(x_num.transpose(1, 2)))  # [B, C, D]
         encoded = self.encoder(variate_tokens)  # [B, C, D]
