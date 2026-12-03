@@ -17,6 +17,7 @@ from src.models.baselines_neural import (
     DLinearQR,
     PatchTSTQR,
     TimeMMDLateFusionWrapper,
+    _diffusion_denormalize,
     iTransformerQR,
 )
 from src.models.quantile_losses import (
@@ -184,10 +185,14 @@ def test_unimodal_neural_baselines_panel_and_denorm_and_chernozhukov(
     descending = torch.linspace(1.0, -1.0, len(STAGE1_QUANTILES))
     with torch.no_grad():
         if isinstance(model, DLinearQR):
+            assert isinstance(model.linear_seasonal, torch.nn.Linear)
+            assert isinstance(model.linear_trend, torch.nn.Linear)
             model.linear_seasonal.weight.mul_(0.01)
             model.linear_trend.weight.mul_(0.01)
             model.linear_seasonal.bias.copy_(descending.repeat(horizon))
             model.linear_trend.bias.zero_()
+            model.channel_agg.weight.fill_(1.0 / model.total_channels)
+            model.channel_agg.bias.zero_()
         elif isinstance(model, PatchTSTQR):
             model.head.weight.mul_(0.01)
             model.head.bias.copy_(descending.repeat(horizon))
@@ -208,9 +213,16 @@ def test_unimodal_neural_baselines_panel_and_denorm_and_chernozhukov(
     model.eval()
     with torch.no_grad():
         out_eval = model(x_endo, x_exo=x_exo, revin_mu=mu, revin_sigma=sigma)
+        unsorted_eval = _diffusion_denormalize(
+            model._forward_raw(x_endo, x_exo=x_exo),  # type: ignore[operator]
+            mu,
+            sigma,
+            model._h_steps,  # type: ignore[arg-type]
+            model._sqrt_h_steps,  # type: ignore[arg-type]
+        )
     assert torch.all(out_eval[..., :-1] <= out_eval[..., 1:])
     assert float(non_crossing_penalty_general(out_eval)) == 0.0
-    assert torch.allclose(out_eval, torch.sort(out_train.detach(), dim=-1).values, atol=1e-6)
+    assert torch.allclose(out_eval, torch.sort(unsorted_eval, dim=-1).values, atol=1e-6)
 
 
 @pytest.mark.smoke
@@ -284,10 +296,14 @@ def test_time_mmd_late_fusion_wrapper_one_batch_smoke(backbone_kind: str) -> Non
         wrapper.text_head[-1].weight.mul_(0.01)
         wrapper.text_head[-1].bias.zero_()
         if isinstance(backbone, DLinearQR):
+            assert isinstance(backbone.linear_seasonal, torch.nn.Linear)
+            assert isinstance(backbone.linear_trend, torch.nn.Linear)
             backbone.linear_seasonal.weight.mul_(0.01)
             backbone.linear_trend.weight.mul_(0.01)
             backbone.linear_seasonal.bias.copy_(descending.repeat(horizon))
             backbone.linear_trend.bias.zero_()
+            backbone.channel_agg.weight.fill_(1.0 / backbone.total_channels)
+            backbone.channel_agg.bias.zero_()
         elif isinstance(backbone, PatchTSTQR):
             backbone.head.weight.mul_(0.01)
             backbone.head.bias.copy_(descending.repeat(horizon))
@@ -305,6 +321,18 @@ def test_time_mmd_late_fusion_wrapper_one_batch_smoke(backbone_kind: str) -> Non
     wrapper.eval()
     with torch.no_grad():
         out_eval = wrapper(x_endo, x_exo=x_exo, x_text=x_text, revin_mu=mu, revin_sigma=sigma)
+        q_num_eval = wrapper._forward_backbone_standardized(x_endo, x_exo=x_exo)
+        txt_feat_eval = wrapper.text_proj(x_text)
+        txt_pooled_eval = wrapper.temporal_pool(txt_feat_eval.transpose(1, 2)).squeeze(-1)
+        q_txt_eval = wrapper.text_head(txt_pooled_eval).reshape(bsz, horizon, len(STAGE1_QUANTILES))
+        q_tilde_eval = wrapper.weight_num * q_num_eval + wrapper.weight_text * q_txt_eval
+        unsorted_eval = _diffusion_denormalize(
+            q_tilde_eval,
+            mu,
+            sigma,
+            wrapper._h_steps,
+            wrapper._sqrt_h_steps,
+        )
     assert torch.all(out_eval[..., :-1] <= out_eval[..., 1:])
     assert float(non_crossing_penalty_general(out_eval)) == 0.0
-    assert torch.allclose(out_eval, torch.sort(out_train.detach(), dim=-1).values, atol=1e-6)
+    assert torch.allclose(out_eval, torch.sort(unsorted_eval, dim=-1).values, atol=1e-6)

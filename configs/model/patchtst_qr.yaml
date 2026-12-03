@@ -13,6 +13,7 @@ d_ff: 256
 dropout: 0.1
 patch_len: 16
 patch_stride: 8
+use_instance_norm: true
 
 quantiles:
   - 0.005

@@ -11,6 +11,7 @@ n_heads: 4
 e_layers: 2
 d_ff: 256
 dropout: 0.1
+use_instance_norm: true
 
 quantiles:
   - 0.005
