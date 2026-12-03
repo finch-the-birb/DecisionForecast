@@ -187,6 +187,7 @@ class TimeXerQR(nn.Module):
         decoding_mode: Literal["direct", "recursive"] = "direct",
         endo_ret_idx: int = 0,
         text_gate_init: float = 0.0,
+        use_exo_instance_norm: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -222,6 +223,7 @@ class TimeXerQR(nn.Module):
         self.decoding_mode = decoding_mode
         self.endo_ret_idx = int(endo_ret_idx)
         self.text_gate_init = float(text_gate_init)
+        self.use_exo_instance_norm = bool(use_exo_instance_norm)
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
         self.d_model = int(d_model)
@@ -279,6 +281,7 @@ class TimeXerQR(nn.Module):
                 for _ in range(e_layers)
             ]
         )
+        self.final_norm = nn.LayerNorm(self.d_model)
 
         # [TimeXer.pdf | p. 6 | Eq. (8)] Direct [H * Q] or 1-step recursive [1 * Q] linear quantile head
         head_horizon = self.horizon if self.decoding_mode == "direct" else 1
@@ -306,7 +309,14 @@ class TimeXerQR(nn.Module):
             f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
         )
         assert self.exo_embed is not None
-        v_num = self.exo_embed(x_exo.transpose(1, 2))  # [B, d_exo, D]
+        exo_in = x_exo
+        if self.use_exo_instance_norm:
+            exo_stats = exo_in.float() if exo_in.dtype in (torch.float16, torch.bfloat16) else exo_in
+            exo_mean = exo_stats.mean(dim=1, keepdim=True).detach().to(dtype=exo_in.dtype)
+            exo_var = exo_stats.var(dim=1, unbiased=False, keepdim=True)
+            exo_std = torch.sqrt(exo_var + 1e-5).detach().to(dtype=exo_in.dtype)
+            exo_in = (exo_in - exo_mean) / exo_std
+        v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, d_exo, D]
         return self.embed_dropout(v_num)
 
     def _encode_text(
@@ -389,7 +399,7 @@ class TimeXerQR(nn.Module):
                 text_has_news=text_has_news,
             )
 
-        enc_tokens = torch.cat([patch_emb, g], dim=1)  # [B, N_p + 1, D]
+        enc_tokens = self.final_norm(torch.cat([patch_emb, g], dim=1))  # [B, N_p + 1, D]
         return enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
 
     def _slide_endo_window(self, cur_endo: torch.Tensor, pred_median: torch.Tensor) -> torch.Tensor:
@@ -408,15 +418,13 @@ class TimeXerQR(nn.Module):
             next_bar = torch.cat(parts, dim=-1)
         return torch.cat([cur_endo[:, 1:, :], next_bar], dim=1)
 
-    def forward(
+    def _forward_raw(
         self,
         x_endo: torch.Tensor,
         x_exo: torch.Tensor | None = None,
         x_text: torch.Tensor | None = None,
-        revin_mu: torch.Tensor | None = None,
-        revin_sigma: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
+        """Return standardized unsorted quantile predictions ``q_tilde`` of shape ``[B, H, Q]``."""
         assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
         bsz, seq_len, d_endo = x_endo.shape
         assert seq_len == self.seq_len and d_endo == self.d_endo, (
@@ -426,36 +434,48 @@ class TimeXerQR(nn.Module):
         if self.decoding_mode == "direct":
             flat_repr = self._encode_representation(x_endo, x_exo, x_text)
             raw = self.head(flat_repr).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
-            q_tilde = (
+            return (
                 _apply_softplus_monotonicity(raw)
                 if self.monotonicity_mode == "softplus"
                 else raw
             )
-        else:
-            cur_endo = x_endo
-            cur_exo = x_exo
-            cur_text = x_text
-            cum_q: torch.Tensor | None = None
-            cum_steps: list[torch.Tensor] = []
-            for step in range(self.horizon):
-                flat_repr = self._encode_representation(cur_endo, cur_exo, cur_text)
-                raw_step = self.head(flat_repr).reshape(bsz, 1, self.n_quantiles)
-                step_q = (
-                    _apply_softplus_monotonicity(raw_step)
-                    if self.monotonicity_mode == "softplus"
-                    else raw_step
-                )
-                cum_q = step_q if cum_q is None else (cum_q + step_q)
-                cum_steps.append(cum_q)
 
-                if step + 1 < self.horizon:
-                    pred_median = step_q[:, 0, self._median_idx]
-                    cur_endo = self._slide_endo_window(cur_endo, pred_median)
-                    if cur_exo is not None:
-                        cur_exo = torch.cat([cur_exo[:, 1:, :], cur_exo[:, -1:, :]], dim=1)
-                    if cur_text is not None:
-                        cur_text = torch.cat([cur_text[:, 1:, :], cur_text[:, -1:, :]], dim=1)
-            q_tilde = torch.cat(cum_steps, dim=1)  # [B, H, Q]
+        cur_endo = x_endo
+        cur_exo = x_exo
+        cur_text = x_text
+        cum_q: torch.Tensor | None = None
+        cum_steps: list[torch.Tensor] = []
+        for step in range(self.horizon):
+            flat_repr = self._encode_representation(cur_endo, cur_exo, cur_text)
+            raw_step = self.head(flat_repr).reshape(bsz, 1, self.n_quantiles)
+            step_q = (
+                _apply_softplus_monotonicity(raw_step)
+                if self.monotonicity_mode == "softplus"
+                else raw_step
+            )
+            cum_q = step_q if cum_q is None else (cum_q + step_q)
+            cum_steps.append(cum_q)
+
+            if step + 1 < self.horizon:
+                pred_median = step_q[:, 0, self._median_idx]
+                cur_endo = self._slide_endo_window(cur_endo, pred_median)
+                if cur_exo is not None:
+                    cur_exo = torch.cat([cur_exo[:, 1:, :], cur_exo[:, -1:, :]], dim=1)
+                if cur_text is not None:
+                    cur_text = torch.cat([cur_text[:, 1:, :], cur_text[:, -1:, :]], dim=1)
+        return torch.cat(cum_steps, dim=1)  # [B, H, Q]
+
+    def forward(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        x_text: torch.Tensor | None = None,
+        revin_mu: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
+        q_tilde = self._forward_raw(x_endo, x_exo=x_exo, x_text=x_text)
+        bsz = q_tilde.size(0)
 
         if (revin_mu is None) != (revin_sigma is None):
             raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
