@@ -160,6 +160,9 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
         )
     text_gate_init = float(cfg.model.get("text_gate_init", 0.0))
+    individual = bool(cfg.model.get("individual", False))
+    use_instance_norm = bool(cfg.model.get("use_instance_norm", True))
+    use_exo_instance_norm = bool(cfg.model.get("use_exo_instance_norm", False))
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -182,6 +185,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             ),
             decoding_mode=cast(Literal["direct", "recursive"], decoding_mode),
             text_gate_init=text_gate_init,
+            use_exo_instance_norm=use_exo_instance_norm,
         )
 
     if model_key == "dlinear_qr":
@@ -192,6 +196,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_exo=d_exo,
             kernel_size=kernel_size,
             quantiles=quantiles,
+            individual=individual,
         )
 
     if model_key == "patchtst_qr":
@@ -208,6 +213,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_ff=d_ff,
             dropout=dropout,
             quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
         )
 
     if model_key == "itransformer_qr":
@@ -222,6 +228,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_ff=d_ff,
             dropout=dropout,
             quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
         )
 
     if model_key == "timexer_late":
@@ -241,6 +248,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             dropout=dropout,
             quantiles=quantiles,
             text_gate_init=text_gate_init,
+            use_exo_instance_norm=use_exo_instance_norm,
         )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
@@ -260,6 +268,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_exo=d_exo,
             kernel_size=kernel_size,
             quantiles=quantiles,
+            individual=individual,
         )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
@@ -285,6 +294,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_ff=d_ff,
             dropout=dropout,
             quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
         )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
@@ -1021,11 +1031,25 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     val2_idx = _cap_sample_indices(fw.val2_end_idx, cfg.train.get("max_val_windows"))
     test_idx = _cap_sample_indices(fw.test_end_idx, cfg.train.get("max_test_windows"))
 
+    raw_exo_clip = cfg.data.get("exo_clip", 10.0)
+    exo_clip = None if raw_exo_clip is None else float(raw_exo_clip)
+    revin_vol_mode = str(cfg.data.get("revin_vol_mode", "window_std")).strip().lower()
+    if revin_vol_mode not in ("window_std", "ewma"):
+        raise ValueError(
+            f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; expected 'window_std' or 'ewma'"
+        )
+    revin_ewma_span = int(cfg.data.get("revin_ewma_span", 20))
+    zero_drift_denorm = bool(cfg.data.get("zero_drift_denorm", False))
+
     train_mask = np.zeros(len(calendar), dtype=bool)
     train_last = int(train_idx.max())
     train_mask[:train_last] = True
     exo_names = list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS)
-    exo_scaled = RobustExoScaler().fit(exo_raw_panel, exo_names, train_mask).transform(exo_raw_panel)
+    exo_scaled = (
+        RobustExoScaler(clip_value=exo_clip)
+        .fit(exo_raw_panel, exo_names, train_mask)
+        .transform(exo_raw_panel)
+    )
 
     datasets = [
         SynchronizedPanelDataset(
@@ -1038,6 +1062,9 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             sample_indices=split_idx,
             lookback=lookback,
             horizon=horizon,
+            revin_vol_mode=cast(Literal["window_std", "ewma"], revin_vol_mode),
+            revin_ewma_span=revin_ewma_span,
+            zero_drift_denorm=zero_drift_denorm,
             bag_embs_panel=bag_embs_panel,
             bag_mask_panel=bag_mask_panel,
             msg_count_panel=msg_count_panel,

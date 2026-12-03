@@ -40,6 +40,7 @@ class Stage1ModelSpec:
     runner: Literal["neural", "econometric"]
     overrides: tuple[str, ...] = ()
     description: str = ""
+    econometric_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,22 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         suite="econometric",
         runner="econometric",
         description="Table 5.1 Level 1: CAViaR Asymmetric Slope semiparametric baseline",
+    ),
+    Stage1ModelSpec(
+        name="gjr_garch_frozen",
+        suite="econometric",
+        runner="econometric",
+        econometric_model="gjr_garch",
+        overrides=("--fit-mode", "frozen"),
+        description="Table 5.1 Level 1: GJR-GARCH(1,1) Skew-t frozen Train-only fit + causal filter",
+    ),
+    Stage1ModelSpec(
+        name="caviar_as_frozen",
+        suite="econometric",
+        runner="econometric",
+        econometric_model="caviar_as",
+        overrides=("--fit-mode", "frozen"),
+        description="Table 5.1 Level 1: CAViaR Asymmetric Slope frozen Train-only fit + causal recursion",
     ),
     # Table 5.1 — Level 1 Unimodal neural baselines
     Stage1ModelSpec(
@@ -327,7 +344,8 @@ def build_stage1_matrix_jobs(
                     python_executable,
                     str(ECONOMETRIC_SCRIPT),
                     "--model",
-                    spec.name,
+                    spec.econometric_model or spec.name,
+                    *(str(arg) for arg in spec.overrides),
                     "--data-root",
                     str(data_root_path),
                     "--ticker-set",
