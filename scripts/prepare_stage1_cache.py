@@ -15,6 +15,8 @@ from omegaconf import DictConfig, OmegaConf
 from src.data.dataset import _load_news_for_ticker, precache_news_for_tickers
 from src.data.paths import local_news_path, local_prices_dir, resolve_data_root
 from src.data.stage1_cache import (
+    _extract_normalized_dates,
+    _resolve_ticker_csv_path,
     build_fold_text_bag_cache,
     build_stage1_panel_arrays,
     extract_finbert_hidden_states,
@@ -113,12 +115,313 @@ def diagnose_panel_tradable_coverage(
             "inactive_tickers": inactive_tickers,
             "val2_bars": int(val2_origins.size),
             "test_bars": int(test_origins.size),
+            "val2_start_date": str(calendar[int(val2_origins[0])].date()),
+            "test_start_date": str(calendar[int(test_origins[0])].date()),
         }
 
     return {
         "n_tickers": n_tickers,
         "folds": fold_reports,
     }
+
+
+def diagnose_inactive_ticker_causes(
+    panel: Mapping[str, Any],
+    inactive_tickers: Sequence[str],
+    *,
+    prices_dir: Path | None = None,
+    eval_start_date: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Classify root causes for inactive tickers using panel flags and optional raw price CSVs."""
+    calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
+    panel_tickers = [str(t) for t in np.asarray(panel["tickers"]).tolist()]
+    is_tradable = np.asarray(panel["is_tradable_panel"], dtype=bool)
+    ticker_to_idx = {t: idx for idx, t in enumerate(panel_tickers)}
+
+    cutoff_ts = (
+        pd.Timestamp(eval_start_date).tz_localize(None).normalize()
+        if eval_start_date is not None
+        else calendar[-1]
+    )
+    resolved_prices_dir = Path(prices_dir) if prices_dir is not None else None
+    has_prices_dir = resolved_prices_dir is not None and resolved_prices_dir.is_dir()
+
+    causes: dict[str, dict[str, Any]] = {}
+    for raw_ticker in inactive_tickers:
+        ticker = str(raw_ticker)
+        col_idx = ticker_to_idx.get(ticker)
+        if col_idx is not None:
+            tradable_k = is_tradable[:, col_idx]
+            panel_tradable_bars = int(np.sum(tradable_k))
+            last_tradable_ts = calendar[tradable_k][-1] if panel_tradable_bars > 0 else None
+            last_tradable_date = (
+                str(last_tradable_ts.date()) if last_tradable_ts is not None else None
+            )
+        else:
+            panel_tradable_bars = 0
+            last_tradable_ts = None
+            last_tradable_date = None
+
+        entry: dict[str, Any] = {
+            "panel_tradable_bars": panel_tradable_bars,
+            "last_tradable_date": last_tradable_date,
+        }
+
+        if has_prices_dir:
+            assert resolved_prices_dir is not None
+            try:
+                csv_path = _resolve_ticker_csv_path(resolved_prices_dir, ticker)
+            except FileNotFoundError:
+                entry.update(
+                    {
+                        "reason": "missing_csv",
+                        "csv_path": None,
+                        "raw_min_date": None,
+                        "raw_max_date": None,
+                        "raw_rows": 0,
+                        "valid_ohlcv_rows": 0,
+                    }
+                )
+                causes[ticker] = entry
+                continue
+
+            raw_df = pd.read_csv(csv_path)
+            raw_rows = len(raw_df)
+            col_map = {str(c).strip().lower(): str(c) for c in raw_df.columns}
+            raw_min_date: str | None = None
+            raw_max_date: str | None = None
+            raw_max_ts: pd.Timestamp | None = None
+            if "date" in col_map and raw_rows > 0:
+                parsed_dates = _extract_normalized_dates(raw_df[col_map["date"]])
+                valid_dates = parsed_dates[~parsed_dates.isna()]
+                if len(valid_dates) > 0:
+                    raw_min_date = str(valid_dates.min().date())
+                    raw_max_ts = pd.Timestamp(valid_dates.max()).normalize()
+                    raw_max_date = str(raw_max_ts.date())
+
+            try:
+                valid_df = load_ticker_ohlcv(resolved_prices_dir, ticker)
+                valid_ohlcv_rows = len(valid_df)
+            except (KeyError, ValueError):
+                valid_ohlcv_rows = 0
+
+            if valid_ohlcv_rows == 0:
+                reason = "nan_or_invalid_ohlcv"
+            elif raw_max_ts is None or raw_max_ts < cutoff_ts:
+                reason = "date_coverage_ended_before_eval"
+            else:
+                reason = "non_tradable_in_eval_window"
+
+            entry.update(
+                {
+                    "reason": reason,
+                    "csv_path": str(csv_path),
+                    "raw_min_date": raw_min_date,
+                    "raw_max_date": raw_max_date,
+                    "raw_rows": raw_rows,
+                    "valid_ohlcv_rows": valid_ohlcv_rows,
+                }
+            )
+            causes[ticker] = entry
+        else:
+            if panel_tradable_bars == 0:
+                reason = "zero_tradable_in_panel"
+            elif last_tradable_ts is None or last_tradable_ts < cutoff_ts:
+                reason = "date_coverage_ended_before_eval"
+            else:
+                reason = "non_tradable_in_eval_window"
+            entry["reason"] = reason
+            causes[ticker] = entry
+
+    return causes
+
+
+def _summarize_news_slice(
+    non_empty_slice: np.ndarray,
+    counts_slice: np.ndarray,
+    n_sessions: int,
+) -> dict[str, Any]:
+    n_tickers = int(non_empty_slice.shape[1]) if non_empty_slice.ndim == 2 else 0
+    if n_sessions == 0 or n_tickers == 0:
+        return {
+            "n_sessions": n_sessions,
+            "n_tickers": n_tickers,
+            "non_empty_rate_overall": 0.0,
+            "non_empty_rate_ticker_median": 0.0,
+            "non_empty_rate_ticker_min": 0.0,
+            "non_empty_rate_ticker_max": 0.0,
+            "mean_articles_per_day": 0.0,
+        }
+    per_ticker = np.mean(non_empty_slice, axis=0)
+    return {
+        "n_sessions": n_sessions,
+        "n_tickers": n_tickers,
+        "non_empty_rate_overall": float(np.mean(non_empty_slice)),
+        "non_empty_rate_ticker_median": float(np.median(per_ticker)),
+        "non_empty_rate_ticker_min": float(np.min(per_ticker)),
+        "non_empty_rate_ticker_max": float(np.max(per_ticker)),
+        "mean_articles_per_day": float(np.mean(counts_slice)),
+    }
+
+
+def diagnose_text_bag_coverage(
+    text_cache: Mapping[str, Any],
+    panel: Mapping[str, Any] | None = None,
+    *,
+    folds: Sequence[int] = (1, 2, 3),
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 96,
+) -> dict[str, Any]:
+    """Summarize daily news-bag density per fold/split across all and active tickers."""
+    calendar = pd.DatetimeIndex(pd.to_datetime(text_cache["calendar"])).normalize()
+    tickers = [str(t) for t in np.asarray(text_cache["tickers"]).tolist()]
+    n_dates = len(calendar)
+    n_tickers = len(tickers)
+
+    has_bag_mask = "bag_mask" in text_cache and text_cache["bag_mask"] is not None
+    has_msg_count = "msg_count" in text_cache and text_cache["msg_count"] is not None
+    if not has_bag_mask and not has_msg_count:
+        raise KeyError("text_cache must contain 'bag_mask' and/or 'msg_count'")
+
+    if has_msg_count:
+        msg_count = np.asarray(text_cache["msg_count"], dtype=np.int64)
+        if msg_count.shape != (n_dates, n_tickers):
+            raise ValueError(
+                f"msg_count shape {msg_count.shape} does not match ({n_dates}, {n_tickers})"
+            )
+    if has_bag_mask:
+        bag_mask = np.asarray(text_cache["bag_mask"], dtype=bool)
+        if bag_mask.ndim != 3 or bag_mask.shape[:2] != (n_dates, n_tickers):
+            raise ValueError(
+                f"bag_mask shape {bag_mask.shape} does not match ({n_dates}, {n_tickers}, M)"
+            )
+        bag_non_empty = bag_mask.any(axis=-1)
+    else:
+        bag_non_empty = msg_count > 0
+
+    if not has_msg_count:
+        msg_count = bag_non_empty.astype(np.int64)
+
+    non_empty = (msg_count > 0) | bag_non_empty
+
+    panel_is_tradable: np.ndarray | None = None
+    panel_ticker_map: dict[str, int] | None = None
+    if panel is not None:
+        panel_cal = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
+        if not panel_cal.equals(calendar):
+            raise ValueError("panel calendar does not match text_cache calendar")
+        panel_tickers = [str(t) for t in np.asarray(panel["tickers"]).tolist()]
+        panel_ticker_map = {t: idx for idx, t in enumerate(panel_tickers)}
+        panel_is_tradable = np.asarray(panel["is_tradable_panel"], dtype=bool)
+
+    fold_reports: dict[int, dict[str, Any]] = {}
+    for raw_fid in folds:
+        fid = int(raw_fid)
+        if fid < 1 or fid > len(DEFAULT_FOLDS):
+            raise ValueError(f"Unsupported fold_id {fid}; expected 1..{len(DEFAULT_FOLDS)}")
+        fw = stage1_walk_forward_splits(
+            calendar,
+            horizon=int(horizon),
+            embargo=int(embargo_bars),
+            lookback=int(lookback),
+            folds=(DEFAULT_FOLDS[fid - 1],),
+        )[0]
+
+        active_col_indices: list[int] | None = None
+        if panel_is_tradable is not None and panel_ticker_map is not None:
+            val2_origins = fw.val2_end_idx - 1
+            test_origins = fw.test_end_idx - 1
+            active_col_indices = []
+            for col_idx, ticker in enumerate(tickers):
+                p_idx = panel_ticker_map.get(ticker)
+                if p_idx is None:
+                    continue
+                val2_ok = int(np.sum(panel_is_tradable[val2_origins, p_idx])) > 0
+                test_ok = int(np.sum(panel_is_tradable[test_origins, p_idx])) >= 2
+                if val2_ok and test_ok:
+                    active_col_indices.append(col_idx)
+
+        splits_map = {
+            "train": fw.train_end_idx - 1,
+            "val1": fw.val1_end_idx - 1,
+            "val2": fw.val2_end_idx - 1,
+            "test": fw.test_end_idx - 1,
+        }
+        split_reports: dict[str, dict[str, Any]] = {}
+        for split_name, origins in splits_map.items():
+            n_sessions = int(origins.size)
+            summary = _summarize_news_slice(non_empty[origins], msg_count[origins], n_sessions)
+            if active_col_indices is not None:
+                if active_col_indices:
+                    summary["active_tickers"] = _summarize_news_slice(
+                        non_empty[origins][:, active_col_indices],
+                        msg_count[origins][:, active_col_indices],
+                        n_sessions,
+                    )
+                else:
+                    summary["active_tickers"] = _summarize_news_slice(
+                        np.empty((n_sessions, 0), dtype=bool),
+                        np.empty((n_sessions, 0), dtype=np.int64),
+                        n_sessions,
+                    )
+            split_reports[split_name] = summary
+
+        fold_reports[fid] = split_reports
+
+    return {
+        "n_tickers": n_tickers,
+        "folds": fold_reports,
+    }
+
+
+def _load_text_bag_diag_fields(cache_path: Path) -> dict[str, Any]:
+    """Read lightweight metadata + bag_mask/msg_count without decompressing bag_embs."""
+    with np.load(cache_path, allow_pickle=False) as npz:
+        calendar = pd.DatetimeIndex(pd.to_datetime(npz["calendar"])).normalize().to_numpy(
+            dtype="datetime64[ns]"
+        )
+        out: dict[str, Any] = {
+            "calendar": calendar,
+            "tickers": np.asarray([str(t) for t in npz["tickers"].tolist()], dtype=str),
+            "fold_id": int(npz["fold_id"].item()),
+            "bag_mask": np.asarray(npz["bag_mask"], dtype=bool),
+            "msg_count": np.asarray(npz["msg_count"], dtype=np.int64),
+        }
+        if "layer_mode" in npz.files:
+            out["layer_mode"] = str(npz["layer_mode"].item())
+        return out
+
+
+def _log_text_bag_coverage_report(report: Mapping[str, Any], *, context: str) -> None:
+    folds_map = report.get("folds", {})
+    for fid, split_map in sorted(folds_map.items()):
+        for split_name in ("train", "val1", "val2", "test"):
+            stats = split_map.get(split_name)
+            if not stats:
+                continue
+            active = stats.get("active_tickers")
+            active_suffix = ""
+            if isinstance(active, Mapping):
+                active_suffix = (
+                    f" | active({active['n_tickers']}): non_empty={active['non_empty_rate_overall']:.3f}"
+                    f" mean_art={active['mean_articles_per_day']:.3f}"
+                )
+            log.info(
+                "%s fold=%d split=%s (sessions=%d, tickers=%d): non_empty=%.3f "
+                "ticker_med=%.3f min=%.3f max=%.3f mean_art=%.3f%s",
+                context,
+                int(fid),
+                split_name,
+                int(stats["n_sessions"]),
+                int(stats["n_tickers"]),
+                float(stats["non_empty_rate_overall"]),
+                float(stats["non_empty_rate_ticker_median"]),
+                float(stats["non_empty_rate_ticker_min"]),
+                float(stats["non_empty_rate_ticker_max"]),
+                float(stats["mean_articles_per_day"]),
+                active_suffix,
+            )
 
 
 def _log_panel_coverage_report(report: Mapping[str, Any], *, context: str) -> None:
@@ -141,6 +444,24 @@ def _log_panel_coverage_report(report: Mapping[str, Any], *, context: str) -> No
                 int(fid),
                 ", ".join(str(t) for t in inactive),
             )
+            causes = info.get("inactive_causes") or {}
+            for ticker in inactive:
+                cause = causes.get(str(ticker))
+                if not cause:
+                    continue
+                log.warning(
+                    "%s fold=%d inactive_cause[%s]: reason=%s panel_tradable_bars=%s "
+                    "last_tradable_date=%s raw_max_date=%s raw_rows=%s valid_ohlcv_rows=%s",
+                    context,
+                    int(fid),
+                    ticker,
+                    cause.get("reason"),
+                    cause.get("panel_tradable_bars"),
+                    cause.get("last_tradable_date"),
+                    cause.get("raw_max_date"),
+                    cause.get("raw_rows"),
+                    cause.get("valid_ohlcv_rows"),
+                )
 
 
 def diagnose_existing_panel_caches(
@@ -151,10 +472,15 @@ def diagnose_existing_panel_caches(
     horizon: int = 10,
     embargo_bars: int = 14,
     lookback: int = 96,
+    layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
+    prices_dir: Path | None = None,
 ) -> tuple[list[Path], dict[int, dict[str, Any]]]:
-    """Load existing Stage 1 panel caches and log per-fold tradable ticker diagnostics."""
+    """Load existing Stage 1 panel/text caches and log per-fold coverage & root-cause diagnostics."""
     checked_paths: list[Path] = []
     reports: dict[int, dict[str, Any]] = {}
+    resolved_prices = prices_dir if prices_dir is not None else local_prices_dir(root)
+    active_prices_dir = resolved_prices if resolved_prices.is_dir() else None
+
     for raw_fid in folds:
         fid = int(raw_fid)
         cache_path = stage1_panel_cache_path(root, ticker_set, fid)
@@ -168,8 +494,42 @@ def diagnose_existing_panel_caches(
             embargo_bars=embargo_bars,
             lookback=lookback,
         )
+        fold_info = diag["folds"][fid]
+        inactive = fold_info.get("inactive_tickers") or []
+        if inactive:
+            fold_info["inactive_causes"] = diagnose_inactive_ticker_causes(
+                panel,
+                inactive,
+                prices_dir=active_prices_dir,
+                eval_start_date=fold_info.get("test_start_date"),
+            )
         _log_panel_coverage_report(diag, context=f"cache[{cache_path.name}]")
-        reports[fid] = diag["folds"][fid]
+
+        text_cache_path = stage1_text_bag_cache_path(
+            root, ticker_set, fid, layer_mode=layer_mode
+        )
+        if text_cache_path.is_file():
+            text_meta = _load_text_bag_diag_fields(text_cache_path)
+            text_diag = diagnose_text_bag_coverage(
+                text_meta,
+                panel=panel,
+                folds=(fid,),
+                horizon=horizon,
+                embargo_bars=embargo_bars,
+                lookback=lookback,
+            )
+            _log_text_bag_coverage_report(
+                text_diag, context=f"cache[{text_cache_path.name}]"
+            )
+            fold_info["text_coverage"] = text_diag["folds"][fid]
+        else:
+            log.info(
+                "Text-bag cache not found at %s; skipping text coverage diagnostics for fold=%d",
+                text_cache_path,
+                fid,
+            )
+
+        reports[fid] = fold_info
         checked_paths.append(cache_path)
     return checked_paths, reports
 
@@ -372,6 +732,12 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
     embargo_bars = int(cfg.get("embargo_bars", 14))
     lookback = int(cfg.get("lookback_T", 96))
 
+    text_cfg = cfg.get("text", {})
+    text_enabled = bool(text_cfg.get("enabled", True))
+    layer_mode: Literal["layer11", "scalar_mix"] = str(
+        args.layer_mode or text_cfg.get("layer_mode", "layer11")
+    )  # type: ignore[assignment]
+
     if args.diagnose_only:
         checked_paths, _ = diagnose_existing_panel_caches(
             root=root,
@@ -380,14 +746,10 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
             horizon=horizon,
             embargo_bars=embargo_bars,
             lookback=lookback,
+            layer_mode=layer_mode,
         )
         return checked_paths
 
-    text_cfg = cfg.get("text", {})
-    text_enabled = bool(text_cfg.get("enabled", True))
-    layer_mode: Literal["layer11", "scalar_mix"] = str(
-        args.layer_mode or text_cfg.get("layer_mode", "layer11")
-    )  # type: ignore[assignment]
     model_name = str(args.model_name or text_cfg.get("encoder", "ProsusAI/finbert"))
     market_tz = str(text_cfg.get("market_tz", "America/New_York"))
     close_hour, close_minute = _parse_close_time(str(text_cfg.get("close_time", "16:00")))

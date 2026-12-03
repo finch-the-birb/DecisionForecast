@@ -41,6 +41,9 @@ class SynchronizedPanelDataset(Dataset):
         horizon: int = 10,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
+        revin_vol_mode: Literal["window_std", "ewma"] = "window_std",
+        revin_ewma_span: int = 20,
+        zero_drift_denorm: bool = False,
         bag_embs_panel: np.ndarray | None = None,
         bag_mask_panel: np.ndarray | None = None,
         msg_count_panel: np.ndarray | None = None,
@@ -54,6 +57,15 @@ class SynchronizedPanelDataset(Dataset):
         self.horizon = int(horizon)
         self.endo_ret_idx = int(endo_ret_idx)
         self.std_floor = float(std_floor)
+        if revin_vol_mode not in ("window_std", "ewma"):
+            raise ValueError(
+                f"revin_vol_mode must be 'window_std' or 'ewma', got {revin_vol_mode!r}"
+            )
+        if int(revin_ewma_span) < 1:
+            raise ValueError(f"revin_ewma_span must be >= 1, got {revin_ewma_span}")
+        self.revin_vol_mode: Literal["window_std", "ewma"] = revin_vol_mode
+        self.revin_ewma_span = int(revin_ewma_span)
+        self.zero_drift_denorm = bool(zero_drift_denorm)
 
         if self.lookback < 1:
             raise ValueError(f"lookback must be >= 1, got {self.lookback}")
@@ -213,6 +225,9 @@ class SynchronizedPanelDataset(Dataset):
                 raw_exo,
                 endo_ret_idx=self.endo_ret_idx,
                 std_floor=self.std_floor,
+                vol_mode=self.revin_vol_mode,
+                ewma_span=self.revin_ewma_span,
+                zero_drift_denorm=self.zero_drift_denorm,
             )
             x_endo_out[k] = endo_norm
             x_exo_out[k] = exo_pass

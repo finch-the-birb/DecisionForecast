@@ -20,6 +20,10 @@ splits: [train, val_1, val_2, test]
 target_mode: log_return
 selective_revin: true
 basis: four_group_orthogonal_plus_macro
+exo_clip: 10.0
+revin_vol_mode: ewma
+revin_ewma_span: 20
+zero_drift_denorm: true
 
 tickers:
   dev:

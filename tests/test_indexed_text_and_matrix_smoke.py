@@ -313,7 +313,7 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
     abl_jobs = build_stage1_matrix_jobs(suite="ablations", ticker_set="paper")
     all_jobs = build_stage1_matrix_jobs(suite="all", ticker_set="paper")
 
-    assert len(eco_jobs) == 3 * 3
+    assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
     assert len(abl_jobs) == 9 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
