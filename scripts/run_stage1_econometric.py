@@ -11,6 +11,7 @@ from typing import cast
 
 from src.training.econometric_runner import (
     ECONOMETRIC_MODELS,
+    EconometricFitMode,
     EconometricModelName,
     run_stage1_econometric_fold,
 )
@@ -132,6 +133,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refit cadence in evaluation steps for gjr_garch/caviar_as (default: 1).",
     )
     parser.add_argument(
+        "--fit-mode",
+        choices=("rolling", "frozen"),
+        default="rolling",
+        help="Parameter estimation protocol: rolling refit or frozen Train-only fit with causal filtering (default: rolling).",
+    )
+    parser.add_argument(
         "--max-train-windows",
         type=int,
         default=None,
@@ -191,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_eval_windows=(
                 int(args.max_eval_windows) if args.max_eval_windows is not None else None
             ),
+            fit_mode=cast(EconometricFitMode, args.fit_mode),
         )
         log.info(
             "Econometric fold complete: model=%s fold=%d cal_wql=%.5f cal_fz0=%.5f cal_coverage=%.4f",
