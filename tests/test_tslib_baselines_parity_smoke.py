@@ -13,7 +13,6 @@ from src.models.baselines_neural import (
     PatchTSTQR,
     TimeMMDLateFusionWrapper,
     _channel_instance_norm,
-    _Transpose,
     iTransformerQR,
 )
 from src.models.quantile_losses import (
@@ -173,12 +172,8 @@ def test_patchtst_and_itransformer_tslib_architecture_and_instance_norm() -> Non
     assert patchtst.use_instance_norm is True
     assert patchtst.encoder.enable_nested_tensor is False
     assert all(layer.norm_first is True for layer in patchtst.encoder.layers)
-    assert isinstance(patchtst.encoder.norm, nn.Sequential)
-    assert len(patchtst.encoder.norm) == 3
-    assert isinstance(patchtst.encoder.norm[0], _Transpose)
-    assert isinstance(patchtst.encoder.norm[1], nn.BatchNorm1d)
-    assert isinstance(patchtst.encoder.norm[2], _Transpose)
-    assert patchtst.encoder.norm[1].track_running_stats is True
+    assert isinstance(patchtst.encoder.norm, nn.LayerNorm)
+    assert patchtst.encoder.norm.normalized_shape == (patchtst.d_model,)
 
     itransformer = iTransformerQR(seq_len=96, horizon=10, d_endo=3, d_exo=19)
     assert itransformer.use_instance_norm is True

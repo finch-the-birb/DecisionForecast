@@ -13,14 +13,17 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
 from src.models.quantile_losses import STAGE1_QUANTILES
 
 CALIBRATION_MODES: frozenset[str] = frozenset(
-    {"raw", "static_split_cqr", "asymmetric_cqr_aci"}
+    {"raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"}
 )
+ScoreScaleMode = Literal["none", "spread", "sigma"]
+_SCORE_SCALE_MODES: frozenset[str] = frozenset({"none", "spread", "sigma"})
 
 
 @dataclass(frozen=True)
@@ -203,19 +206,73 @@ def _guard_negative_eta_left(
     q_low_raw: float,
     es_raw: float | None,
 ) -> float:
-    """Clamp extreme negative eta_left when raw left tail is strictly in Patton Eq. (6) domain."""
-    if not np.isfinite(eta_l) or not np.isfinite(q_low_raw) or q_low_raw >= 0.0:
+    """Clamp extreme negative eta_left so calibrated VaR and ES remain in Patton Eq. (6) domain."""
+    if not np.isfinite(eta_l) or not np.isfinite(q_low_raw):
         return eta_l
-    lower_ceil = max(q_low_raw, -1e-4)
+    lower_ceil = -1e-4
     min_eta = q_low_raw - lower_ceil
-    if es_raw is not None and np.isfinite(es_raw) and es_raw > 0.0:
-        es_floor = min(es_raw, max(1e-4, 0.05 * es_raw))
+    needs_guard = (q_low_raw - eta_l) > lower_ceil
+    if es_raw is not None and np.isfinite(es_raw):
+        es_floor = min(es_raw, max(1e-4, 0.05 * es_raw)) if es_raw > 0.0 else 1e-4
         min_eta = max(min_eta, es_floor - es_raw)
-        needs_guard = (es_raw + eta_l < es_floor) or (q_low_raw - eta_l > lower_ceil)
-        return max(eta_l, min_eta) if needs_guard else eta_l
-    if q_low_raw - eta_l > lower_ceil:
-        return max(eta_l, min_eta)
-    return eta_l
+        if (es_raw + eta_l) < es_floor:
+            needs_guard = True
+    return max(eta_l, min_eta) if needs_guard else eta_l
+
+
+def _validate_score_scale_args(score_scale_mode: str, scale_floor: float) -> None:
+    if score_scale_mode not in _SCORE_SCALE_MODES:
+        raise ValueError(
+            f"Unsupported score_scale_mode {score_scale_mode!r}; expected one of {sorted(_SCORE_SCALE_MODES)}"
+        )
+    if not np.isfinite(scale_floor) or float(scale_floor) <= 0.0:
+        raise ValueError(f"scale_floor must be finite and > 0, got {scale_floor}")
+
+
+def _clip_positive_scale(arr: np.ndarray, scale_floor: float) -> np.ndarray:
+    floor = float(scale_floor)
+    return np.where(np.isfinite(arr), np.maximum(arr, floor), floor)
+
+
+def _resolve_1d_scale(
+    qh: np.ndarray,
+    ql: np.ndarray,
+    scale_arr: np.ndarray | None,
+    *,
+    t_len: int,
+    name: str,
+    use_sigma: bool,
+    scale_floor: float,
+) -> np.ndarray:
+    if scale_arr is not None:
+        arr = np.asarray(scale_arr, dtype=np.float64)
+        if arr.shape != (t_len,):
+            raise ValueError(f"{name} must have shape ({t_len},), got {arr.shape}")
+        if use_sigma:
+            return _clip_positive_scale(arr, scale_floor)
+    return _clip_positive_scale(qh - ql, scale_floor)
+
+
+def _broadcast_panel_scale(
+    scale: np.ndarray | None,
+    *,
+    t_len: int,
+    n_tickers: int,
+    n_horizons: int,
+    name: str,
+) -> np.ndarray | None:
+    if scale is None:
+        return None
+    arr = np.asarray(scale, dtype=np.float64)
+    if arr.shape == (t_len,):
+        return np.broadcast_to(arr[:, None, None], (t_len, n_tickers, n_horizons))
+    if arr.shape == (t_len, n_tickers):
+        return np.broadcast_to(arr[:, :, None], (t_len, n_tickers, n_horizons))
+    if arr.shape == (t_len, n_tickers, n_horizons):
+        return arr
+    raise ValueError(
+        f"{name} must have shape ({t_len},), ({t_len}, {n_tickers}), or ({t_len}, {n_tickers}, {n_horizons}), got {arr.shape}"
+    )
 
 
 def _calibrate_series_core(
@@ -235,6 +292,10 @@ def _calibrate_series_core(
     valid_cal: np.ndarray | None = None,
     valid_test: np.ndarray | None = None,
     scale_gamma_by_horizon: bool = True,
+    score_scale_mode: ScoreScaleMode = "none",
+    scale_cal: np.ndarray | None = None,
+    scale_test: np.ndarray | None = None,
+    scale_floor: float = 1e-4,
 ) -> tuple[AsymmetricCQRACIResult, np.ndarray, np.ndarray]:
     if horizon < 1:
         raise ValueError(f"horizon must be >= 1, got {horizon}")
@@ -247,6 +308,7 @@ def _calibrate_series_core(
     alpha_min, alpha_max = float(alpha_bounds[0]), float(alpha_bounds[1])
     if not (0.0 < alpha_min <= alpha_max < 1.0):
         raise ValueError(f"alpha_bounds must satisfy 0 < min <= max < 1, got {alpha_bounds}")
+    _validate_score_scale_args(score_scale_mode, scale_floor)
 
     ql_cal = np.asarray(q_low_cal, dtype=np.float64)
     qh_cal = np.asarray(q_high_cal, dtype=np.float64)
@@ -294,8 +356,37 @@ def _calibrate_series_core(
     v_all = np.concatenate((v_cal, v_test))  # [T_total]
 
     # Precomputed pointwise conformity scores; index i is only read at g >= i + horizon.
-    e_left_all = ql_all - y_all  # [T_total]
-    e_right_all = y_all - qh_all  # [T_total]
+    s_all: np.ndarray | None = None
+    if score_scale_mode != "none":
+        use_sigma = (
+            score_scale_mode == "sigma"
+            and scale_cal is not None
+            and scale_test is not None
+        )
+        s_cal = _resolve_1d_scale(
+            qh_cal,
+            ql_cal,
+            scale_cal,
+            t_len=t_cal,
+            name="scale_cal",
+            use_sigma=use_sigma,
+            scale_floor=scale_floor,
+        )
+        s_test = _resolve_1d_scale(
+            qh_test,
+            ql_test,
+            scale_test,
+            t_len=t_test,
+            name="scale_test",
+            use_sigma=use_sigma,
+            scale_floor=scale_floor,
+        )
+        s_all = np.concatenate((s_cal, s_test))
+        e_left_all = (ql_all - y_all) / s_all  # [T_total]
+        e_right_all = (y_all - qh_all) / s_all  # [T_total]
+    else:
+        e_left_all = ql_all - y_all  # [T_total]
+        e_right_all = y_all - qh_all  # [T_total]
     valid_score = v_all & np.isfinite(e_left_all) & np.isfinite(e_right_all)
 
     lower_all = np.empty(t_total, dtype=np.float64)
@@ -344,6 +435,10 @@ def _calibrate_series_core(
                 buf_right = e_right_all[win_start : lag_idx + 1][win_mask]
                 eta_l = finite_sample_conformal_quantile(buf_left, alpha_left)
                 eta_r = finite_sample_conformal_quantile(buf_right, alpha_right)
+                if s_all is not None:
+                    scale_g = float(s_all[g])
+                    eta_l *= scale_g
+                    eta_r *= scale_g
             else:
                 eta_l = 0.0
                 eta_r = 0.0
@@ -472,6 +567,10 @@ def calibrate_series_asymmetric_cqr_aci(
     valid_cal: np.ndarray | None = None,
     valid_test: np.ndarray | None = None,
     scale_gamma_by_horizon: bool = True,
+    score_scale_mode: ScoreScaleMode = "none",
+    scale_cal: np.ndarray | None = None,
+    scale_test: np.ndarray | None = None,
+    scale_floor: float = 1e-4,
 ) -> AsymmetricCQRACIResult:
     """Calibrate one univariate 1D quantile forecast series with h-lagged asymmetric CQR+ACI.
 
@@ -496,6 +595,10 @@ def calibrate_series_asymmetric_cqr_aci(
         valid_cal=valid_cal,
         valid_test=valid_test,
         scale_gamma_by_horizon=scale_gamma_by_horizon,
+        score_scale_mode=score_scale_mode,
+        scale_cal=scale_cal,
+        scale_test=scale_test,
+        scale_floor=scale_floor,
     )
     return result
 
@@ -764,13 +867,18 @@ def calibrate_panel_static_split_cqr(
     alpha: float = 0.10,
     val_valid_mask: np.ndarray | None = None,
     test_valid_mask: np.ndarray | None = None,
+    score_scale_mode: ScoreScaleMode = "none",
+    scale_cal: np.ndarray | None = None,
+    scale_test: np.ndarray | None = None,
+    scale_floor: float = 1e-4,
 ) -> AsymmetricCQRACIResult:
     """Axis 4 C1 (Cal-1 Static Split-CQR, Romano et al. 2019 Eq. 9-11).
 
     Fits static left/right conformal adjustments once on Val-2 per ticker ``k`` and horizon ``h``
     independently (zero cross-ticker pooling, zero Test leakage, zero online ACI adaptation) and
-    broadcasts constant ``eta_left``, ``eta_right`` across all Test dates.
+    applies them across Test dates with Patton Eq. (6) domain guards and quantile rearrangement.
     """
+    _validate_score_scale_args(score_scale_mode, scale_floor)
     taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
         test_preds,
         test_targets,
@@ -789,6 +897,34 @@ def calibrate_panel_static_split_cqr(
         valid_cal=val_valid_mask,
         valid_cal_name="val_valid_mask",
     )
+    t_val = int(q_val_arr.shape[0])
+
+    scale_cal_3d = _broadcast_panel_scale(
+        scale_cal, t_len=t_val, n_tickers=n_tickers, n_horizons=n_horizons, name="scale_cal"
+    )
+    scale_test_3d = _broadcast_panel_scale(
+        scale_test, t_len=t_test, n_tickers=n_tickers, n_horizons=n_horizons, name="scale_test"
+    )
+
+    s_val_3d: np.ndarray | None = None
+    s_test_3d: np.ndarray | None = None
+    if score_scale_mode != "none":
+        use_sigma = (
+            score_scale_mode == "sigma"
+            and scale_cal_3d is not None
+            and scale_test_3d is not None
+        )
+        if use_sigma:
+            assert scale_cal_3d is not None and scale_test_3d is not None
+            s_val_3d = _clip_positive_scale(scale_cal_3d, scale_floor)
+            s_test_3d = _clip_positive_scale(scale_test_3d, scale_floor)
+        else:
+            s_val_3d = _clip_positive_scale(
+                q_val_arr[..., idx_high] - q_val_arr[..., idx_low], scale_floor
+            )
+            s_test_3d = _clip_positive_scale(
+                q_test_arr[..., idx_high] - q_test_arr[..., idx_low], scale_floor
+            )
 
     es_raw_panel = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0)
     alpha_tail = 0.5 * float(alpha)
@@ -801,6 +937,9 @@ def calibrate_panel_static_split_cqr(
         for h_idx in range(n_horizons):
             e_left_val = q_val_arr[:, k, h_idx, idx_low] - y_val_arr[:, k, h_idx]
             e_right_val = y_val_arr[:, k, h_idx] - q_val_arr[:, k, h_idx, idx_high]
+            if s_val_3d is not None:
+                e_left_val = e_left_val / s_val_3d[:, k, h_idx]
+                e_right_val = e_right_val / s_val_3d[:, k, h_idx]
             valid_kh = v_val_k & np.isfinite(e_left_val) & np.isfinite(e_right_val)
             if np.any(valid_kh):
                 eta_left_static[k, h_idx] = finite_sample_conformal_quantile(
@@ -810,14 +949,48 @@ def calibrate_panel_static_split_cqr(
                     e_right_val[valid_kh], alpha_tail
                 )
 
-    eta_left = np.broadcast_to(
-        eta_left_static[None, :, :], (t_test, n_tickers, n_horizons)
-    ).copy()
-    eta_right = np.broadcast_to(
-        eta_right_static[None, :, :], (t_test, n_tickers, n_horizons)
-    ).copy()
-    lower_cal = q_test_arr[..., idx_low] - eta_left
-    upper_cal = q_test_arr[..., idx_high] + eta_right
+    if s_test_3d is not None:
+        eta_left = s_test_3d * eta_left_static[None, :, :]
+        eta_right = s_test_3d * eta_right_static[None, :, :]
+    else:
+        eta_left = np.broadcast_to(
+            eta_left_static[None, :, :], (t_test, n_tickers, n_horizons)
+        ).copy()
+        eta_right = np.broadcast_to(
+            eta_right_static[None, :, :], (t_test, n_tickers, n_horizons)
+        ).copy()
+
+    lower_cal = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
+    upper_cal = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
+    pre_fix_inversion_mask = np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
+    pre_guard_neg_es_mask = np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
+
+    for t in range(t_test):
+        for k in range(n_tickers):
+            for h_idx in range(n_horizons):
+                q_low_raw = float(q_test_arr[t, k, h_idx, idx_low])
+                q_high_raw = float(q_test_arr[t, k, h_idx, idx_high])
+                eta_l = float(eta_left[t, k, h_idx])
+                eta_r = float(eta_right[t, k, h_idx])
+                raw_l_pre = q_low_raw - eta_l
+                raw_u_pre = q_high_raw + eta_r
+                if np.isfinite(raw_l_pre) and np.isfinite(raw_u_pre) and raw_l_pre > raw_u_pre:
+                    pre_fix_inversion_mask[t, k, h_idx] = True
+                es_raw_g = float(es_raw_panel[t, k, h_idx])
+                if np.isfinite(es_raw_g) and np.isfinite(eta_l) and (es_raw_g + eta_l <= 0.0):
+                    pre_guard_neg_es_mask[t, k, h_idx] = True
+                eta_l = _guard_negative_eta_left(eta_l, q_low_raw, es_raw_g)
+                eta_left[t, k, h_idx] = eta_l
+                raw_l = q_low_raw - eta_l
+                raw_u = q_high_raw + eta_r
+                if np.isfinite(raw_l) and np.isfinite(raw_u) and raw_l > raw_u:
+                    mid = 0.5 * (raw_l + raw_u)
+                    lower_cal[t, k, h_idx] = mid
+                    upper_cal[t, k, h_idx] = mid
+                else:
+                    lower_cal[t, k, h_idx] = raw_l
+                    upper_cal[t, k, h_idx] = raw_u
+
     alpha_left_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
     alpha_right_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
     es_cal = es_raw_panel + eta_left
@@ -832,7 +1005,9 @@ def calibrate_panel_static_split_cqr(
         alpha=alpha,
         gamma=0.0,
         gamma_eff=0.0,
-        rearrange_quantiles=False,
+        rearrange_quantiles=True,
+        pre_fix_inversion_mask=pre_fix_inversion_mask,
+        pre_guard_neg_es_mask=pre_guard_neg_es_mask,
         lower_cal=lower_cal,
         upper_cal=upper_cal,
         eta_left=eta_left,
@@ -858,6 +1033,10 @@ def calibrate_panel_asymmetric_cqr_aci(
     valid_cal: np.ndarray | None = None,
     valid_test: np.ndarray | None = None,
     scale_gamma_by_horizon: bool = True,
+    score_scale_mode: ScoreScaleMode = "none",
+    scale_cal: np.ndarray | None = None,
+    scale_test: np.ndarray | None = None,
+    scale_floor: float = 1e-4,
 ) -> AsymmetricCQRACIResult:
     """Calibrate a panel ``[T, N, H, Q]`` independently per ticker ``k`` and horizon ``h``.
 
@@ -865,6 +1044,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     ``eta_left`` onto all embedded left-tail quantiles ``tau_j <= alpha / 2`` and computes
     calibrated Expected Shortfall via composite trapezoidal rule + ``eta_left``.
     """
+    _validate_score_scale_args(score_scale_mode, scale_floor)
     taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
         q_test,
         y_test,
@@ -882,6 +1062,14 @@ def calibrate_panel_asymmetric_cqr_aci(
         n_q=n_q,
         valid_cal=valid_cal,
         valid_cal_name="valid_cal",
+    )
+    t_cal = int(q_cal_arr.shape[0])
+
+    scale_cal_3d = _broadcast_panel_scale(
+        scale_cal, t_len=t_cal, n_tickers=n_tickers, n_horizons=n_horizons, name="scale_cal"
+    )
+    scale_test_3d = _broadcast_panel_scale(
+        scale_test, t_len=t_test, n_tickers=n_tickers, n_horizons=n_horizons, name="scale_test"
     )
 
     es_raw_panel = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0)  # [T_test, N, H]
@@ -916,6 +1104,10 @@ def calibrate_panel_asymmetric_cqr_aci(
                 valid_cal=vc_k,
                 valid_test=vt_k,
                 scale_gamma_by_horizon=scale_gamma_by_horizon,
+                score_scale_mode=score_scale_mode,
+                scale_cal=scale_cal_3d[:, k, h_idx] if scale_cal_3d is not None else None,
+                scale_test=scale_test_3d[:, k, h_idx] if scale_test_3d is not None else None,
+                scale_floor=scale_floor,
             )
             lower_cal[:, k, h_idx] = res_kh.lower_cal
             upper_cal[:, k, h_idx] = res_kh.upper_cal

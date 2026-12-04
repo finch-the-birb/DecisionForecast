@@ -24,6 +24,7 @@ import numpy as np
 
 from src.evaluation.asymmetric_cqr_aci import (
     CALIBRATION_MODES,
+    ScoreScaleMode,
     calibrate_panel_asymmetric_cqr_aci,
     calibrate_panel_raw_passthrough,
     calibrate_panel_static_split_cqr,
@@ -142,8 +143,9 @@ def stitch_calibrated_oos_folds(
     gamma: float = 0.005,
     window_size: int = 250,
     calibration_mode: Literal[
-        "raw", "static_split_cqr", "asymmetric_cqr_aci"
+        "raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"
     ] = "asymmetric_cqr_aci",
+    score_scale_mode: ScoreScaleMode = "none",
 ) -> dict[str, np.ndarray]:
     """Calibrate each fold isolated on its own Val-2 split and stitch Test trajectories chronologically."""
     if not folds:
@@ -151,6 +153,10 @@ def stitch_calibrated_oos_folds(
     if calibration_mode not in CALIBRATION_MODES:
         raise ValueError(
             f"Unsupported calibration_mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+        )
+    if score_scale_mode not in ("none", "spread", "sigma"):
+        raise ValueError(
+            f"Unsupported score_scale_mode {score_scale_mode!r}; expected one of ['none', 'sigma', 'spread']"
         )
 
     taus = _validate_quantiles(quantiles)
@@ -211,6 +217,11 @@ def stitch_calibrated_oos_folds(
                 test_valid_mask=test_valid,
             )
         elif calibration_mode == "static_split_cqr":
+            scale_test_fold = (
+                fold.sigma_test
+                if (score_scale_mode == "sigma" and fold.sigma_test is not None)
+                else None
+            )
             cal_res = calibrate_panel_static_split_cqr(
                 val2_preds,
                 val2_targets,
@@ -220,8 +231,20 @@ def stitch_calibrated_oos_folds(
                 alpha=alpha,
                 val_valid_mask=val2_valid,
                 test_valid_mask=test_valid,
+                score_scale_mode=score_scale_mode,
+                scale_test=scale_test_fold,
             )
         else:
+            effective_scale_mode: ScoreScaleMode = (
+                "spread"
+                if (calibration_mode == "vol_scaled_cqr_aci" and score_scale_mode == "none")
+                else score_scale_mode
+            )
+            scale_test_fold = (
+                fold.sigma_test
+                if (effective_scale_mode == "sigma" and fold.sigma_test is not None)
+                else None
+            )
             cal_res = calibrate_panel_asymmetric_cqr_aci(
                 val2_preds,
                 val2_targets,
@@ -233,6 +256,8 @@ def stitch_calibrated_oos_folds(
                 window_size=window_size,
                 valid_cal=val2_valid,
                 valid_test=test_valid,
+                score_scale_mode=effective_scale_mode,
+                scale_test=scale_test_fold,
             )
         assert cal_res.quantiles_cal is not None
         assert cal_res.es_cal is not None

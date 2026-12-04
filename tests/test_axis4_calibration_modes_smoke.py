@@ -61,7 +61,9 @@ def _make_synthetic_panel(
 
 
 def test_calibration_modes_constant() -> None:
-    assert CALIBRATION_MODES == frozenset({"raw", "static_split_cqr", "asymmetric_cqr_aci"})
+    assert CALIBRATION_MODES == frozenset(
+        {"raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"}
+    )
 
 
 def test_c0_raw_passthrough_zero_shift_and_identities() -> None:
@@ -104,7 +106,7 @@ def test_c0_raw_passthrough_zero_shift_and_identities() -> None:
 
 def test_c1_static_split_cqr_constant_eta_zero_leakage_and_ticker_isolation() -> None:
     val_q, val_y, val_mask, test_q, test_y, test_mask = _make_synthetic_panel(
-        seed=23, t_val=70, t_test=40, n_tickers=3, n_horizons=10, scale_mult=0.8
+        seed=23, t_val=70, t_test=40, n_tickers=3, n_horizons=10, scale_mult=0.5
     )
     val_mask[5, 0] = False
     val_y[12, 2, 4] = np.nan
@@ -252,7 +254,7 @@ def test_oos_pipeline_stitching_dispatches_all_axis4_modes() -> None:
     folds: list[FoldPredictions] = []
     for fid in (1, 2, 3):
         val_q, val_y, val_m, test_q, test_y, test_m = _make_synthetic_panel(
-            seed=100 + fid, t_val=50, t_test=40, n_tickers=3, n_horizons=10, scale_mult=0.7
+            seed=100 + fid, t_val=50, t_test=40, n_tickers=3, n_horizons=10, scale_mult=0.5
         )
         folds.append(
             FoldPredictions(

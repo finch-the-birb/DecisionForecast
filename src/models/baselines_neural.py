@@ -62,18 +62,6 @@ def _channel_instance_norm(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     return normed.to(dtype=x.dtype)
 
 
-class _Transpose(nn.Module):
-    """Transpose two tensor dimensions inside nn.Sequential."""
-
-    def __init__(self, dim0: int, dim1: int) -> None:
-        super().__init__()
-        self.dim0 = int(dim0)
-        self.dim1 = int(dim1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.transpose(self.dim0, self.dim1)
-
-
 def _prepare_numerical_input(
     x_endo: torch.Tensor,
     x_exo: torch.Tensor | None,
@@ -372,11 +360,9 @@ class PatchTSTQR(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        encoder_norm = nn.Sequential(
-            _Transpose(1, 2),
-            nn.BatchNorm1d(self.d_model),
-            _Transpose(1, 2),
-        )
+        # [models/nonstationarity/Role_of_RevIN_Berthelier_2026.pdf | p. 9 | App. B]:
+        # LayerNorm avoids biased BatchNorm running stats on non-i.i.d. time series.
+        encoder_norm = nn.LayerNorm(self.d_model)
         self.encoder = nn.TransformerEncoder(
             encoder_layer,
             num_layers=e_layers,

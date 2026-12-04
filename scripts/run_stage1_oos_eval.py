@@ -159,9 +159,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--calibration-mode",
-        choices=("raw", "static_split_cqr", "asymmetric_cqr_aci"),
+        choices=("raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"),
         default="asymmetric_cqr_aci",
-        help="Axis 4 calibration mode: raw (C0), static_split_cqr (C1), or asymmetric_cqr_aci (C2, default).",
+        help=(
+            "Axis 4 calibration mode: raw (C0), static_split_cqr (C1), "
+            "asymmetric_cqr_aci (C2, default), or vol_scaled_cqr_aci."
+        ),
+    )
+    parser.add_argument(
+        "--score-scale-mode",
+        choices=("none", "spread", "sigma"),
+        default="none",
+        help="Optional conformity score scale normalization: none (default), spread, or sigma.",
     )
     parser.add_argument(
         "--mc-samples",
@@ -232,6 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gamma=float(args.gamma),
                 window_size=int(args.window_size),
                 calibration_mode=args.calibration_mode,
+                score_scale_mode=args.score_scale_mode,
             )
 
         summary_emitted = True
