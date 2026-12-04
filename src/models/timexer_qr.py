@@ -8,6 +8,10 @@ Grounded in:
 - [models/nonstationarity/Dish_TS_Fan_2023.pdf | p. 4 | Eqs. (5)-(6)]
 - [models/probabilistic_finance/Yan_2018_Parsimonious_Quantile_Tail_Dynamics.pdf | p. 4-5 | Fig. 1, Eqs. (6)-(9)]
 - [models/probabilistic_finance/Garcia_2026_Low_SNR_Transformers_Benchmarking.pdf | p. 4-5, 7 | Sec. 2.5, 4.2]
+- [models/architecture_audit/Park_Gasthaus_2022_IQF_NonCrossing_Quantile_Functions.pdf | p. 4 | Eq. (4)]
+- [models/architecture_audit/Ye_2026_RG_ResMoE_Cross_Sectional_Volatility.pdf | p. 3, 5 | Eqs. (4)-(7), Table 4]
+- [models/architecture_audit/Das_2023_TiDE_Time_Series_Dense_Encoder.pdf | p. 4-5 | Eq. (3)]
+- [models/architecture_audit/Li_2024_MASTER_Market_Guided_Stock_Transformer.pdf | p. 3-4]
 - [Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3, 5.2]
 - [Articles/text/Диплом_v2.md | Section 5.2.2 Table 5.2]
 """
@@ -191,6 +195,133 @@ class _DeStationaryRegimeProjector(nn.Module):
         return tau, delta, gamma_g, beta_g
 
 
+class _TiDEMarketExogenousEncoder(nn.Module):
+    """TiDE low-rank variate + temporal exogenous encoder with MASTER market-guided gate.
+
+    Grounded in:
+    - [models/architecture_audit/Das_2023_TiDE_Time_Series_Dense_Encoder.pdf | p. 4-5 | Eq. (3)]
+    - [models/architecture_audit/Li_2024_MASTER_Market_Guided_Stock_Transformer.pdf | p. 3]
+    """
+
+    _recency_weights: torch.Tensor
+
+    def __init__(
+        self,
+        *,
+        seq_len: int,
+        d_exo: int,
+        d_model: int,
+        tide_rank: int = 8,
+        dropout: float = 0.1,
+        use_market_gate: bool = True,
+        macro_exo_dim: int = 7,
+        market_gate_temp: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if int(seq_len) < 1 or int(d_exo) < 1 or int(d_model) < 1 or int(tide_rank) < 1:
+            raise ValueError(
+                f"seq_len={seq_len}, d_exo={d_exo}, d_model={d_model}, and tide_rank={tide_rank} must be >= 1"
+            )
+        if int(macro_exo_dim) < 1:
+            raise ValueError(f"macro_exo_dim must be >= 1, got {macro_exo_dim}")
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError(f"dropout must be in [0, 1), got {dropout}")
+        if not math.isfinite(float(market_gate_temp)) or float(market_gate_temp) <= 0.0:
+            raise ValueError(f"market_gate_temp must be finite and > 0.0, got {market_gate_temp}")
+
+        self.seq_len = int(seq_len)
+        self.d_exo = int(d_exo)
+        self.d_model = int(d_model)
+        self.tide_rank = int(tide_rank)
+        self.dropout_p = float(dropout)
+        self.use_market_gate = bool(use_market_gate)
+        self.macro_exo_dim = int(macro_exo_dim)
+        self.market_gate_temp = float(market_gate_temp)
+        self.m_dim = min(self.macro_exo_dim, self.d_exo)
+
+        if self.use_market_gate:
+            self.market_gate_proj: nn.Linear | None = nn.Linear(3 * self.m_dim, self.d_exo)
+            nn.init.zeros_(self.market_gate_proj.weight)
+            nn.init.zeros_(self.market_gate_proj.bias)
+        else:
+            self.market_gate_proj = None
+
+        self.var_bottleneck = nn.Sequential(
+            nn.Linear(self.seq_len, self.tide_rank),
+            nn.GELU(),
+            nn.Linear(self.tide_rank, self.d_model),
+        )
+        lags = torch.arange(self.seq_len - 1, -1, -1, dtype=torch.float32)
+        w_fast = torch.exp(-math.log(2.0) * lags / 5.0)
+        w_fast = w_fast / w_fast.sum().clamp_min(1e-8)
+        w_slow = torch.exp(-math.log(2.0) * lags / 20.0)
+        w_slow = w_slow / w_slow.sum().clamp_min(1e-8)
+        self.register_buffer(
+            "_recency_weights",
+            torch.stack([w_fast, w_slow], dim=-1),
+            persistent=False,
+        )
+        self.var_recency_skip = nn.Linear(2, self.d_model)
+
+        self.step_skip = nn.Linear(self.d_exo, self.d_model)
+        self.step_mlp = nn.Sequential(
+            nn.Linear(self.d_exo, self.tide_rank),
+            nn.GELU(),
+            nn.Dropout(self.dropout_p),
+            nn.Linear(self.tide_rank, self.d_model),
+        )
+        self.step_norm = nn.LayerNorm(self.d_model)
+
+    def forward(self, x_exo: torch.Tensor) -> torch.Tensor:
+        """Encode ``x_exo [B, L, d_exo]`` into ``[B, d_exo + 3, d_model]`` exogenous tokens."""
+        assert x_exo.ndim == 3 and x_exo.shape[1:] == (self.seq_len, self.d_exo), (
+            f"Expected x_exo [B, {self.seq_len}, {self.d_exo}], got {tuple(x_exo.shape)}"
+        )
+        bsz = x_exo.size(0)
+        dtype = x_exo.dtype
+
+        if self.market_gate_proj is not None:
+            # [MASTER Li et al. 2024 | p. 3] Market status m_tau = [current, lookback mean, lookback std]
+            x_macro = x_exo[:, :, -self.m_dim :]  # [B, L, m_dim]
+            x_macro_f = (
+                x_macro.float() if dtype in (torch.float16, torch.bfloat16) else x_macro
+            )
+            m_curr = x_macro[:, -1, :]  # [B, m_dim]
+            m_mean = x_macro_f.mean(dim=1).to(dtype=dtype)  # [B, m_dim]
+            m_std = torch.sqrt(x_macro_f.var(dim=1, unbiased=False) + 1e-8).to(dtype=dtype)  # [B, m_dim]
+            m_tau = torch.cat([m_curr, m_mean, m_std], dim=-1)  # [B, 3 * m_dim]
+            logits = self.market_gate_proj(m_tau)  # [B, d_exo]
+            alpha = (
+                float(self.d_exo)
+                * F.softmax(logits.float() / self.market_gate_temp, dim=-1)
+            ).to(dtype=dtype)  # [B, d_exo], 1.0 everywhere at step 0
+            x_gated = x_exo * alpha.unsqueeze(1)  # [B, L, d_exo]
+        else:
+            x_gated = x_exo
+
+        x_var = x_gated.transpose(1, 2)  # [B, d_exo, L]
+        recency_w = self._recency_weights.to(device=x_var.device, dtype=dtype)  # [L, 2]
+        v_variate = self.var_bottleneck(x_var) + self.var_recency_skip(
+            torch.matmul(x_var, recency_w)
+        )  # [B, d_exo, D]
+
+        # [TiDE Das et al. 2023 | p. 4-5 | Eq. (3)] Per-step residual feature projection + causal pool
+        step_h = self.step_norm(self.step_skip(x_gated) + self.step_mlp(x_gated))  # [B, L, D]
+        k5 = min(5, self.seq_len)
+        k20 = min(20, self.seq_len)
+        v_temporal = torch.cat(
+            [
+                step_h[:, -1:, :],
+                step_h[:, -k5:, :].mean(dim=1, keepdim=True),
+                step_h[:, -k20:, :].mean(dim=1, keepdim=True),
+            ],
+            dim=1,
+        )  # [B, 3, D]
+        out = torch.cat([v_variate, v_temporal], dim=1)  # [B, d_exo + 3, D]
+        assert out.shape == (bsz, self.d_exo + 3, self.d_model)
+        return out
+
+
 class _TimeXerEncoderBlock(nn.Module):
     """Self-attention on [E_patch; g], numeric variate-to-global, and gated text cross-attention."""
 
@@ -281,18 +412,19 @@ class _TimeXerEncoderBlock(nn.Module):
         destat_tau: torch.Tensor | None = None,
         destat_delta: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # [TimeXer.pdf | p. 5 | Eq. (5)] Self-attention over [P; G]
+        # [TimeXer.pdf | p. 5 | Eq. (5)] Pre-LN self-attention over [P; G]
         tokens = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
+        tokens_norm = self.norm1(tokens)
         sa_out = self._destationary_self_attn(
-            tokens, destat_tau=destat_tau, destat_delta=destat_delta
+            tokens_norm, destat_tau=destat_tau, destat_delta=destat_delta
         )
-        tokens = self.norm1(tokens + self.dropout(sa_out))
+        tokens = tokens + self.dropout(sa_out)
         patches, g = tokens[:, :-1, :], tokens[:, -1:, :]
 
-        # [TimeXer.pdf | p. 5 | Eq. (6)] Numeric variate-to-global cross-attention updates ONLY g
+        # [TimeXer.pdf | p. 5 | Eq. (6)] Pre-LN numeric variate-to-global cross-attention updates ONLY g
         if self.cross_attn is not None and self.norm2 is not None and v_exo is not None:
-            ca_out, _ = self.cross_attn(g, v_exo, v_exo, need_weights=False)
-            g = self.norm2(g + self.dropout(ca_out))
+            ca_out, _ = self.cross_attn(self.norm2(g), v_exo, v_exo, need_weights=False)
+            g = g + self.dropout(ca_out)
 
         # Gated pre-norm text cross-attention with empty-news window zero-masking
         if (
@@ -310,9 +442,9 @@ class _TimeXerEncoderBlock(nn.Module):
                 news_mask = text_has_news.to(device=g.device, dtype=g.dtype).view(g.size(0), 1, 1)
             g = g + gate * self.dropout(txt_out) * news_mask
 
-        # [TimeXer.pdf | p. 6 | Eq. (7)] Feed-forward block on patches and g
+        # [TimeXer.pdf | p. 6 | Eq. (7)] Pre-LN feed-forward block on patches and g
         y = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
-        y = self.norm3(y + self.ffn(y))
+        y = y + self.ffn(self.norm3(y))
         return y[:, :-1, :], y[:, -1:, :]
 
 
@@ -362,6 +494,314 @@ def _flatten_panel_anchor(
         f"Expected {name} shape ({b_dates}, {n_assets}), ({b_dates}, {n_assets}, 1), "
         f"or ({b_dates}, {n_assets}, {horizon}), got {tuple(tensor.shape)}"
     )
+
+
+def _flatten_panel_z_q(
+    tensor: torch.Tensor | None,
+    b_dates: int,
+    n_assets: int,
+    horizon: int,
+    n_quantiles: int,
+    name: str,
+) -> torch.Tensor | None:
+    """Flatten or broadcast a panel ``anchor_z_q`` tensor to ``[B_dates * N, ..., Q]``."""
+    if tensor is None:
+        return None
+    flat_b = b_dates * n_assets
+    if tensor.shape == (n_quantiles,):
+        return tensor.view(1, n_quantiles)
+    if tensor.shape == (1, n_quantiles):
+        return tensor
+    if tensor.shape == (n_assets, n_quantiles):
+        return tensor.unsqueeze(0).expand(b_dates, n_assets, n_quantiles).reshape(flat_b, n_quantiles)
+    if tensor.shape == (b_dates, n_assets, n_quantiles):
+        return tensor.reshape(flat_b, n_quantiles)
+    if tensor.shape == (b_dates, n_assets, 1, n_quantiles):
+        return tensor.reshape(flat_b, 1, n_quantiles)
+    if tensor.shape == (b_dates, n_assets, horizon, n_quantiles):
+        return tensor.reshape(flat_b, horizon, n_quantiles)
+    raise ValueError(
+        f"Expected {name} shape ({n_quantiles},), ({n_assets}, {n_quantiles}), "
+        f"({b_dates}, {n_assets}, {n_quantiles}), or "
+        f"({b_dates}, {n_assets}, {horizon}, {n_quantiles}), got {tuple(tensor.shape)}"
+    )
+
+
+def _normalize_z_q(
+    tensor: torch.Tensor,
+    bsz: int,
+    horizon: int,
+    n_quantiles: int,
+    name: str,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Normalize ``anchor_z_q`` to broadcastable ``[1|B, 1|H, Q]``."""
+    t = tensor.to(device=device, dtype=dtype)
+    if t.shape == (n_quantiles,) or t.shape == (1, n_quantiles):
+        return t.view(1, 1, n_quantiles)
+    if t.shape == (bsz, n_quantiles):
+        return t.view(bsz, 1, n_quantiles)
+    if t.shape == (1, 1, n_quantiles) or t.shape == (bsz, 1, n_quantiles):
+        return t
+    if t.shape == (1, horizon, n_quantiles) or t.shape == (bsz, horizon, n_quantiles):
+        return t
+    raise ValueError(
+        f"Expected {name} shape ({n_quantiles},), (1, {n_quantiles}), ({bsz}, {n_quantiles}), "
+        f"({bsz}, 1, {n_quantiles}), or ({bsz}, {horizon}, {n_quantiles}), got {tuple(tensor.shape)}"
+    )
+
+
+class _IQFExpert(nn.Module):
+    """Single stationary residual expert MLP with zero-initialized output layer."""
+
+    def __init__(self, d_model: int, hidden_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(d_model, hidden_dim)
+        self.act = nn.GELU()
+        self.fc_out = nn.Linear(hidden_dim, out_dim)
+        nn.init.zeros_(self.fc_out.weight)
+        nn.init.zeros_(self.fc_out.bias)
+
+    def forward(self, h_norm: torch.Tensor) -> torch.Tensor:
+        return self.fc_out(self.act(self.fc1(h_norm)))
+
+
+class IQFResidualMoEHead(nn.Module):
+    """Median-anchored IQF non-crossing quantile head with RG-ResMoE soft regime routing.
+
+    Grounded in:
+    - [models/architecture_audit/Park_Gasthaus_2022_IQF_NonCrossing_Quantile_Functions.pdf | p. 4 | Eq. (4)]
+    - [models/architecture_audit/Ye_2026_RG_ResMoE_Cross_Sectional_Volatility.pdf | p. 3, 5 | Eqs. (4)-(7), Table 4]
+    """
+
+    _default_z_q: torch.Tensor
+
+    def __init__(
+        self,
+        d_model: int,
+        horizon: int,
+        quantiles: Sequence[float],
+        n_experts: int = 4,
+        hidden_dim: int = 32,
+        router_hidden: int = 32,
+        d_har: int = 16,
+        d_regime: int = 4,
+        use_har_features: bool = True,
+        max_delta_med: float = 0.5,
+        max_log_inc: float = 0.6,
+        alpha_res: float = 0.01,
+        lambda_lb: float = 0.05,
+    ) -> None:
+        super().__init__()
+        taus = [float(q) for q in quantiles]
+        if not taus or any(not (0.0 < q < 1.0) for q in taus):
+            raise ValueError(f"quantiles must be non-empty in (0, 1), got {quantiles!r}")
+        if any(taus[i] >= taus[i + 1] for i in range(len(taus) - 1)):
+            raise ValueError(f"quantiles must be strictly increasing, got {quantiles!r}")
+        if (
+            int(d_model) < 1
+            or int(horizon) < 1
+            or int(n_experts) < 1
+            or int(hidden_dim) < 1
+            or int(router_hidden) < 1
+            or int(d_regime) < 1
+        ):
+            raise ValueError(
+                "d_model, horizon, n_experts, hidden_dim, router_hidden, and d_regime must be >= 1"
+            )
+        if int(d_har) < 0 or (bool(use_har_features) and int(d_har) < 1):
+            raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
+        for name, val in (
+            ("max_delta_med", max_delta_med),
+            ("max_log_inc", max_log_inc),
+            ("alpha_res", alpha_res),
+            ("lambda_lb", lambda_lb),
+        ):
+            if not math.isfinite(float(val)) or float(val) < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
+
+        self.d_model = int(d_model)
+        self.horizon = int(horizon)
+        self.quantiles = tuple(taus)
+        self.n_quantiles = len(self.quantiles)
+        self.n_experts = int(n_experts)
+        self.hidden_dim = int(hidden_dim)
+        self.router_hidden = int(router_hidden)
+        self.d_har = int(d_har)
+        self.d_regime = int(d_regime)
+        self.use_har_features = bool(use_har_features)
+        self.max_delta_med = float(max_delta_med)
+        self.max_log_inc = float(max_log_inc)
+        self.alpha_res = float(alpha_res)
+        self.lambda_lb = float(lambda_lb)
+        self.median_idx = min(
+            range(self.n_quantiles), key=lambda idx: abs(self.quantiles[idx] - 0.5)
+        )
+
+        z_vals = scipy.stats.norm.ppf(taus)
+        self.register_buffer(
+            "_default_z_q",
+            torch.tensor(z_vals.tolist(), dtype=torch.float32).view(1, -1),
+            persistent=False,
+        )
+
+        # [Ye 2026 | p. 3, 5 | Table 4] K residual experts receive ONLY stationary h_enc
+        self.expert_norm = nn.LayerNorm(self.d_model)
+        out_dim = self.horizon * self.n_quantiles
+        self.experts = nn.ModuleList(
+            [_IQFExpert(self.d_model, self.hidden_dim, out_dim) for _ in range(self.n_experts)]
+        )
+
+        # Soft regime router with modality-isolated LayerNorms + projections
+        self.router_norm_h = nn.LayerNorm(self.d_model)
+        self.router_proj_h = nn.Linear(self.d_model, self.router_hidden)
+        self.router_norm_reg = nn.LayerNorm(self.d_regime)
+        self.router_proj_reg = nn.Linear(self.d_regime, self.router_hidden, bias=False)
+        if self.use_har_features:
+            self.router_norm_har: nn.LayerNorm | None = nn.LayerNorm(self.d_har)
+            self.router_proj_har: nn.Linear | None = nn.Linear(
+                self.d_har, self.router_hidden, bias=False
+            )
+        else:
+            self.router_norm_har = None
+            self.router_proj_har = None
+        self.router_out = nn.Linear(self.router_hidden, self.n_experts)
+
+        self._last_r_eff: torch.Tensor | None = None
+        self._last_pi: torch.Tensor | None = None
+        self._last_panel_shape: tuple[int, int] | None = None
+
+    def clear_aux_cache(self) -> None:
+        """Clear cached routing weights and residuals from the last forward pass."""
+        self._last_r_eff = None
+        self._last_pi = None
+        self._last_panel_shape = None
+
+    def forward(
+        self,
+        h_enc: torch.Tensor,
+        *,
+        anchor_mu: torch.Tensor,
+        anchor_sigma: torch.Tensor,
+        regime_stats: torch.Tensor,
+        har_features: torch.Tensor | None = None,
+        anchor_z_q: torch.Tensor | None = None,
+        panel_shape: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """Predict strictly non-crossing IQF quantiles ``[B, H, Q]`` around Skew-t anchor."""
+        if h_enc.ndim != 2 or h_enc.size(1) != self.d_model:
+            raise ValueError(
+                f"Expected h_enc shape [B, {self.d_model}], got {tuple(h_enc.shape)}"
+            )
+        bsz = h_enc.size(0)
+        device = h_enc.device
+        feat_dtype = h_enc.dtype
+        work_dtype = torch.float64 if feat_dtype == torch.float64 else torch.float32
+
+        if regime_stats.shape != (bsz, self.d_regime):
+            raise ValueError(
+                f"Expected regime_stats shape {(bsz, self.d_regime)}, "
+                f"got {tuple(regime_stats.shape)}"
+            )
+        reg = regime_stats.to(device=device, dtype=feat_dtype)
+
+        # 1. Stationary residual experts: ONLY h_enc enters expert_norm / experts
+        h_norm = self.expert_norm(h_enc)  # [B, D]
+        expert_raw = torch.stack([exp(h_norm) for exp in self.experts], dim=1).view(
+            bsz, self.n_experts, self.horizon, self.n_quantiles
+        )  # [B, K, H, Q]
+
+        # 2. Modality-isolated soft regime router
+        router_sum = self.router_proj_h(self.router_norm_h(h_enc)) + self.router_proj_reg(
+            self.router_norm_reg(reg)
+        )
+        if self.use_har_features:
+            assert self.router_norm_har is not None and self.router_proj_har is not None
+            if har_features is None:
+                har = torch.zeros((bsz, self.d_har), device=device, dtype=feat_dtype)
+            else:
+                if har_features.shape != (bsz, self.d_har):
+                    raise ValueError(
+                        f"Expected har_features shape {(bsz, self.d_har)}, "
+                        f"got {tuple(har_features.shape)}"
+                    )
+                har = har_features.to(device=device, dtype=feat_dtype)
+            router_sum = router_sum + self.router_proj_har(self.router_norm_har(har))
+
+        router_hid = F.gelu(router_sum)  # [B, router_hidden]
+        pi = F.softmax(self.router_out(router_hid).to(dtype=work_dtype), dim=-1)  # [B, K]
+        r_eff = torch.einsum(
+            "bk,bkhq->bhq",
+            pi,
+            expert_raw.to(dtype=work_dtype),
+        )  # [B, H, Q]
+
+        if torch.is_grad_enabled():
+            self._last_r_eff = r_eff
+            self._last_pi = pi
+        else:
+            self._last_r_eff = r_eff.detach()
+            self._last_pi = pi.detach()
+        self._last_panel_shape = panel_shape
+
+        # 3. Exact Skew-t anchor + Median-Anchored IQF reconstruction
+        a_mu = _normalize_anchor(
+            anchor_mu, bsz, self.horizon, "anchor_mu", device=device, dtype=work_dtype
+        )
+        if a_mu.size(1) == 1 and self.horizon > 1:
+            a_mu = a_mu.expand(bsz, self.horizon)
+        a_sig = _normalize_anchor(
+            anchor_sigma, bsz, self.horizon, "anchor_sigma", device=device, dtype=work_dtype
+        )
+        if a_sig.size(1) == 1 and self.horizon > 1:
+            a_sig = a_sig.expand(bsz, self.horizon)
+
+        if anchor_z_q is None:
+            a_zq = self._default_z_q.to(device=device, dtype=work_dtype).unsqueeze(1)  # [1, 1, Q]
+        else:
+            a_zq = _normalize_z_q(
+                anchor_z_q,
+                bsz,
+                self.horizon,
+                self.n_quantiles,
+                "anchor_z_q",
+                device=device,
+                dtype=work_dtype,
+            )
+
+        sig_safe = a_sig.clamp_min(1e-6).unsqueeze(-1)  # [B, H, 1]
+        q_anchor = a_mu.unsqueeze(-1) + sig_safe * a_zq  # [B, H, Q]
+        if self.n_quantiles > 1 and bool((q_anchor[..., 1:] < q_anchor[..., :-1]).any()):
+            q_anchor = torch.sort(q_anchor, dim=-1).values
+
+        m_idx = self.median_idx
+        q_med = (
+            q_anchor[..., m_idx : m_idx + 1]
+            + self.max_delta_med * torch.tanh(r_eff[..., :1]) * sig_safe
+        )  # [B, H, 1]
+
+        if self.n_quantiles == 1:
+            q_work = q_med
+        else:
+            dq_anc = (q_anchor[..., 1:] - q_anchor[..., :-1]).clamp_min(1e-7)  # [B, H, Q - 1]
+            dq = dq_anc * torch.exp(self.max_log_inc * torch.tanh(r_eff[..., 1:]))  # [B, H, Q - 1]
+            parts: list[torch.Tensor] = []
+            if m_idx > 0:
+                left_cum = torch.flip(
+                    torch.cumsum(torch.flip(dq[..., :m_idx], dims=[-1]), dim=-1),
+                    dims=[-1],
+                )
+                parts.append(q_med - left_cum)
+            parts.append(q_med)
+            if m_idx < self.n_quantiles - 1:
+                right_cum = torch.cumsum(dq[..., m_idx:], dim=-1)
+                parts.append(q_med + right_cum)
+            q_work = torch.cat(parts, dim=-1)  # [B, H, Q]
+
+        assert q_work.shape == (bsz, self.horizon, self.n_quantiles)
+        return q_work.to(dtype=feat_dtype)
 
 
 class HTQFResidualHead(nn.Module):
@@ -523,6 +963,8 @@ class SparseCrossSectionalBlock(nn.Module):
         d_ff: int | None = None,
         dropout: float = 0.1,
         max_attn_k: float = 0.1,
+        use_asset_embeddings: bool = False,
+        max_assets: int = 128,
     ) -> None:
         super().__init__()
         if int(d_model) < 1 or int(n_heads) < 1 or int(d_model) % int(n_heads) != 0:
@@ -536,12 +978,22 @@ class SparseCrossSectionalBlock(nn.Module):
             raise ValueError(f"dropout must be in [0, 1), got {dropout}")
         if not math.isfinite(float(max_attn_k)) or not (0.0 <= float(max_attn_k) <= 1.0):
             raise ValueError(f"max_attn_k must be in [0, 1], got {max_attn_k}")
+        if int(max_assets) < 1:
+            raise ValueError(f"max_assets must be >= 1, got {max_assets}")
 
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.d_head = self.d_model // self.n_heads
         self.dropout_p = float(dropout)
         self.max_attn_k = float(max_attn_k)
+        self.use_asset_embeddings = bool(use_asset_embeddings)
+        self.max_assets = int(max_assets)
+
+        if self.use_asset_embeddings:
+            self.asset_emb: nn.Embedding | None = nn.Embedding(self.max_assets, self.d_model)
+            nn.init.normal_(self.asset_emb.weight, mean=0.0, std=0.02)
+        else:
+            self.asset_emb = None
 
         self.norm1 = nn.LayerNorm(self.d_model)
         self.qkv_proj = nn.Linear(self.d_model, 3 * self.d_model)
@@ -570,6 +1022,10 @@ class SparseCrossSectionalBlock(nn.Module):
                 f"Expected g_panel shape [B_dates, N, {self.d_model}], got {tuple(g_panel.shape)}"
             )
         b_dates, n_assets, _ = g_panel.shape
+        if self.asset_emb is not None and n_assets > self.max_assets:
+            raise ValueError(
+                f"n_assets={n_assets} exceeds SparseCrossSectionalBlock max_assets={self.max_assets}"
+            )
         if n_assets <= 1:
             return g_panel
 
@@ -589,7 +1045,13 @@ class SparseCrossSectionalBlock(nn.Module):
         else:
             tradable_mask = torch.ones((b_dates, n_assets), device=device, dtype=torch.bool)
 
-        x_norm = self.norm1(g_panel)
+        if self.asset_emb is not None:
+            asset_idx = torch.arange(n_assets, device=device)
+            g_in = g_panel + self.asset_emb(asset_idx).unsqueeze(0).to(dtype=out_dtype)
+        else:
+            g_in = g_panel
+
+        x_norm = self.norm1(g_in)
         qkv = self.qkv_proj(x_norm).view(
             b_dates, n_assets, 3, self.n_heads, self.d_head
         )
@@ -647,7 +1109,7 @@ class SparseCrossSectionalBlock(nn.Module):
             .to(dtype=out_dtype)
         )
         attn_delta = self.resid_dropout(self.out_proj(attn_merged))
-        ffn_delta = self.ffn(self.norm2(g_panel + attn_delta))
+        ffn_delta = self.ffn(self.norm2(g_in + attn_delta))
         delta = attn_delta + ffn_delta
 
         if is_tradable is not None:
@@ -691,7 +1153,7 @@ class TimeXerQR(nn.Module):
         use_destat_conditioning: bool = False,
         destat_hidden: int = 32,
         rollout_step_clip: float = 6.0,
-        head_type: Literal["linear", "htqf_residual"] = "linear",
+        head_type: Literal["linear", "htqf_residual", "iqf_resmoe"] = "linear",
         htqf_a: float = 4.0,
         htqf_hidden: int = 32,
         htqf_max_delta_mu: float = 0.5,
@@ -701,6 +1163,20 @@ class TimeXerQR(nn.Module):
         d_har: int = 16,
         use_cross_sectional_attn: bool = False,
         cs_max_attn_k: float = 0.1,
+        cs_use_asset_embeddings: bool = False,
+        cs_max_assets: int = 128,
+        exo_embed_mode: Literal["linear", "tide_gate"] = "linear",
+        use_market_gate: bool = True,
+        tide_rank: int = 8,
+        macro_exo_dim: int = 7,
+        market_gate_temp: float = 1.0,
+        n_experts: int = 4,
+        iqf_hidden: int = 32,
+        router_hidden: int = 32,
+        max_delta_med: float = 0.5,
+        max_log_inc: float = 0.6,
+        alpha_res: float = 0.01,
+        lambda_lb: float = 0.05,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -714,16 +1190,26 @@ class TimeXerQR(nn.Module):
             raise ValueError(
                 f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
             )
-        if head_type not in ("linear", "htqf_residual"):
+        if head_type not in ("linear", "htqf_residual", "iqf_resmoe"):
             raise ValueError(
-                f"Unsupported head_type {head_type!r}; expected 'linear' or 'htqf_residual'"
+                f"Unsupported head_type {head_type!r}; "
+                "expected 'linear', 'htqf_residual', or 'iqf_resmoe'"
             )
-        if head_type == "htqf_residual" and decoding_mode != "direct":
-            raise ValueError("head_type='htqf_residual' requires decoding_mode='direct'")
+        if head_type in ("htqf_residual", "iqf_resmoe") and decoding_mode != "direct":
+            raise ValueError(f"head_type={head_type!r} requires decoding_mode='direct'")
+        if exo_embed_mode not in ("linear", "tide_gate"):
+            raise ValueError(
+                f"Unsupported exo_embed_mode {exo_embed_mode!r}; expected 'linear' or 'tide_gate'"
+            )
         if patch_len <= 0 or patch_stride <= 0 or seq_len < patch_len:
             raise ValueError(
                 f"Invalid patching params: seq_len={seq_len}, patch_len={patch_len}, "
                 f"patch_stride={patch_stride}"
+            )
+        if (int(seq_len) - int(patch_len)) % int(patch_stride) != 0:
+            raise ValueError(
+                f"(seq_len - patch_len) must be divisible by patch_stride so unfold drops no recent bars; "
+                f"got seq_len={seq_len}, patch_len={patch_len}, patch_stride={patch_stride}"
             )
         if horizon < 1 or d_endo < 1 or d_model < 1 or e_layers < 1 or d_ff < 1:
             raise ValueError("horizon, d_endo, d_model, e_layers, and d_ff must be >= 1")
@@ -756,6 +1242,24 @@ class TimeXerQR(nn.Module):
             raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
         if not math.isfinite(float(cs_max_attn_k)) or not (0.0 <= float(cs_max_attn_k) <= 1.0):
             raise ValueError(f"cs_max_attn_k must be in [0, 1], got {cs_max_attn_k}")
+        if int(cs_max_assets) < 1:
+            raise ValueError(f"cs_max_assets must be >= 1, got {cs_max_assets}")
+        if int(tide_rank) < 1:
+            raise ValueError(f"tide_rank must be >= 1, got {tide_rank}")
+        if int(macro_exo_dim) < 1:
+            raise ValueError(f"macro_exo_dim must be >= 1, got {macro_exo_dim}")
+        if not math.isfinite(float(market_gate_temp)) or float(market_gate_temp) <= 0.0:
+            raise ValueError(f"market_gate_temp must be finite and > 0.0, got {market_gate_temp}")
+        if int(n_experts) < 1 or int(iqf_hidden) < 1 or int(router_hidden) < 1:
+            raise ValueError("n_experts, iqf_hidden, and router_hidden must be >= 1")
+        for name, val in (
+            ("max_delta_med", max_delta_med),
+            ("max_log_inc", max_log_inc),
+            ("alpha_res", alpha_res),
+            ("lambda_lb", lambda_lb),
+        ):
+            if not math.isfinite(float(val)) or float(val) < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
 
         self.seq_len = int(seq_len)
         self.horizon = int(horizon)
@@ -785,6 +1289,20 @@ class TimeXerQR(nn.Module):
         self.d_har = int(d_har)
         self.use_cross_sectional_attn = bool(use_cross_sectional_attn)
         self.cs_max_attn_k = float(cs_max_attn_k)
+        self.cs_use_asset_embeddings = bool(cs_use_asset_embeddings)
+        self.cs_max_assets = int(cs_max_assets)
+        self.exo_embed_mode = exo_embed_mode
+        self.use_market_gate = bool(use_market_gate)
+        self.tide_rank = int(tide_rank)
+        self.macro_exo_dim = int(macro_exo_dim)
+        self.market_gate_temp = float(market_gate_temp)
+        self.n_experts = int(n_experts)
+        self.iqf_hidden = int(iqf_hidden)
+        self.router_hidden = int(router_hidden)
+        self.max_delta_med = float(max_delta_med)
+        self.max_log_inc = float(max_log_inc)
+        self.alpha_res = float(alpha_res)
+        self.lambda_lb = float(lambda_lb)
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
         self.d_model = int(d_model)
@@ -808,12 +1326,24 @@ class TimeXerQR(nn.Module):
         self.global_token = nn.Parameter(torch.randn(1, 1, self.d_model) * 0.02)
         self.embed_dropout = nn.Dropout(dropout)
 
-        # [TimeXer.pdf | p. 4 | Eq. (3)] Variate-level exogenous embedding (Linear: L -> D)
+        # [TimeXer.pdf | p. 4 | Eq. (3)] Exogenous embedding: Linear (L -> D) or TiDE + MASTER gate
         use_cross = self.mode in ("M1", "M2", "M3")
         if use_cross:
             if self.d_exo < 1:
                 raise ValueError(f"d_exo must be >= 1 for mode={self.mode}, got {self.d_exo}")
-            self.exo_embed: nn.Linear | None = nn.Linear(self.seq_len, self.d_model)
+            if self.exo_embed_mode == "linear":
+                self.exo_embed: nn.Module | None = nn.Linear(self.seq_len, self.d_model)
+            else:
+                self.exo_embed = _TiDEMarketExogenousEncoder(
+                    seq_len=self.seq_len,
+                    d_exo=self.d_exo,
+                    d_model=self.d_model,
+                    tide_rank=self.tide_rank,
+                    dropout=dropout,
+                    use_market_gate=self.use_market_gate,
+                    macro_exo_dim=self.macro_exo_dim,
+                    market_gate_temp=self.market_gate_temp,
+                )
         else:
             self.exo_embed = None
 
@@ -844,15 +1374,21 @@ class TimeXerQR(nn.Module):
         )
         self.final_norm = nn.LayerNorm(self.d_model)
 
+        # [TimeXer.pdf | p. 6 | Eq. (8)] Pooled [P_last, P_mean, G_last] summary for iqf_resmoe
+        self.enc_pool_proj: nn.Linear | None = (
+            nn.Linear(3 * self.d_model, self.d_model) if self.head_type == "iqf_resmoe" else None
+        )
+
         # [TimeXer.pdf | p. 6 | Eq. (8)] Direct [H * Q] or 1-step recursive [1 * Q] linear quantile head,
-        # or compact monotonic HTQF residual head anchored at GJR/empirical parameters.
+        # compact monotonic HTQF residual head, or median-anchored IQF RG-ResMoE head.
         if self.head_type == "linear":
             head_horizon = self.horizon if self.decoding_mode == "direct" else 1
             self.head: nn.Linear | None = nn.Linear(
                 (self.n_patches + 1) * self.d_model, head_horizon * self.n_quantiles
             )
             self.htqf_head: HTQFResidualHead | None = None
-        else:
+            self.iqf_head: IQFResidualMoEHead | None = None
+        elif self.head_type == "htqf_residual":
             self.head = None
             self.htqf_head = HTQFResidualHead(
                 d_model=self.d_model,
@@ -867,6 +1403,25 @@ class TimeXerQR(nn.Module):
                 max_log_scale=self.htqf_max_log_scale,
                 max_delta_tail=self.htqf_max_delta_tail,
             )
+            self.iqf_head = None
+        else:
+            self.head = None
+            self.htqf_head = None
+            self.iqf_head = IQFResidualMoEHead(
+                d_model=self.d_model,
+                horizon=self.horizon,
+                quantiles=self.quantiles,
+                n_experts=self.n_experts,
+                hidden_dim=self.iqf_hidden,
+                router_hidden=self.router_hidden,
+                d_har=self.d_har,
+                d_regime=4,
+                use_har_features=self.use_har_features,
+                max_delta_med=self.max_delta_med,
+                max_log_inc=self.max_log_inc,
+                alpha_res=self.alpha_res,
+                lambda_lb=self.lambda_lb,
+            )
 
         self.cs_block: SparseCrossSectionalBlock | None = (
             SparseCrossSectionalBlock(
@@ -875,6 +1430,8 @@ class TimeXerQR(nn.Module):
                 d_ff=2 * self.d_model,
                 dropout=dropout,
                 max_attn_k=self.cs_max_attn_k,
+                use_asset_embeddings=self.cs_use_asset_embeddings,
+                max_assets=self.cs_max_assets,
             )
             if self.use_cross_sectional_attn
             else None
@@ -929,7 +1486,10 @@ class TimeXerQR(nn.Module):
             exo_var = exo_stats.var(dim=1, unbiased=False, keepdim=True)
             exo_std = torch.sqrt(exo_var + 1e-5).detach().to(dtype=exo_in.dtype)
             exo_in = (exo_in - exo_mean) / exo_std
-        v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, d_exo, D]
+        if self.exo_embed_mode == "linear":
+            v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, d_exo, D]
+        else:
+            v_num = self.exo_embed(exo_in)  # [B, d_exo + 3, D]
         return self.embed_dropout(v_num)
 
     def _encode_text(
@@ -1132,6 +1692,90 @@ class TimeXerQR(nn.Module):
         tokens_updated = torch.cat([enc_tokens[:, :-1, :], g_updated.unsqueeze(1)], dim=1)
         return tokens_updated, g_updated
 
+    def _encode_pooled_iqf_summary(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None,
+        x_text: torch.Tensor | None,
+        *,
+        resolved_regime: torch.Tensor,
+        panel_shape: tuple[int, int] | None = None,
+        is_tradable: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode ``[P^L_last, P^L_mean, G^L]`` into ``h_enc [B, d_model]``."""
+        bsz = x_endo.size(0)
+        enc_tokens, g_last = self._encode_temporal_features(
+            x_endo, x_exo, x_text, regime_stats=resolved_regime
+        )
+        patches = enc_tokens[:, :-1, :]  # [B, N_p, D]
+        if self.cs_block is not None and panel_shape is not None:
+            b_dates, n_assets = panel_shape
+            g_last = self.cs_block(
+                g_last.view(b_dates, n_assets, self.d_model), is_tradable=is_tradable
+            ).reshape(bsz, self.d_model)
+        patches_last = patches[:, -1, :]  # [B, D]
+        patches_mean = patches.mean(dim=1)  # [B, D]
+        assert self.enc_pool_proj is not None
+        h_enc = self.enc_pool_proj(
+            torch.cat([patches_last, patches_mean, g_last], dim=-1)
+        )  # [B, D]
+        assert h_enc.shape == (bsz, self.d_model)
+        return h_enc
+
+    def compute_aux_loss(
+        self,
+        valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Compute RG-ResMoE residual L2 + load-balancing auxiliary loss from the last forward pass."""
+        device = next(self.parameters()).device
+        if (
+            self.head_type != "iqf_resmoe"
+            or self.iqf_head is None
+            or self.iqf_head._last_r_eff is None
+            or self.iqf_head._last_pi is None
+        ):
+            zero = torch.zeros((), device=device, dtype=torch.float32)
+            return zero, {"l_aux_total": 0.0, "l_aux_res": 0.0, "l_aux_lb": 0.0}
+
+        r_eff = self.iqf_head._last_r_eff  # [B, H, Q]
+        pi = self.iqf_head._last_pi  # [B, K]
+        panel_shape = self.iqf_head._last_panel_shape
+        bsz = r_eff.size(0)
+        n_experts = self.iqf_head.n_experts
+
+        res_sq = (r_eff ** 2).mean(dim=(-2, -1))  # [B]
+        if valid_mask is not None:
+            if (panel_shape is not None and valid_mask.shape == panel_shape) or (
+                valid_mask.numel() == bsz and valid_mask.ndim in (1, 2)
+            ):
+                mask_flat = valid_mask.to(device=r_eff.device, dtype=torch.bool).reshape(bsz)
+            else:
+                raise ValueError(
+                    f"Expected valid_mask shape {(bsz,)} or {panel_shape}, "
+                    f"got {tuple(valid_mask.shape)}"
+                )
+            if not bool(mask_flat.any()):
+                zero_res = r_eff.sum() * 0.0
+                zero_lb = pi.sum() * 0.0
+                zero_tot = zero_res + zero_lb
+                return zero_tot, {"l_aux_total": 0.0, "l_aux_res": 0.0, "l_aux_lb": 0.0}
+            mask_f = mask_flat.to(dtype=r_eff.dtype)
+            denom = mask_f.sum().clamp_min(1.0)
+            res_l2 = (res_sq * mask_f).sum() / denom
+            pi_bar = (pi * mask_f.unsqueeze(-1)).sum(dim=0) / denom  # [K]
+        else:
+            res_l2 = res_sq.mean()
+            pi_bar = pi.mean(dim=0)  # [K]
+
+        lb_loss = ((pi_bar - (1.0 / float(n_experts))) ** 2).sum()
+        total_aux = self.iqf_head.alpha_res * res_l2 + self.iqf_head.lambda_lb * lb_loss
+        metrics = {
+            "l_aux_total": float(total_aux.detach().item()),
+            "l_aux_res": float(res_l2.detach().item()),
+            "l_aux_lb": float(lb_loss.detach().item()),
+        }
+        return total_aux, metrics
+
     def _slide_endo_window(self, cur_endo: torch.Tensor, pred_median: torch.Tensor) -> torch.Tensor:
         """Slide endogenous lookback by 1 bar, feeding pred_median into endo_ret_idx."""
         bsz = cur_endo.size(0)
@@ -1167,6 +1811,32 @@ class TimeXerQR(nn.Module):
             f"Expected x_endo [B, {self.seq_len}, {self.d_endo}], got {tuple(x_endo.shape)}"
         )
         resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+
+        if self.head_type == "iqf_resmoe":
+            h_enc = self._encode_pooled_iqf_summary(
+                x_endo,
+                x_exo,
+                x_text,
+                resolved_regime=resolved_regime,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
+            a_mu, a_sig, _, _ = self._resolve_htqf_anchors(
+                bsz=bsz,
+                device=x_endo.device,
+                dtype=x_endo.dtype,
+                revin_mu=None,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+            )
+            assert self.iqf_head is not None
+            return self.iqf_head(
+                h_enc,
+                anchor_mu=a_mu,
+                anchor_sigma=a_sig,
+                regime_stats=resolved_regime,
+                panel_shape=panel_shape,
+            )
 
         if self.head_type == "htqf_residual":
             _, g_last = self._encode_temporal_features(
@@ -1256,6 +1926,8 @@ class TimeXerQR(nn.Module):
         anchor_sigma: torch.Tensor | None = None,
         anchor_u_init: torch.Tensor | None = None,
         anchor_v_init: torch.Tensor | None = None,
+        anchor_gjr_mu: torch.Tensor | None = None,
+        anchor_z_q: torch.Tensor | None = None,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -1280,6 +1952,44 @@ class TimeXerQR(nn.Module):
             )
 
         resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+
+        if self.head_type == "iqf_resmoe":
+            h_enc = self._encode_pooled_iqf_summary(
+                x_endo,
+                x_exo,
+                x_text,
+                resolved_regime=resolved_regime,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
+            eff_anchor_mu = anchor_gjr_mu if anchor_gjr_mu is not None else anchor_mu
+            eff_anchor_sigma = (
+                gjr_cum_sigma
+                if (anchor_gjr_mu is not None and gjr_cum_sigma is not None)
+                else anchor_sigma
+            )
+            a_mu, a_sig, _, _ = self._resolve_htqf_anchors(
+                bsz=bsz,
+                device=x_endo.device,
+                dtype=x_endo.dtype,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                anchor_mu=eff_anchor_mu,
+                anchor_sigma=eff_anchor_sigma,
+            )
+            assert self.iqf_head is not None
+            q_hat = self.iqf_head(
+                h_enc,
+                anchor_mu=a_mu,
+                anchor_sigma=a_sig,
+                regime_stats=resolved_regime,
+                har_features=har_features,
+                anchor_z_q=anchor_z_q,
+                panel_shape=panel_shape,
+            )
+            assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
+            return q_hat
 
         if self.head_type == "htqf_residual":
             _, g_last = self._encode_temporal_features(
@@ -1374,6 +2084,8 @@ class TimeXerQR(nn.Module):
         anchor_sigma: torch.Tensor | None = None,
         anchor_u_init: torch.Tensor | None = None,
         anchor_v_init: torch.Tensor | None = None,
+        anchor_gjr_mu: torch.Tensor | None = None,
+        anchor_z_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
         return self._forward_impl(
@@ -1389,6 +2101,8 @@ class TimeXerQR(nn.Module):
             anchor_sigma=anchor_sigma,
             anchor_u_init=anchor_u_init,
             anchor_v_init=anchor_v_init,
+            anchor_gjr_mu=anchor_gjr_mu,
+            anchor_z_q=anchor_z_q,
         )
 
     def forward_panel(
@@ -1406,6 +2120,8 @@ class TimeXerQR(nn.Module):
         anchor_sigma: torch.Tensor | None = None,
         anchor_u_init: torch.Tensor | None = None,
         anchor_v_init: torch.Tensor | None = None,
+        anchor_gjr_mu: torch.Tensor | None = None,
+        anchor_z_q: torch.Tensor | None = None,
         is_tradable: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Panel wrapper for [B_dates, N, L, d_endo] -> [B_dates, N, H, Q]."""
@@ -1488,6 +2204,17 @@ class TimeXerQR(nn.Module):
         anchor_v_flat = _flatten_panel_anchor(
             anchor_v_init, b_dates, n_assets, self.horizon, "anchor_v_init"
         )
+        anchor_gjr_mu_flat = _flatten_panel_anchor(
+            anchor_gjr_mu, b_dates, n_assets, self.horizon, "anchor_gjr_mu"
+        )
+        anchor_z_q_flat = _flatten_panel_z_q(
+            anchor_z_q,
+            b_dates,
+            n_assets,
+            self.horizon,
+            self.n_quantiles,
+            "anchor_z_q",
+        )
 
         out_flat = self._forward_impl(
             x_endo_flat,
@@ -1502,6 +2229,8 @@ class TimeXerQR(nn.Module):
             anchor_sigma=anchor_sigma_flat,
             anchor_u_init=anchor_u_flat,
             anchor_v_init=anchor_v_flat,
+            anchor_gjr_mu=anchor_gjr_mu_flat,
+            anchor_z_q=anchor_z_q_flat,
             panel_shape=(b_dates, n_assets),
             is_tradable=is_tradable,
         )
