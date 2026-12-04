@@ -8,13 +8,16 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 import torch
+from scipy import stats
 from torch.utils.data import Dataset
 
 from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.selective_norm import (
+    _DEFAULT_STAGE1_QUANTILES,
     HAR_FEATURE_DIM,
     FrozenGJRAnchorPanel,
     GJRParams,
+    _validate_quantiles_array,
     build_regime_stats,
     compute_gjr_ewma_window_stats,
     compute_har_range_vol_panel,
@@ -48,6 +51,7 @@ class SynchronizedPanelDataset(Dataset):
         *,
         lookback: int = 96,
         horizon: int = 10,
+        quantiles: Sequence[float] = _DEFAULT_STAGE1_QUANTILES,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
         revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"] = "window_std",
@@ -89,6 +93,14 @@ class SynchronizedPanelDataset(Dataset):
             raise ValueError(f"horizon must be >= 1, got {self.horizon}")
         if self.std_floor <= 0.0:
             raise ValueError(f"std_floor must be positive, got {self.std_floor}")
+
+        taus_arr = _validate_quantiles_array(quantiles)
+        if taus_arr.shape[0] > 1 and not bool(np.all(np.diff(taus_arr) > 0.0)):
+            raise ValueError("quantiles must be strictly increasing")
+        self.quantiles: tuple[float, ...] = tuple(float(q) for q in taus_arr)
+        self._default_z_q: np.ndarray = np.ascontiguousarray(
+            stats.norm.ppf(taus_arr), dtype=np.float32
+        )
 
         n_dates = len(self.calendar)
         n_tickers = len(self.tickers)
@@ -194,6 +206,23 @@ class SynchronizedPanelDataset(Dataset):
                 raise ValueError(
                     f"anchor_panel.sigma_train_per_ticker must have shape ({n_tickers},), "
                     f"got {anchor_panel.sigma_train_per_ticker.shape}"
+                )
+            if anchor_panel.anchor_gjr_mu is not None and anchor_panel.anchor_gjr_mu.shape != (
+                n_dates,
+                n_tickers,
+                self.horizon,
+            ):
+                raise ValueError(
+                    f"anchor_panel.anchor_gjr_mu must have shape ({n_dates}, {n_tickers}, {self.horizon}), "
+                    f"got {anchor_panel.anchor_gjr_mu.shape}"
+                )
+            if anchor_panel.anchor_z_q is not None and anchor_panel.anchor_z_q.shape != (
+                n_tickers,
+                len(self.quantiles),
+            ):
+                raise ValueError(
+                    f"anchor_panel.anchor_z_q must have shape ({n_tickers}, {len(self.quantiles)}), "
+                    f"got {anchor_panel.anchor_z_q.shape}"
                 )
         self.anchor_panel: FrozenGJRAnchorPanel | None = anchor_panel
 
@@ -472,6 +501,20 @@ class SynchronizedPanelDataset(Dataset):
             anchor_u_out = np.zeros(n_tickers, dtype=np.float32)
             anchor_v_out = np.zeros(n_tickers, dtype=np.float32)
 
+        if self.anchor_panel is not None and self.anchor_panel.anchor_gjr_mu is not None:
+            anchor_gjr_mu_out = np.ascontiguousarray(
+                self.anchor_panel.anchor_gjr_mu[t_origin], dtype=np.float32
+            )
+        else:
+            anchor_gjr_mu_out = anchor_mu_out
+
+        if self.anchor_panel is not None and self.anchor_panel.anchor_z_q is not None:
+            anchor_z_q_out = np.ascontiguousarray(self.anchor_panel.anchor_z_q, dtype=np.float32)
+        else:
+            anchor_z_q_out = np.broadcast_to(
+                self._default_z_q[None, :], (n_tickers, len(self.quantiles))
+            ).copy()
+
         out: dict[str, torch.Tensor] = {
             "x_endo": torch.from_numpy(x_endo_out),
             "x_exo": torch.from_numpy(x_exo_out),
@@ -483,7 +526,9 @@ class SynchronizedPanelDataset(Dataset):
             "har_features": torch.from_numpy(har_out),
             "anchor_mu": torch.from_numpy(anchor_mu_out),
             "anchor_sigma": torch.from_numpy(anchor_sigma_out),
+            "anchor_gjr_mu": torch.from_numpy(anchor_gjr_mu_out),
             "anchor_gjr_sigma": torch.from_numpy(anchor_gjr_sigma_out),
+            "anchor_z_q": torch.from_numpy(anchor_z_q_out),
             "anchor_u_init": torch.from_numpy(anchor_u_out),
             "anchor_v_init": torch.from_numpy(anchor_v_out),
             "is_tradable": torch.from_numpy(tradable),

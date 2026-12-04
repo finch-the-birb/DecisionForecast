@@ -732,7 +732,7 @@ def fit_htqf_params_to_quantiles(
 
 @dataclass(frozen=True)
 class FrozenGJRAnchorPanel:
-    """Precomputed causal GJR(1,1) anchor forecasts and HTQF initial tail parameters."""
+    """Precomputed causal GJR(1,1) anchor forecasts, exact Skew-t quantiles, and HTQF tail params."""
 
     anchor_mu: np.ndarray  # [T_dates, N, H], float32
     anchor_sigma: np.ndarray  # [T_dates, N, H], float32
@@ -740,6 +740,8 @@ class FrozenGJRAnchorPanel:
     anchor_u_init: np.ndarray  # [N], float32
     anchor_v_init: np.ndarray  # [N], float32
     sigma_train_per_ticker: np.ndarray  # [N], float64
+    anchor_gjr_mu: np.ndarray | None = None  # [T_dates, N, H], float32
+    anchor_z_q: np.ndarray | None = None  # [N, Q], float32
 
 
 def _filter_and_forecast_gjr_ticker(
@@ -756,16 +758,18 @@ def _filter_and_forecast_gjr_ticker(
     s_k: float,
     horizon: int,
     floor_var: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run causal GJR(1,1) recursion and exact analytic H-step anchor forecasts for one ticker."""
     t_len = returns_k.shape[0]
     anchor_mu_k = np.empty((t_len, horizon), dtype=np.float32)
     anchor_sigma_k = np.empty((t_len, horizon), dtype=np.float32)
     anchor_gjr_k = np.empty((t_len, horizon), dtype=np.float32)
+    anchor_gjr_mu_k = np.empty((t_len, horizon), dtype=np.float32)
 
     pers_k = alpha_k + 0.5 * gamma_k + beta_k
     h_steps = np.arange(1, horizon + 1, dtype=np.float64)
     mu_cum = h_steps * mu_k
+    anchor_gjr_mu_k[:] = mu_cum.astype(np.float32)[None, :]
     v_curr = max(float(v_init), floor_var)
     v_steps = np.empty(horizon, dtype=np.float64)
 
@@ -786,7 +790,7 @@ def _filter_and_forecast_gjr_ticker(
         anchor_sigma_k[t] = (s_k * sigma_cum).astype(np.float32)
         anchor_gjr_k[t] = sigma_cum.astype(np.float32)
 
-    return anchor_mu_k, anchor_sigma_k, anchor_gjr_k
+    return anchor_mu_k, anchor_sigma_k, anchor_gjr_k, anchor_gjr_mu_k
 
 
 def precompute_frozen_gjr_anchor_panel(
@@ -840,6 +844,10 @@ def precompute_frozen_gjr_anchor_panel(
         raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
 
     taus_arr = _validate_quantiles_array(quantiles)
+    if taus_arr.shape[0] > 1 and not bool(np.all(np.diff(taus_arr) > 0.0)):
+        raise ValueError("quantiles must be strictly increasing")
+    z_norm_f32 = np.asarray(stats.norm.ppf(taus_arr), dtype=np.float64).astype(np.float32)
+    q_len = int(taus_arr.shape[0])
     floor = float(std_floor)
     floor_var = floor * floor
     h_int = int(horizon)
@@ -866,8 +874,10 @@ def precompute_frozen_gjr_anchor_panel(
     anchor_mu = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
     anchor_sigma = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
     anchor_gjr_sigma = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
+    anchor_gjr_mu = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
     anchor_u_init = np.zeros(n_tickers, dtype=np.float32)
     anchor_v_init = np.zeros(n_tickers, dtype=np.float32)
+    anchor_z_q = np.empty((n_tickers, q_len), dtype=np.float32)
 
     default_gjr = GJRParams()
     default_pers = default_gjr.persistence
@@ -885,6 +895,7 @@ def precompute_frozen_gjr_anchor_panel(
         omega_fb = max((1.0 - default_pers) * var_fb, 0.0)
 
         fit_params: tuple[float, float, float, float, float, float, float, float, float, float] | None = None
+        z_q_k: np.ndarray = z_norm_f32
         if r_train.size >= int(min_history) and not np.allclose(r_train, r_train[0]):
             std_r = float(np.std(r_train, ddof=0))
             if np.isfinite(std_r) and std_r >= 1e-8:
@@ -912,24 +923,29 @@ def precompute_frozen_gjr_anchor_panel(
                     z_q = np.asarray(
                         am.distribution.ppf(taus_arr.tolist(), [eta, lam]), dtype=np.float64
                     )
-                    cond_vol = np.asarray(res_tr.conditional_volatility, dtype=np.float64)
-                    v_init = (
-                        max(float(cond_vol[0] ** 2) / 10000.0, floor_var)
-                        if cond_vol.size > 0 and np.isfinite(cond_vol[0])
-                        else var_fb
-                    )
+                    resids_tr = r_train - mu_k
+                    tau_bc = min(75, int(resids_tr.shape[0]))
+                    if tau_bc > 0:
+                        w_bc = 0.94 ** np.arange(tau_bc, dtype=np.float64)
+                        w_bc /= float(np.sum(w_bc))
+                        backcast_k = float(np.sum((resids_tr[:tau_bc] ** 2) * w_bc))
+                        pers_init = alpha_k + 0.5 * gamma_k + beta_k
+                        v_init = max(omega_k + pers_init * backcast_k, floor_var)
+                    else:
+                        v_init = var_fb
                     scalars = (mu_k, omega_k, alpha_k, gamma_k, beta_k, eta, lam, v_init)
                     if (
                         np.isfinite(scalars).all()
                         and np.isfinite(z_q).all()
-                        and omega_k >= 0.0
-                        and alpha_k >= 0.0
-                        and beta_k >= 0.0
-                        and (alpha_k + min(gamma_k, 0.0)) >= -1e-12
+                        and omega_k >= -1e-8
+                        and alpha_k >= -1e-6
+                        and beta_k >= -1e-6
+                        and (alpha_k + min(gamma_k, 0.0)) >= -1e-5
                     ):
                         m_k, s_k, u_k, v_k = fit_htqf_params_to_quantiles(
                             z_q, taus_arr, a=float(htqf_a)
                         )
+                        z_q_k = np.sort(z_q).astype(np.float32)
                         fit_params = (
                             mu_k,
                             omega_k,
@@ -953,6 +969,7 @@ def precompute_frozen_gjr_anchor_panel(
             beta_k = default_gjr.beta_garch
             v_init = var_fb
             m_k, s_k, u_k, v_k = 0.0, 1.0, 0.0, 0.0
+            z_q_k = z_norm_f32
         else:
             (
                 mu_k,
@@ -967,7 +984,7 @@ def precompute_frozen_gjr_anchor_panel(
                 v_k,
             ) = fit_params
 
-        mu_arr_k, sig_arr_k, gjr_arr_k = _filter_and_forecast_gjr_ticker(
+        mu_arr_k, sig_arr_k, gjr_arr_k, gjr_mu_arr_k = _filter_and_forecast_gjr_ticker(
             returns_panel[:, k],
             tradable_arr[:, k],
             mu_k=mu_k,
@@ -984,8 +1001,10 @@ def precompute_frozen_gjr_anchor_panel(
         anchor_mu[:, k, :] = mu_arr_k
         anchor_sigma[:, k, :] = sig_arr_k
         anchor_gjr_sigma[:, k, :] = gjr_arr_k
+        anchor_gjr_mu[:, k, :] = gjr_mu_arr_k
         anchor_u_init[k] = np.float32(u_k)
         anchor_v_init[k] = np.float32(v_k)
+        anchor_z_q[k] = z_q_k
 
     return FrozenGJRAnchorPanel(
         anchor_mu=anchor_mu,
@@ -994,6 +1013,8 @@ def precompute_frozen_gjr_anchor_panel(
         anchor_u_init=anchor_u_init,
         anchor_v_init=anchor_v_init,
         sigma_train_per_ticker=sigma_train,
+        anchor_gjr_mu=anchor_gjr_mu,
+        anchor_z_q=anchor_z_q,
     )
 
 
