@@ -11,7 +11,13 @@ import torch
 from torch.utils.data import Dataset
 
 from src.data.indexed_text_bags import IndexedTextBagStore
-from src.data.selective_norm import selective_revin_stage1
+from src.data.selective_norm import (
+    GJRParams,
+    build_regime_stats,
+    compute_gjr_ewma_window_stats,
+    normalize_endo_with_sigma,
+    selective_revin_stage1,
+)
 
 
 class SynchronizedPanelDataset(Dataset):
@@ -23,8 +29,8 @@ class SynchronizedPanelDataset(Dataset):
     ``[end_idx, end_idx + H)``).
 
     Returns per-date panel tensors ``[N, L, d_endo]``, ``[N, L, C_exo]``,
-    ``[N, H]``, ``[N]``, ``[N]``, ``[N]``, ``[]``, which collate across
-    ``B_dates`` in a ``DataLoader`` to ``[B_dates, N, ...]``.
+    ``[N, H]``, ``[N]``, ``[N]``, ``[N, H]``, ``[N, 4]``, ``[N]``, ``[]``,
+    which collate across ``B_dates`` in a ``DataLoader`` to ``[B_dates, N, ...]``.
     """
 
     def __init__(
@@ -41,9 +47,11 @@ class SynchronizedPanelDataset(Dataset):
         horizon: int = 10,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
-        revin_vol_mode: Literal["window_std", "ewma"] = "window_std",
+        revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = "window_std",
         revin_ewma_span: int = 20,
         zero_drift_denorm: bool = False,
+        sigma_train_per_ticker: Sequence[float] | np.ndarray | None = None,
+        gjr_params: GJRParams | None = None,
         bag_embs_panel: np.ndarray | None = None,
         bag_mask_panel: np.ndarray | None = None,
         msg_count_panel: np.ndarray | None = None,
@@ -57,13 +65,13 @@ class SynchronizedPanelDataset(Dataset):
         self.horizon = int(horizon)
         self.endo_ret_idx = int(endo_ret_idx)
         self.std_floor = float(std_floor)
-        if revin_vol_mode not in ("window_std", "ewma"):
+        if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma"):
             raise ValueError(
-                f"revin_vol_mode must be 'window_std' or 'ewma', got {revin_vol_mode!r}"
+                f"revin_vol_mode must be 'window_std', 'ewma', or 'gjr_ewma', got {revin_vol_mode!r}"
             )
         if int(revin_ewma_span) < 1:
             raise ValueError(f"revin_ewma_span must be >= 1, got {revin_ewma_span}")
-        self.revin_vol_mode: Literal["window_std", "ewma"] = revin_vol_mode
+        self.revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = revin_vol_mode
         self.revin_ewma_span = int(revin_ewma_span)
         self.zero_drift_denorm = bool(zero_drift_denorm)
 
@@ -82,6 +90,25 @@ class SynchronizedPanelDataset(Dataset):
             )
         if n_tickers < 1:
             raise ValueError("tickers must be non-empty")
+
+        self.sigma_train_per_ticker: np.ndarray | None
+        if sigma_train_per_ticker is not None:
+            sigma_train_arr = np.asarray(sigma_train_per_ticker, dtype=np.float64)
+            if sigma_train_arr.shape != (n_tickers,):
+                raise ValueError(
+                    f"sigma_train_per_ticker must have shape ({n_tickers},), "
+                    f"got {sigma_train_arr.shape}"
+                )
+            if not bool(np.isfinite(sigma_train_arr).all()) or not bool(
+                (sigma_train_arr > 0.0).all()
+            ):
+                raise ValueError(
+                    "sigma_train_per_ticker must contain strictly finite positive values"
+                )
+            self.sigma_train_per_ticker = np.ascontiguousarray(sigma_train_arr, dtype=np.float64)
+        else:
+            self.sigma_train_per_ticker = None
+        self.gjr_params: GJRParams = gjr_params if gjr_params is not None else GJRParams()
 
         self.endo_panel = np.ascontiguousarray(endo_panel, dtype=np.float32)
         self.exo_panel = np.ascontiguousarray(exo_panel, dtype=np.float32)
@@ -209,8 +236,11 @@ class SynchronizedPanelDataset(Dataset):
         y_out = np.zeros((n_tickers, self.horizon), dtype=np.float32)
         mu_out = np.zeros(n_tickers, dtype=np.float32)
         sigma_out = np.ones(n_tickers, dtype=np.float32)
+        gjr_cum_out = np.empty((n_tickers, self.horizon), dtype=np.float32)
+        regime_stats_out = np.empty((n_tickers, 4), dtype=np.float32)
 
         tradable = self.is_tradable_panel[t_origin].copy()
+        h_sqrt = np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))
 
         for k in range(n_tickers):
             raw_endo = self.endo_panel[start_idx:end_idx, k, :]  # [L, d_endo]
@@ -220,19 +250,63 @@ class SynchronizedPanelDataset(Dataset):
             if not np.isfinite(raw_exo).all():
                 raw_exo = np.nan_to_num(raw_exo, nan=0.0, posinf=0.0, neginf=0.0)
 
-            endo_norm, exo_pass, mu, sigma = selective_revin_stage1(
-                raw_endo,
-                raw_exo,
-                endo_ret_idx=self.endo_ret_idx,
-                std_floor=self.std_floor,
-                vol_mode=self.revin_vol_mode,
-                ewma_span=self.revin_ewma_span,
-                zero_drift_denorm=self.zero_drift_denorm,
+            sigma_train_k = (
+                float(self.sigma_train_per_ticker[k])
+                if self.sigma_train_per_ticker is not None
+                else None
             )
+            if self.revin_vol_mode == "gjr_ewma":
+                ret_k = np.asarray(raw_endo[:, self.endo_ret_idx], dtype=np.float64)
+                sigma, _, gjr_cum, reg_stats = compute_gjr_ewma_window_stats(
+                    ret_k,
+                    horizon=self.horizon,
+                    sigma_train=sigma_train_k,
+                    gjr_params=self.gjr_params,
+                    std_floor=self.std_floor,
+                )
+                endo_norm, mu = normalize_endo_with_sigma(
+                    raw_endo,
+                    endo_ret_idx=self.endo_ret_idx,
+                    sigma=sigma,
+                    zero_drift_denorm=self.zero_drift_denorm,
+                )
+                exo_pass = np.array(raw_exo, dtype=np.float32, copy=True)
+            else:
+                endo_norm, exo_pass, mu, sigma = selective_revin_stage1(
+                    raw_endo,
+                    raw_exo,
+                    endo_ret_idx=self.endo_ret_idx,
+                    std_floor=self.std_floor,
+                    vol_mode=self.revin_vol_mode,
+                    ewma_span=self.revin_ewma_span,
+                    zero_drift_denorm=self.zero_drift_denorm,
+                )
+                if raw_endo.shape[0] == 1:
+                    sigma_prev = sigma
+                else:
+                    _, _, _, sigma_prev = selective_revin_stage1(
+                        raw_endo[:-1],
+                        raw_exo[:-1],
+                        endo_ret_idx=self.endo_ret_idx,
+                        std_floor=self.std_floor,
+                        vol_mode=self.revin_vol_mode,
+                        ewma_span=self.revin_ewma_span,
+                        zero_drift_denorm=self.zero_drift_denorm,
+                    )
+                gjr_cum = (sigma * h_sqrt).astype(np.float32)
+                reg_stats = build_regime_stats(
+                    sigma_t=sigma,
+                    sigma_prev=sigma_prev,
+                    sigma_train=sigma_train_k if sigma_train_k is not None else sigma,
+                    last_ret=float(raw_endo[-1, self.endo_ret_idx]),
+                )
+
             x_endo_out[k] = endo_norm
             x_exo_out[k] = exo_pass
             mu_out[k] = mu
             sigma_out[k] = sigma
+            gjr_cum_out[k] = gjr_cum
+            regime_stats_out[k] = reg_stats
 
             p0 = self.close_panel[t_origin, k]
             p_fut = self.close_panel[end_idx : end_idx + self.horizon, k]
@@ -244,6 +318,8 @@ class SynchronizedPanelDataset(Dataset):
         assert y_out.shape == (n_tickers, self.horizon)
         assert mu_out.shape == (n_tickers,)
         assert sigma_out.shape == (n_tickers,)
+        assert gjr_cum_out.shape == (n_tickers, self.horizon)
+        assert regime_stats_out.shape == (n_tickers, 4)
         assert tradable.shape == (n_tickers,)
 
         out: dict[str, torch.Tensor] = {
@@ -252,6 +328,8 @@ class SynchronizedPanelDataset(Dataset):
             "y": torch.from_numpy(y_out),
             "revin_mu": torch.from_numpy(mu_out),
             "revin_sigma": torch.from_numpy(sigma_out),
+            "gjr_cum_sigma": torch.from_numpy(gjr_cum_out),
+            "regime_stats": torch.from_numpy(regime_stats_out),
             "is_tradable": torch.from_numpy(tradable),
             "date_idx": torch.tensor(end_idx, dtype=torch.int64),
         }

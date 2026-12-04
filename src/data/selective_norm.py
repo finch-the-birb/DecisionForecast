@@ -8,9 +8,12 @@ and interquartile range, so a quiet stretch cannot explode.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+from scipy.optimize import minimize
+from scipy.signal import lfilter
 
 STD_FLOOR = 1e-8
 IQR_FLOOR = 1e-8
@@ -246,15 +249,296 @@ class RobustExoScaler:
         return arr.astype(out_dtype)
 
 
+@dataclass(frozen=True)
+class GJRParams:
+    """Stationary GJR(1,1) conditional variance parameters."""
+
+    alpha_arch: float = 0.05
+    gamma_lev: float = 0.08
+    beta_garch: float = 0.90
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("alpha_arch", self.alpha_arch),
+            ("gamma_lev", self.gamma_lev),
+            ("beta_garch", self.beta_garch),
+        ):
+            if not np.isfinite(val) or float(val) < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
+        pers = self.persistence
+        if not np.isfinite(pers) or not (0.0 < pers < 1.0):
+            raise ValueError(
+                f"persistence (alpha_arch + 0.5 * gamma_lev + beta_garch) must be in (0, 1), got {pers}"
+            )
+
+    @property
+    def persistence(self) -> float:
+        """Return stationary persistence ``alpha + 0.5 * gamma + beta``."""
+        return float(self.alpha_arch + 0.5 * self.gamma_lev + self.beta_garch)
+
+
+def _pooled_gjr_nll(
+    z_series: Sequence[tuple[np.ndarray, np.ndarray]],
+    total_obs: int,
+    alpha_arch: float,
+    gamma_lev: float,
+    beta_garch: float,
+) -> float:
+    """Evaluate average pooled Gaussian GJR(1,1) QML negative log-likelihood."""
+    phi = alpha_arch + 0.5 * gamma_lev + beta_garch
+    omega = max(1.0 - phi, 1e-8)
+    nll = 0.0
+    for z_sq_k, neg_z_sq_k in z_series:
+        u_k = omega + alpha_arch * z_sq_k + gamma_lev * neg_z_sq_k
+        m_len = z_sq_k.shape[0]
+        v = np.empty(m_len, dtype=np.float64)
+        v[0] = 1.0
+        if m_len > 1:
+            out, _ = lfilter([1.0], [1.0, -beta_garch], u_k[:-1], zi=[beta_garch])
+            v[1:] = np.maximum(out, 1e-8)
+        nll += 0.5 * float(np.sum(np.log(v) + z_sq_k / v))
+    return nll / float(total_obs)
+
+
+def fit_train_gjr_ewma_baselines(
+    endo_panel: np.ndarray,
+    is_tradable_panel: np.ndarray,
+    train_mask: np.ndarray,
+    *,
+    endo_ret_idx: int = 0,
+    std_floor: float = 1e-4,
+    fit_gjr_params: bool = True,
+    default_params: GJRParams = GJRParams(),
+) -> tuple[np.ndarray, GJRParams]:
+    """Fit train-frozen per-ticker baselines and pooled GJR(1,1) parameters.
+
+    Touches strictly ONLY rows where ``train_mask`` is True.
+    """
+    endo_arr = np.asarray(endo_panel)
+    if endo_arr.ndim != 3:
+        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
+    t_len, n_tickers, d_endo = endo_arr.shape
+    if t_len < 1 or n_tickers < 1 or d_endo < 1:
+        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
+    ret_idx = int(endo_ret_idx)
+    if not 0 <= ret_idx < d_endo:
+        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
+
+    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
+    if tradable_arr.shape != (t_len, n_tickers):
+        raise ValueError(
+            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
+        )
+    mask = np.asarray(train_mask, dtype=bool)
+    if mask.shape != (t_len,):
+        raise ValueError(f"train_mask must have shape ({t_len},), got {mask.shape}")
+    if int(mask.sum()) < 1:
+        raise ValueError("train_mask must contain at least one True row")
+    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
+        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
+
+    # Slice strictly only training rows before reading any return values.
+    train_ret = np.asarray(endo_arr[mask, :, ret_idx], dtype=np.float64)
+    train_tradable = np.asarray(tradable_arr[mask], dtype=bool)
+
+    floor = max(float(std_floor), 1e-4)
+    valid_mask = train_tradable & np.isfinite(train_ret)
+    raw_stds = np.full(n_tickers, np.nan, dtype=np.float64)
+    valid_stds: list[float] = []
+    for k in range(n_tickers):
+        vk = valid_mask[:, k]
+        if int(vk.sum()) >= 2:
+            s_k = float(np.std(train_ret[vk, k], ddof=0))
+            if np.isfinite(s_k):
+                raw_stds[k] = s_k
+                valid_stds.append(s_k)
+
+    fallback = float(np.median(valid_stds)) if valid_stds else 0.015
+    sigma_train = np.where(np.isfinite(raw_stds), raw_stds, fallback)
+    sigma_train = np.maximum(sigma_train, floor).astype(np.float64)
+
+    total_valid_obs = int(valid_mask.sum())
+    if not fit_gjr_params or total_valid_obs < 100:
+        return sigma_train, default_params
+
+    z_series: list[tuple[np.ndarray, np.ndarray]] = []
+    total_z_obs = 0
+    for k in range(n_tickers):
+        vk = valid_mask[:, k]
+        if int(vk.sum()) < 2:
+            continue
+        z_k = train_ret[vk, k] / sigma_train[k]
+        z_sq_k = z_k * z_k
+        neg_z_sq_k = np.where(z_k < 0.0, z_sq_k, 0.0)
+        z_series.append((z_sq_k, neg_z_sq_k))
+        total_z_obs += z_k.shape[0]
+
+    if total_z_obs < 100 or not z_series:
+        return sigma_train, default_params
+
+    default_nll = _pooled_gjr_nll(
+        z_series,
+        total_z_obs,
+        default_params.alpha_arch,
+        default_params.gamma_lev,
+        default_params.beta_garch,
+    )
+
+    def _objective(theta: np.ndarray) -> float:
+        alpha_val = float(np.clip(theta[0], 0.01, 0.15))
+        gamma_val = float(np.clip(theta[1], 0.0, 0.25))
+        phi_val = float(np.clip(theta[2], 0.80, 0.995))
+        beta_val = phi_val - alpha_val - 0.5 * gamma_val
+        if beta_val < 0.0:
+            return 1e6 + 1e4 * (-beta_val)
+        return _pooled_gjr_nll(z_series, total_z_obs, alpha_val, gamma_val, beta_val)
+
+    x0 = np.array(
+        [
+            float(np.clip(default_params.alpha_arch, 0.01, 0.15)),
+            float(np.clip(default_params.gamma_lev, 0.0, 0.25)),
+            float(np.clip(default_params.persistence, 0.80, 0.995)),
+        ],
+        dtype=np.float64,
+    )
+    res = minimize(
+        _objective,
+        x0=x0,
+        method="L-BFGS-B",
+        bounds=[(0.01, 0.15), (0.0, 0.25), (0.80, 0.995)],
+        options={"maxiter": 35},
+    )
+    alpha_hat = float(np.clip(res.x[0], 0.01, 0.15))
+    gamma_hat = float(np.clip(res.x[1], 0.0, 0.25))
+    phi_hat = float(np.clip(res.x[2], 0.80, 0.995))
+    beta_hat = float(phi_hat - alpha_hat - 0.5 * gamma_hat)
+    pers_hat = alpha_hat + 0.5 * gamma_hat + beta_hat
+    if (
+        bool(np.isfinite([alpha_hat, gamma_hat, beta_hat, pers_hat]).all())
+        and alpha_hat >= 0.0
+        and gamma_hat >= 0.0
+        and beta_hat >= 0.0
+        and 0.0 < pers_hat < 1.0
+    ):
+        cand_nll = _pooled_gjr_nll(z_series, total_z_obs, alpha_hat, gamma_hat, beta_hat)
+        if np.isfinite(cand_nll) and cand_nll < default_nll:
+            return sigma_train, GJRParams(
+                alpha_arch=alpha_hat,
+                gamma_lev=gamma_hat,
+                beta_garch=beta_hat,
+            )
+
+    return sigma_train, default_params
+
+
+def build_regime_stats(
+    sigma_t: float,
+    sigma_prev: float,
+    sigma_train: float,
+    last_ret: float,
+) -> np.ndarray:
+    """Build stationary 4D regime state vector ``[4]`` float32."""
+    return np.array(
+        [
+            float(np.clip(np.log(sigma_t), -12.0, 2.0)),
+            float(np.clip(np.log(sigma_t / sigma_train), -6.0, 6.0)),
+            float(np.clip(last_ret / sigma_prev, -10.0, 10.0)),
+            float(np.clip(last_ret / sigma_t, -10.0, 10.0)),
+        ],
+        dtype=np.float32,
+    )
+
+
+def compute_gjr_ewma_window_stats(
+    ret: np.ndarray,
+    *,
+    horizon: int = 10,
+    sigma_train: float | None = None,
+    gjr_params: GJRParams = GJRParams(),
+    std_floor: float = 1e-6,
+) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Causal GJR-EWMA recursion, mean-reverting H-step cum sigma, and 4D regime stats."""
+    if int(horizon) < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
+        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
+    ret_arr = np.asarray(ret, dtype=np.float64)
+    if ret_arr.ndim != 1 or ret_arr.shape[0] < 1:
+        raise ValueError(f"ret must be 1D with length >= 1, got shape {ret_arr.shape}")
+    if not np.isfinite(ret_arr).all():
+        ret_arr = np.nan_to_num(ret_arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+    floor_var = float(std_floor) ** 2
+    if sigma_train is not None and np.isfinite(sigma_train) and float(sigma_train) > 0.0:
+        var_bar = max(float(sigma_train) ** 2, floor_var)
+    else:
+        var_bar = max(float(np.var(ret_arr)), floor_var)
+
+    phi = min(gjr_params.persistence, 0.999)
+    omega = max((1.0 - phi) * var_bar, 0.0)
+    v_curr = max(var_bar, floor_var)
+    v_prev = v_curr
+
+    alpha_arch = gjr_params.alpha_arch
+    gamma_lev = gjr_params.gamma_lev
+    beta_garch = gjr_params.beta_garch
+    for s in range(ret_arr.shape[0]):
+        v_prev = v_curr
+        r_s = float(ret_arr[s])
+        neg = 1.0 if r_s < 0.0 else 0.0
+        v_curr = max(
+            omega + (alpha_arch + gamma_lev * neg) * (r_s * r_s) + beta_garch * v_prev,
+            floor_var,
+        )
+
+    sigma_prev = float(np.sqrt(v_prev))
+    sigma_t = float(np.sqrt(v_curr))
+
+    exponents = np.arange(int(horizon), dtype=np.float64)
+    v_steps = np.maximum(var_bar + (phi**exponents) * (v_curr - var_bar), floor_var)
+    gjr_cum_sigma = np.sqrt(np.cumsum(v_steps)).astype(np.float32)
+
+    regime_stats = build_regime_stats(
+        sigma_t=sigma_t,
+        sigma_prev=sigma_prev,
+        sigma_train=float(np.sqrt(var_bar)),
+        last_ret=float(ret_arr[-1]),
+    )
+    return sigma_t, sigma_prev, gjr_cum_sigma, regime_stats
+
+
+def normalize_endo_with_sigma(
+    endo: np.ndarray,
+    *,
+    endo_ret_idx: int,
+    sigma: float,
+    zero_drift_denorm: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Normalize endogenous channels with precomputed ``sigma`` without centering volatility channels."""
+    endo_f64 = np.asarray(endo, dtype=np.float64)
+    input_mu = float(np.mean(endo_f64[:, int(endo_ret_idx)]))
+    endo_norm = np.empty_like(endo_f64, dtype=np.float64)
+    for col in range(endo_f64.shape[1]):
+        if col == int(endo_ret_idx):
+            endo_norm[:, col] = (endo_f64[:, col] - input_mu) / sigma
+        else:
+            # Volatility channels are strictly scaled without centering to preserve non-negativity
+            endo_norm[:, col] = endo_f64[:, col] / sigma
+    denorm_mu = 0.0 if zero_drift_denorm else input_mu
+    return endo_norm.astype(np.float32), denorm_mu
+
+
 def selective_revin_stage1(
     x_endo: np.ndarray,
     x_exo: np.ndarray,
     *,
     endo_ret_idx: int = 0,
     std_floor: float = 1e-6,
-    vol_mode: Literal["window_std", "ewma"] = "window_std",
+    vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = "window_std",
     ewma_span: int = 20,
     zero_drift_denorm: bool = False,
+    sigma_train: float | None = None,
+    gjr_params: GJRParams | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Stage 1 Selective RevIN [Драфт_отчета_v6.md | Section 3.3; 2308.04791v2.pdf | p. 5].
 
@@ -265,8 +549,10 @@ def selective_revin_stage1(
     """
     if std_floor <= 0.0:
         raise ValueError("std_floor must be positive")
-    if vol_mode not in ("window_std", "ewma"):
-        raise ValueError(f"Unsupported vol_mode {vol_mode!r}; expected 'window_std' or 'ewma'")
+    if vol_mode not in ("window_std", "ewma", "gjr_ewma"):
+        raise ValueError(
+            f"Unsupported vol_mode {vol_mode!r}; expected 'window_std', 'ewma', or 'gjr_ewma'"
+        )
     if int(ewma_span) < 1:
         raise ValueError("ewma_span must be >= 1")
     endo = np.asarray(x_endo, dtype=np.float64)
@@ -283,25 +569,29 @@ def selective_revin_stage1(
         raise ValueError(f"endo_ret_idx {endo_ret_idx} out of bounds for d_endo={endo.shape[1]}")
 
     ret = endo[:, int(endo_ret_idx)]
-    input_mu = float(np.mean(ret))
     if vol_mode == "window_std":
         sigma_raw = float(np.std(ret, ddof=0))
-    else:
+    elif vol_mode == "ewma":
         alpha = 2.0 / (int(ewma_span) + 1.0)
         ewma_var = float(ret[0] * ret[0])
         for s in range(1, ret.shape[0]):
             ewma_var = (1.0 - alpha) * ewma_var + alpha * float(ret[s] * ret[s])
         sigma_raw = float(np.sqrt(max(ewma_var, 0.0)))
+    else:
+        sigma_raw, _, _, _ = compute_gjr_ewma_window_stats(
+            ret,
+            horizon=1,
+            sigma_train=sigma_train,
+            gjr_params=gjr_params if gjr_params is not None else GJRParams(),
+            std_floor=std_floor,
+        )
     sigma = float(max(sigma_raw, std_floor))
 
-    endo_norm = np.empty_like(endo, dtype=np.float64)
-    for col in range(endo.shape[1]):
-        if col == int(endo_ret_idx):
-            endo_norm[:, col] = (endo[:, col] - input_mu) / sigma
-        else:
-            # Volatility channels are strictly scaled without centering to preserve non-negativity
-            endo_norm[:, col] = endo[:, col] / sigma
-
-    denorm_mu = 0.0 if zero_drift_denorm else input_mu
+    endo_norm, denorm_mu = normalize_endo_with_sigma(
+        endo,
+        endo_ret_idx=int(endo_ret_idx),
+        sigma=sigma,
+        zero_drift_denorm=zero_drift_denorm,
+    )
     exo_pass = np.array(exo, dtype=np.float32, copy=True)
-    return endo_norm.astype(np.float32), exo_pass, denorm_mu, sigma
+    return endo_norm, exo_pass, denorm_mu, sigma
