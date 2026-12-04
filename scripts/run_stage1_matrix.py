@@ -278,6 +278,47 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Sprint 4.7 ablation: M1 with unscaled CQR+ACI conformity scores",
     ),
+    # Sprint 4.8 — M1 HTQF + Sparse Cross-Sectional + CRPS_norm ablations
+    Stage1ModelSpec(
+        name="timexer_m1_htqf",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr_htqf", "model.mode=M1"),
+        description="Sprint 4.8 ablation: M1 with HTQF residual head, HAR features, sparse CS attention, and crps_norm",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_htqf_no_cs",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_htqf",
+            "model.mode=M1",
+            "model.use_cross_sectional_attn=false",
+        ),
+        description="Sprint 4.8 ablation: M1 HTQF without SparseCrossSectionalBlock",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_htqf_no_har",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_htqf",
+            "model.mode=M1",
+            "model.use_har_features=false",
+        ),
+        description="Sprint 4.8 ablation: M1 HTQF without causal HAR features",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_htqf_pinball",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_htqf",
+            "model.mode=M1",
+            "model.loss.kind=quantile_huber",
+        ),
+        description="Sprint 4.8 ablation: M1 HTQF trained with Quantile Huber pinball loss",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
