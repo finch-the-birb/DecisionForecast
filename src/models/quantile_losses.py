@@ -118,12 +118,17 @@ def quantile_huber_loss(
 def non_crossing_penalty_general(
     pred: torch.Tensor,
     *,
+    quantiles: Sequence[float] | None = None,
+    scale_by_delta_tau: bool = False,
     valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sum of ReLU(q_m - q_{m+1}) over all Q-1 adjacent quantile pairs [Драфт_отчета_v6 | Sec 3.3].
 
     Args:
         pred: Quantile tensor of shape [..., H, Q].
+        quantiles: Optional strictly increasing quantile grid matching ``Q``.
+        scale_by_delta_tau: If True and ``quantiles`` is given, weight each adjacent pair
+            by normalized spacing ``(tau_{m+1} - tau_m) / max(tau[-1] - tau[0], 1e-8)``.
         valid_mask: Optional boolean mask of shape [...] matching leading dims before H.
     """
     assert pred.ndim >= 2, f"Expected pred [..., H, Q], got {tuple(pred.shape)}"
@@ -131,7 +136,21 @@ def non_crossing_penalty_general(
         return pred.new_zeros(())
 
     diffs = F.relu(pred[..., :-1] - pred[..., 1:])  # [..., H, Q - 1]
-    per_sample = diffs.sum(dim=-1).mean(dim=-1)  # [...]
+    if scale_by_delta_tau and quantiles is not None:
+        taus_tuple = _validate_quantiles(quantiles)
+        if len(taus_tuple) != pred.size(-1):
+            raise ValueError(
+                f"Expected {pred.size(-1)} quantiles for non_crossing_penalty_general, got {len(taus_tuple)}"
+            )
+        tau = pred.new_tensor(taus_tuple)
+        dt = tau[1:] - tau[:-1]
+        if torch.any(dt <= 0.0):
+            raise ValueError(f"quantiles must be strictly increasing, got {taus_tuple}")
+        w = dt / max(float(taus_tuple[-1] - taus_tuple[0]), 1e-8)
+        weighted = diffs * w.view(*((1,) * (diffs.ndim - 1)), -1)
+        per_sample = weighted.sum(dim=-1).mean(dim=-1)
+    else:
+        per_sample = diffs.sum(dim=-1).mean(dim=-1)  # [...]
     return _masked_mean(per_sample, valid_mask)
 
 
@@ -142,8 +161,9 @@ class Stage1QuantileHuberLoss(nn.Module):
         self,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         delta: float = 1e-3,
-        lambda_cross: float = 1.0,
+        lambda_cross: float = 0.05,
         weights: Sequence[float] | None = None,
+        scale_cross_by_delta_tau: bool = True,
     ) -> None:
         super().__init__()
         self.quantiles = _validate_quantiles(quantiles)
@@ -158,6 +178,7 @@ class Stage1QuantileHuberLoss(nn.Module):
         self.delta = float(delta)
         self.lambda_cross = float(lambda_cross)
         self.weights = tuple(float(w) for w in weights) if weights is not None else None
+        self.scale_cross_by_delta_tau = bool(scale_cross_by_delta_tau)
 
     def forward(
         self,
@@ -174,7 +195,12 @@ class Stage1QuantileHuberLoss(nn.Module):
             valid_mask=valid_mask,
         )
         if pred.ndim == target.ndim + 1 and pred.size(-1) >= 2:
-            l_cross = non_crossing_penalty_general(pred, valid_mask=valid_mask)
+            l_cross = non_crossing_penalty_general(
+                pred,
+                quantiles=self.quantiles,
+                scale_by_delta_tau=self.scale_cross_by_delta_tau,
+                valid_mask=valid_mask,
+            )
             crossed = (pred[..., :-1] > pred[..., 1:]).to(dtype=pred.dtype)  # [..., H, Q - 1]
             per_sample_rate = crossed.mean(dim=(-2, -1))
             crossing_rate = float(_masked_mean(per_sample_rate, valid_mask).detach().item())
