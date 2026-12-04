@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast, overload
@@ -1668,8 +1669,7 @@ class _nullcontext:
         return False
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
-def main(cfg: DictConfig) -> None:
+def _run_cli(cfg: DictConfig) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s — %(message)s",
@@ -1678,5 +1678,16 @@ def main(cfg: DictConfig) -> None:
     run_training(cfg)
 
 
+@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+def main(cfg: DictConfig) -> None:
+    _run_cli(cfg)
+
+
 if __name__ == "__main__":
-    main()
+    if sys.version_info >= (3, 14):
+        config_dir = str(Path(__file__).resolve().parents[2] / "configs")
+        with hydra.initialize_config_dir(version_base=None, config_dir=config_dir):
+            cfg = hydra.compose(config_name="config", overrides=sys.argv[1:])
+        _run_cli(cfg)
+    else:
+        main()
