@@ -1,298 +1,1537 @@
+"""Stage 1 panel training, Val-1 evaluation, and Val-2 -> Test asymmetric CQR+ACI wiring."""
+
 from __future__ import annotations
 
 import json
 import logging
+import math
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, Literal, cast, overload
 
 import hydra
 import mlflow
+import numpy as np
+import pandas as pd
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
-from src.data.collate import forecast_collate
-from src.data.dataset import build_datasets, log_text_coverage
-from src.evaluation.metrics import compute_metrics
-from src.explain.h3 import write_h3_artifacts
-from src.models.timexl_a import TimeXLModelA
-from src.models.timexl_integration import TimeXerFusionModel
+from src.data.indexed_text_bags import IndexedTextBagStore
+from src.data.panel_dataset import SynchronizedPanelDataset
+from src.data.selective_norm import RobustExoScaler
+from src.data.stage1_cache import (
+    load_stage1_panel_cache,
+    load_stage1_text_bag_cache,
+    stage1_panel_cache_path,
+    stage1_text_bag_cache_path,
+)
+from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
+from src.evaluation.asymmetric_cqr_aci import (
+    CALIBRATION_MODES,
+    AsymmetricCQRACIResult,
+    calibrate_panel_asymmetric_cqr_aci,
+    calibrate_panel_raw_passthrough,
+    calibrate_panel_static_split_cqr,
+)
+from src.evaluation.stage1_scoring import evaluate_stage1_scores
+from src.features.orthogonal_basis import EXO_MACRO_COLUMNS, EXO_TECH_COLUMNS
+from src.models.baselines_neural import (
+    DLinearQR,
+    PatchTSTQR,
+    TimeMMDLateFusionWrapper,
+    iTransformerQR,
+)
+from src.models.quantile_losses import STAGE1_QUANTILES, Stage1QuantileHuberLoss
+from src.models.text_mil import GatedAttentionMILTextEncoder, NaiveMeanTextEncoder
+from src.models.timexer_qr import TimeXerQR
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
 from src.utils.mlflow_helpers import log_cfg_params
+from src.utils.run_summary import (
+    classify_exception_status,
+    sanitize_flat_metrics,
+    write_run_summary,
+)
 from src.utils.seed import set_seed
 
 log = logging.getLogger(__name__)
+
+STAGE1_MODEL_NAMES = frozenset(
+    {
+        "timexer_qr",
+        "timexer_late",
+        "dlinear_qr",
+        "patchtst_qr",
+        "itransformer_qr",
+        "dlinear_qr_timemmd",
+        "patchtst_qr_timemmd",
+    }
+)
+_TEXT_MODEL_NAMES = frozenset({"timexer_late", "dlinear_qr_timemmd", "patchtst_qr_timemmd"})
+TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder
 
 
 def _resolve_device(device_cfg: str) -> torch.device:
     return resolve_device(device_cfg)
 
 
-def build_model(cfg: DictConfig) -> torch.nn.Module:
-    n_features = len(cfg.data.features)
-    features = [str(f) for f in cfg.data.features]
-    target = str(cfg.data.target)
-    try:
-        target_idx = features.index(target)
-    except ValueError as exc:
-        raise ValueError(f"target {target!r} not in features {features}") from exc
-    name = str(cfg.model.name)
-    if name == "a":
-        return TimeXLModelA(
-            n_features=n_features,
-            horizon=int(cfg.data.horizon),
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            cnn_channels=list(cfg.model.cnn.channels),
-            cnn_kernel=int(cfg.model.cnn.kernel_size),
-            text_dim=int(cfg.data.text.dim),
-            text_hidden=int(cfg.model.text_mlp.hidden),
-            head_hidden=int(cfg.model.head.hidden),
-        )
-    if name in {"b", "c0", "c1"}:
-        return TimeXerFusionModel(
-            n_features=n_features,
-            seq_len=int(cfg.data.lookback_T),
-            horizon=int(cfg.data.horizon),
-            target_idx=target_idx,
-            d_model=int(cfg.model.d_model),
-            n_prototypes=int(cfg.model.n_prototypes),
-            d_min=float(cfg.model.d_min),
-            n_heads=int(cfg.model.n_heads),
-            e_layers=int(cfg.model.e_layers),
-            patch_len=int(cfg.data.patch_len),
-            patch_stride=int(cfg.data.patch_stride),
-            dropout=float(cfg.model.dropout),
-            text_dim=int(cfg.data.text.dim),
-            text_hidden=int(cfg.model.text_mlp.hidden),
-            head_hidden=int(cfg.model.head.hidden),
-            fusion=str(cfg.model.fusion),
-            d_ff=int(cfg.model.get("d_ff", 4 * int(cfg.model.d_model))),
-            use_norm=bool(cfg.model.get("use_norm", False)),
-            use_prototypes=bool(cfg.model.get("use_prototypes", True)),
-        )
-    raise NotImplementedError(
-        f"Model '{name}' not implemented. Use model=a, b, c0, or c1."
+def _resolve_quantiles(cfg: DictConfig) -> tuple[float, ...]:
+    raw_q = cfg.model.get("quantiles", STAGE1_QUANTILES)
+    taus = tuple(float(q) for q in raw_q)
+    if len(taus) == 0:
+        raise ValueError("cfg.model.quantiles must be non-empty")
+    return taus
+
+
+def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
+    raw_name = str(cfg.model.name).strip().lower()
+    raw_variant_obj = cfg.model.get("variant")
+    raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
+
+    if raw_name in ("timexer_qr", "timexer_qr_m2", "timexer_qr_d1") or raw_variant in (
+        "timexer_qr",
+        "m0",
+        "m1",
+        "m2",
+        "m3",
+    ):
+        if raw_variant in ("m0", "m1", "m2", "m3"):
+            mode = raw_variant.upper()
+        else:
+            mode = str(cfg.model.get("mode", "M3")).strip().upper()
+        if mode not in ("M0", "M1", "M2", "M3"):
+            raise ValueError(
+                f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, M2, or M3"
+            )
+        return "timexer_qr", mode
+
+    if raw_variant in STAGE1_MODEL_NAMES:
+        return raw_variant, str(cfg.model.get("mode", "")).strip().upper()
+    if raw_name in STAGE1_MODEL_NAMES:
+        return raw_name, str(cfg.model.get("mode", "")).strip().upper()
+
+    raise ValueError(
+        f"Unsupported Stage 1 model name={cfg.model.name!r}, variant={raw_variant_obj!r}"
     )
+
+
+def _model_uses_text(cfg: DictConfig) -> bool:
+    model_key, mode = _resolve_model_spec(cfg)
+    if model_key in _TEXT_MODEL_NAMES:
+        return True
+    if model_key == "timexer_qr":
+        return mode in ("M2", "M3")
+    return False
+
+
+def build_model(cfg: DictConfig) -> torch.nn.Module:
+    """Instantiate a Stage 1 quantile model or baseline from Hydra config."""
+    model_key, mode = _resolve_model_spec(cfg)
+    seq_len = int(cfg.data.lookback_T)
+    horizon = int(cfg.data.horizon)
+    quantiles = _resolve_quantiles(cfg)
+
+    d_endo = int(cfg.model.get("d_endo", 3))
+    d_exo = int(cfg.model.get("d_exo", 19))
+    text_cfg = cfg.data.get("text", {})
+    default_d_text = int(text_cfg.get("text_dim", 16)) + 1
+    d_text = int(cfg.model.get("d_text", default_d_text))
+
+    patch_len = int(cfg.model.get("patch_len", cfg.data.get("patch_len", 16)))
+    patch_stride = int(cfg.model.get("patch_stride", cfg.data.get("patch_stride", 8)))
+    d_model = int(cfg.model.get("d_model", 64))
+    n_heads = int(cfg.model.get("n_heads", 4))
+    e_layers = int(cfg.model.get("e_layers", 2))
+    d_ff = int(cfg.model.get("d_ff", 256))
+    dropout = float(cfg.model.get("dropout", 0.1))
+    kernel_size = int(cfg.model.get("kernel_size", 25))
+    fusion_hidden_dim = int(cfg.model.get("fusion_hidden_dim", 64))
+    fusion_dropout = float(cfg.model.get("fusion_dropout", 0.2))
+    monotonicity_mode = str(cfg.model.get("monotonicity_mode", "chernozhukov")).strip().lower()
+    if monotonicity_mode not in ("none", "softplus", "pava", "chernozhukov"):
+        raise ValueError(
+            f"Unsupported monotonicity_mode {monotonicity_mode!r}; "
+            "expected 'none', 'softplus', 'pava', or 'chernozhukov'"
+        )
+    decoding_mode = str(cfg.model.get("decoding_mode", "direct")).strip().lower()
+    if decoding_mode not in ("direct", "recursive"):
+        raise ValueError(
+            f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
+        )
+    text_gate_init = float(cfg.model.get("text_gate_init", 0.0))
+    individual = bool(cfg.model.get("individual", False))
+    use_instance_norm = bool(cfg.model.get("use_instance_norm", True))
+    use_exo_instance_norm = bool(cfg.model.get("use_exo_instance_norm", False))
+
+    if model_key == "timexer_qr":
+        return TimeXerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_text=d_text,
+            mode=cast(Literal["M0", "M1", "M2", "M3"], mode),
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+            monotonicity_mode=cast(
+                Literal["none", "softplus", "pava", "chernozhukov"], monotonicity_mode
+            ),
+            decoding_mode=cast(Literal["direct", "recursive"], decoding_mode),
+            text_gate_init=text_gate_init,
+            use_exo_instance_norm=use_exo_instance_norm,
+        )
+
+    if model_key == "dlinear_qr":
+        return DLinearQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            kernel_size=kernel_size,
+            quantiles=quantiles,
+            individual=individual,
+        )
+
+    if model_key == "patchtst_qr":
+        return PatchTSTQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
+        )
+
+    if model_key == "itransformer_qr":
+        return iTransformerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
+        )
+
+    if model_key == "timexer_late":
+        backbone: torch.nn.Module = TimeXerQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            d_text=d_text,
+            mode="M1",
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+            text_gate_init=text_gate_init,
+            use_exo_instance_norm=use_exo_instance_norm,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "dlinear_qr_timemmd":
+        backbone = DLinearQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            kernel_size=kernel_size,
+            quantiles=quantiles,
+            individual=individual,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    if model_key == "patchtst_qr_timemmd":
+        backbone = PatchTSTQR(
+            seq_len=seq_len,
+            horizon=horizon,
+            d_endo=d_endo,
+            d_exo=d_exo,
+            patch_len=patch_len,
+            patch_stride=patch_stride,
+            d_model=d_model,
+            n_heads=n_heads,
+            e_layers=e_layers,
+            d_ff=d_ff,
+            dropout=dropout,
+            quantiles=quantiles,
+            use_instance_norm=use_instance_norm,
+        )
+        return TimeMMDLateFusionWrapper(
+            backbone=backbone,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            hidden_dim=fusion_hidden_dim,
+            dropout=fusion_dropout,
+            quantiles=quantiles,
+        )
+
+    raise ValueError(f"Unhandled Stage 1 model key {model_key!r}")
+
+
+def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
+    """Return GatedAttentionMILTextEncoder (T2) or NaiveMeanTextEncoder (T1) when text is active."""
+    text_cfg = cfg.data.get("text", {})
+    if not bool(text_cfg.get("enabled", True)):
+        return None
+    if not _model_uses_text(cfg):
+        return None
+
+    aggregation = str(text_cfg.get("aggregation", "gated_mil")).strip().lower()
+    raw_dim = int(text_cfg.get("raw_dim", 768))
+    d_bot = int(text_cfg.get("d_bot", 64))
+    d_mil = int(text_cfg.get("d_mil", 32))
+    d_out = int(text_cfg.get("text_dim", 16))
+    dropout = float(text_cfg.get("dropout", 0.4))
+    layer_mode = cast(
+        Literal["layer11", "scalar_mix"],
+        str(text_cfg.get("layer_mode", "layer11")),
+    )
+
+    if aggregation == "gated_mil":
+        return GatedAttentionMILTextEncoder(
+            raw_dim=raw_dim,
+            d_bot=d_bot,
+            d_mil=d_mil,
+            d_out=d_out,
+            dropout=dropout,
+            layer_mode=layer_mode,
+        )
+    if aggregation == "naive_mean":
+        return NaiveMeanTextEncoder(
+            raw_dim=raw_dim,
+            d_bot=d_bot,
+            d_out=d_out,
+            dropout=dropout,
+            layer_mode=layer_mode,
+        )
+    raise ValueError(
+        f"Unsupported data.text.aggregation {aggregation!r}; expected 'gated_mil' or 'naive_mean'"
+    )
+
+
+def build_stage1_loss(cfg: DictConfig) -> Stage1QuantileHuberLoss:
+    """Construct Stage1QuantileHuberLoss forwarding cfg.model.quantiles."""
+    quantiles = _resolve_quantiles(cfg)
+    loss_cfg = cfg.model.get("loss", {})
+    kind = str(loss_cfg.get("kind", "quantile_huber")).lower()
+    if kind != "quantile_huber":
+        raise ValueError(f"Stage 1 requires loss.kind='quantile_huber', got {kind!r}")
+    return Stage1QuantileHuberLoss(
+        quantiles=quantiles,
+        delta=float(loss_cfg.get("delta", 1e-3)),
+        lambda_cross=float(loss_cfg.get("lambda_cross", 1.0)),
+    )
+
+
+def _forecast_forward(
+    model: torch.nn.Module,
+    x: torch.Tensor,
+    text: torch.Tensor,
+    text_seq: torch.Tensor,
+    ts: torch.Tensor | None,
+) -> Any:
+    """Compatibility helper retained for plot_inference callers."""
+    if ts is None:
+        return model(x, text, text_seq=text_seq)
+    return model(x, text, text_seq=text_seq, ts=ts)
+
+
+def _resolve_loader_text_store(loader: DataLoader) -> IndexedTextBagStore | None:
+    ds: Any = getattr(loader, "dataset", None)
+    while ds is not None:
+        store = getattr(ds, "text_bag_store", None)
+        if isinstance(store, IndexedTextBagStore):
+            return store
+        ds = getattr(ds, "dataset", getattr(ds, "base", None))
+    return None
+
+
+def _resolve_panel_text(
+    batch: dict[str, Any],
+    text_encoder: TextEncoder | None,
+    device: torch.device,
+    b_dates: int,
+    n_assets: int,
+    seq_len: int,
+    *,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> torch.Tensor | None:
+    if text_encoder is not None:
+        if "bag_embs" in batch:
+            bag_embs = batch["bag_embs"].to(device)
+            bag_mask = batch["bag_mask"].to(device)
+            msg_count = batch["msg_count"].to(device)
+            assert bag_embs.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected bag_embs leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(bag_embs.shape[:3])}"
+            )
+            assert bag_mask.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected bag_mask leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(bag_mask.shape[:3])}"
+            )
+            assert msg_count.shape == (b_dates, n_assets, seq_len), (
+                f"Expected msg_count shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(msg_count.shape)}"
+            )
+            flat_b = b_dates * n_assets
+            max_items = bag_mask.size(3)
+            x_text_flat = cast(
+                torch.Tensor,
+                text_encoder(
+                    bag_embs.reshape(flat_b, seq_len, max_items, *bag_embs.shape[4:]),
+                    bag_mask.reshape(flat_b, seq_len, max_items),
+                    msg_count.reshape(flat_b, seq_len),
+                ),
+            )
+            return x_text_flat.reshape(b_dates, n_assets, seq_len, -1)
+
+        if text_bag_store is not None and "date_idx" in batch:
+            x_text = text_bag_store.encode_windows(
+                batch["date_idx"],
+                seq_len,
+                text_encoder,
+                device,
+            )
+            assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected indexed x_text leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(x_text.shape[:3])}"
+            )
+            return x_text
+
+        if "x_text" in batch and batch["x_text"] is not None:
+            x_text = batch["x_text"].to(device)
+            assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+                f"Expected x_text leading shape {(b_dates, n_assets, seq_len)}, "
+                f"got {tuple(x_text.shape[:3])}"
+            )
+            return x_text
+
+        raise KeyError(
+            "text_encoder is active; batch must contain 'bag_embs'/'bag_mask'/'msg_count', "
+            "indexed 'date_idx' with text_bag_store, or 'x_text'"
+        )
+
+    if "x_text" in batch and batch["x_text"] is not None:
+        x_text = batch["x_text"].to(device)
+        assert x_text.shape[:3] == (b_dates, n_assets, seq_len), (
+            f"Expected x_text leading shape {(b_dates, n_assets, seq_len)}, "
+            f"got {tuple(x_text.shape[:3])}"
+        )
+        return x_text
+    return None
+
+
+def _unpack_panel_batch(
+    batch: dict[str, Any],
+    text_encoder: TextEncoder | None,
+    device: torch.device,
+    *,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    x_endo = batch["x_endo"].to(device)
+    assert x_endo.ndim == 4, f"Expected x_endo [B_dates, N, L, d_endo], got {tuple(x_endo.shape)}"
+    b_dates, n_assets, seq_len, _ = x_endo.shape
+
+    x_exo_raw = batch.get("x_exo")
+    x_exo = x_exo_raw.to(device) if isinstance(x_exo_raw, torch.Tensor) else None
+    if x_exo is not None:
+        assert x_exo.shape[:3] == (b_dates, n_assets, seq_len), (
+            f"Expected x_exo leading shape {(b_dates, n_assets, seq_len)}, got {tuple(x_exo.shape[:3])}"
+        )
+
+    y = batch["y"].to(device)
+    assert y.ndim == 3 and y.shape[:2] == (b_dates, n_assets), (
+        f"Expected y [B_dates, N, H], got {tuple(y.shape)}"
+    )
+
+    mu_raw = batch.get("revin_mu")
+    sigma_raw = batch.get("revin_sigma")
+    revin_mu = mu_raw.to(device) if isinstance(mu_raw, torch.Tensor) else None
+    revin_sigma = sigma_raw.to(device) if isinstance(sigma_raw, torch.Tensor) else None
+    if revin_mu is not None:
+        assert revin_mu.shape == (b_dates, n_assets), (
+            f"Expected revin_mu {(b_dates, n_assets)}, got {tuple(revin_mu.shape)}"
+        )
+    if revin_sigma is not None:
+        assert revin_sigma.shape == (b_dates, n_assets), (
+            f"Expected revin_sigma {(b_dates, n_assets)}, got {tuple(revin_sigma.shape)}"
+        )
+
+    tradable_raw = batch.get("is_tradable")
+    if isinstance(tradable_raw, torch.Tensor):
+        is_tradable = tradable_raw.to(device=device, dtype=torch.bool)
+    else:
+        is_tradable = torch.ones((b_dates, n_assets), dtype=torch.bool, device=device)
+    assert is_tradable.shape == (b_dates, n_assets), (
+        f"Expected is_tradable {(b_dates, n_assets)}, got {tuple(is_tradable.shape)}"
+    )
+
+    x_text = _resolve_panel_text(
+        batch,
+        text_encoder,
+        device,
+        b_dates,
+        n_assets,
+        seq_len,
+        text_bag_store=text_bag_store,
+    )
+    return x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable
+
+
+def _panel_forward(
+    model: torch.nn.Module,
+    x_endo: torch.Tensor,
+    *,
+    x_exo: torch.Tensor | None,
+    x_text: torch.Tensor | None,
+    revin_mu: torch.Tensor | None,
+    revin_sigma: torch.Tensor | None,
+) -> torch.Tensor:
+    forward_panel = getattr(model, "forward_panel", None)
+    if not callable(forward_panel):
+        raise TypeError(f"{type(model).__name__} must implement forward_panel")
+    return cast(
+        torch.Tensor,
+        forward_panel(
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        ),
+    )
+
+
+def train_stage1_epoch(
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    grad_clip: float = 1.0,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> dict[str, float]:
+    """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
+    model.train()
+    if text_encoder is not None:
+        text_encoder.train()
+
+    resolved_store = (
+        text_bag_store if text_bag_store is not None else _resolve_loader_text_store(loader)
+    )
+
+    sum_total = 0.0
+    sum_huber = 0.0
+    sum_cross = 0.0
+    sum_cross_rate = 0.0
+    n_batches = 0
+
+    params: list[torch.nn.Parameter] = list(model.parameters())
+    if text_encoder is not None:
+        params.extend(text_encoder.parameters())
+
+    for batch in loader:
+        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+            batch,
+            text_encoder,
+            device,
+            text_bag_store=resolved_store,
+        )
+        optimizer.zero_grad(set_to_none=True)
+        preds = _panel_forward(
+            model,
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        )  # [B_dates, N, H, Q]
+        assert preds.shape[:3] == y.shape, (
+            f"Expected preds leading shape {tuple(y.shape)}, got {tuple(preds.shape[:3])}"
+        )
+
+        loss, step_metrics = criterion(preds, y, valid_mask=is_tradable)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite training loss encountered: {loss.item()}")
+
+        loss.backward()
+        if grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(params, float(grad_clip))
+        optimizer.step()
+
+        sum_total += step_metrics["l_total"]
+        sum_huber += step_metrics["l_huber"]
+        sum_cross += step_metrics["l_cross"]
+        sum_cross_rate += step_metrics["crossing_rate"]
+        n_batches += 1
+
+    denom = max(n_batches, 1)
+    return {
+        "loss": sum_total / denom,
+        "l_total": sum_total / denom,
+        "l_huber": sum_huber / denom,
+        "l_cross": sum_cross / denom,
+        "crossing_rate": sum_cross_rate / denom,
+    }
+
+
+def _masked_cross_sectional_mean(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Compute per-date mean over finite, tradable tickers (fallback 0.0 when row has none)."""
+    vals = values.detach().to(device="cpu", dtype=torch.float32)
+    mask = valid_mask.detach().to(device="cpu", dtype=torch.bool) & torch.isfinite(vals)
+    counts = mask.sum(dim=1)
+    safe_vals = torch.where(mask, vals, torch.zeros_like(vals))
+    return torch.where(
+        counts > 0,
+        safe_vals.sum(dim=1) / counts.clamp_min(1).to(dtype=torch.float32),
+        torch.zeros(vals.size(0), dtype=torch.float32),
+    )
+
+
+@overload
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: Literal[False] = False,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> dict[str, float]: ...
+
+
+@overload
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: Literal[True],
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> tuple[dict[str, float], dict[str, torch.Tensor]]: ...
 
 
 @torch.no_grad()
-def evaluate(model: torch.nn.Module, loader: DataLoader, device: torch.device) -> dict[str, float]:
+def evaluate_stage1_panel(
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+    loader: DataLoader,
+    criterion: Stage1QuantileHuberLoss,
+    device: torch.device,
+    *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10,
+    return_tensors: bool = False,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
+    """Evaluate Stage 1 panel predictions (eval-only sorting/projection active) and proper scores."""
     model.eval()
-    preds: list[torch.Tensor] = []
-    targets: list[torch.Tensor] = []
+    if text_encoder is not None:
+        text_encoder.eval()
+
+    resolved_store = (
+        text_bag_store if text_bag_store is not None else _resolve_loader_text_store(loader)
+    )
+
+    preds_list: list[torch.Tensor] = []
+    targets_list: list[torch.Tensor] = []
+    valid_list: list[torch.Tensor] = []
+    sigma_list: list[torch.Tensor] = []
+    msg_vol_list: list[torch.Tensor] = []
+    has_sigma = True
+    has_msg_vol = True
+    sum_total = 0.0
+    sum_huber = 0.0
+    sum_cross = 0.0
+    sum_cross_rate = 0.0
+    n_batches = 0
+
     for batch in loader:
-        x = batch["x"].to(device)
-        y = batch["y"].to(device)
-        text = batch["text"].to(device)
-        out = model(x, text)
-        pred = out.pred if hasattr(out, "pred") else out
-        preds.append(pred.cpu())
-        targets.append(y.cpu())
-    return compute_metrics(torch.cat(preds), torch.cat(targets))
+        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+            batch,
+            text_encoder,
+            device,
+            text_bag_store=resolved_store,
+        )
+        preds = _panel_forward(
+            model,
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+        )  # [B_dates, N, H, Q]
+        _, step_metrics = criterion(preds, y, valid_mask=is_tradable)
 
+        preds_list.append(preds.cpu())
+        targets_list.append(y.cpu())
+        valid_list.append(is_tradable.cpu())
+        if return_tensors:
+            if revin_sigma is not None and has_sigma:
+                sigma_list.append(_masked_cross_sectional_mean(revin_sigma, is_tradable))
+            else:
+                has_sigma = False
+            if x_text is not None and has_msg_vol:
+                msg_vol_list.append(_masked_cross_sectional_mean(x_text[:, :, -1, -1], is_tradable))
+            else:
+                has_msg_vol = False
 
-def run_training(cfg: DictConfig) -> dict[str, float]:
-    set_seed(int(cfg.train.seed))
-    device = _resolve_device(str(cfg.train.device))
-    log_torch_device(device, role="train")
+        sum_total += step_metrics["l_total"]
+        sum_huber += step_metrics["l_huber"]
+        sum_cross += step_metrics["l_cross"]
+        sum_cross_rate += step_metrics["crossing_rate"]
+        n_batches += 1
 
-    train_ds, val_ds, test_ds = build_datasets(cfg, device=device)
-    log.info(
-        "Dataset sizes — train: %d, val: %d, test: %d",
-        len(train_ds),
-        len(val_ds),
-        len(test_ds),
+    if n_batches == 0:
+        raise ValueError("Evaluation DataLoader yielded zero batches")
+
+    preds_cat = torch.cat(preds_list, dim=0)  # [T, N, H, Q]
+    targets_cat = torch.cat(targets_list, dim=0)  # [T, N, H]
+    valid_cat = torch.cat(valid_list, dim=0)  # [T, N]
+
+    scores = evaluate_stage1_scores(
+        preds_cat.numpy(),
+        targets_cat.numpy(),
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_mask=valid_cat.numpy(),
     )
-    coverage = log_text_coverage(
-        {"train": train_ds, "val": val_ds, "test": test_ds},
-        train_ds.series,
-    )
-    if min(len(train_ds), len(val_ds), len(test_ds)) == 0:
-        raise RuntimeError(
-            "Empty train/val/test split after capping; check tickers, dates, and max_*_windows"
+    denom = max(n_batches, 1)
+    metrics: dict[str, float] = {
+        "loss": sum_total / denom,
+        "l_total": sum_total / denom,
+        "l_huber": sum_huber / denom,
+        "l_cross": sum_cross / denom,
+        "crossing_rate": sum_cross_rate / denom,
+        **scores,
+    }
+    if return_tensors:
+        tensors: dict[str, torch.Tensor] = {
+            "preds": preds_cat,
+            "targets": targets_cat,
+            "valid_mask": valid_cat,
+        }
+        if has_sigma and sigma_list:
+            tensors["sigma"] = torch.cat(sigma_list, dim=0)
+        if has_msg_vol and msg_vol_list:
+            tensors["msg_vol"] = torch.cat(msg_vol_list, dim=0)
+        return metrics, tensors
+    return metrics
+
+
+def make_panel_loader(
+    dataset: Dataset[Any],
+    *,
+    batch_size: int,
+    shuffle: bool,
+    num_workers: int,
+    pin_memory: bool = False,
+) -> DataLoader:
+    """Create a Stage 1 panel DataLoader keeping dataset workers on CPU."""
+    nw = max(0, int(num_workers))
+    kwargs: dict[str, Any] = {
+        "dataset": dataset,
+        "batch_size": int(batch_size),
+        "shuffle": bool(shuffle),
+        "num_workers": nw,
+        "pin_memory": bool(pin_memory),
+    }
+    if nw > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return DataLoader(**kwargs)
+
+
+def _calibrate_and_score_test(
+    val2_tensors: dict[str, torch.Tensor],
+    test_tensors: dict[str, torch.Tensor],
+    *,
+    quantiles: Sequence[float],
+    alpha: float,
+    gamma: float,
+    window_size: int,
+    calibration_mode: str = "asymmetric_cqr_aci",
+    scale_gamma_by_horizon: bool = True,
+) -> tuple[AsymmetricCQRACIResult, dict[str, float]]:
+    mode_norm = str(calibration_mode).strip().lower()
+    if mode_norm not in CALIBRATION_MODES:
+        raise ValueError(
+            f"Unsupported calibration.mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
         )
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=int(cfg.train.batch_size),
-        shuffle=True,
-        num_workers=int(cfg.train.num_workers),
-        collate_fn=forecast_collate,
+    y_test_np = test_tensors["targets"].numpy()
+    valid_test_np = test_tensors["valid_mask"].numpy()
+    test_preds_np = test_tensors["preds"].numpy()
+
+    if mode_norm == "raw":
+        cal_res = calibrate_panel_raw_passthrough(
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            test_valid_mask=valid_test_np,
+        )
+    elif mode_norm == "static_split_cqr":
+        cal_res = calibrate_panel_static_split_cqr(
+            val2_tensors["preds"].numpy(),
+            val2_tensors["targets"].numpy(),
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            val_valid_mask=val2_tensors["valid_mask"].numpy(),
+            test_valid_mask=valid_test_np,
+        )
+    else:
+        cal_res = calibrate_panel_asymmetric_cqr_aci(
+            val2_tensors["preds"].numpy(),
+            val2_tensors["targets"].numpy(),
+            test_preds_np,
+            y_test_np,
+            quantiles=quantiles,
+            alpha=alpha,
+            gamma=gamma,
+            window_size=window_size,
+            valid_cal=val2_tensors["valid_mask"].numpy(),
+            valid_test=valid_test_np,
+            scale_gamma_by_horizon=bool(scale_gamma_by_horizon),
+        )
+    assert cal_res.quantiles_cal is not None
+    cal_scores = evaluate_stage1_scores(
+        cal_res.quantiles_cal,
+        y_test_np,
+        quantiles=quantiles,
+        alpha=alpha,
+        valid_mask=valid_test_np,
     )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=int(cfg.train.batch_size),
-        shuffle=False,
-        num_workers=int(cfg.train.num_workers),
-        collate_fn=forecast_collate,
+    cal_metrics = {f"cal_{k}": float(v) for k, v in cal_scores.items()}
+    for k, v in cal_res.summary.items():
+        cal_metrics[f"aci_{k}"] = float(v)
+    return cal_res, cal_metrics
+
+
+def _save_stage1_checkpoint(
+    path: Path,
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+) -> None:
+    payload: dict[str, Any] = {"model": model.state_dict()}
+    if text_encoder is not None:
+        payload["text_encoder"] = text_encoder.state_dict()
+    torch.save(payload, path)
+
+
+def _load_stage1_checkpoint(
+    path: Path,
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+    device: torch.device,
+) -> None:
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"])
+        if text_encoder is not None and ckpt.get("text_encoder") is not None:
+            text_encoder.load_state_dict(ckpt["text_encoder"])
+    else:
+        model.load_state_dict(ckpt)
+
+
+def _cap_sample_indices(indices: np.ndarray, limit: Any) -> np.ndarray:
+    if limit is None:
+        return indices
+    cap = int(limit)
+    if cap < 1:
+        raise ValueError(f"max_*_windows must be >= 1 when set, got {cap}")
+    return indices[:cap]
+
+
+def _load_optional_text_bags(
+    cfg: DictConfig,
+    *,
+    root: Path,
+    ticker_set: str,
+    fold_id: int,
+    calendar: pd.DatetimeIndex,
+    tickers: list[str],
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    text_cfg = cfg.data.get("text", {})
+    if not bool(text_cfg.get("enabled", True)) or not _model_uses_text(cfg):
+        return None, None, None
+
+    layer_mode = str(text_cfg.get("layer_mode", "layer11"))
+    text_cache_path = stage1_text_bag_cache_path(
+        root, ticker_set, fold_id, layer_mode=layer_mode
     )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=int(cfg.train.batch_size),
-        shuffle=False,
-        num_workers=int(cfg.train.num_workers),
-        collate_fn=forecast_collate,
+    if not text_cache_path.is_file():
+        if _model_uses_text(cfg):
+            raise FileNotFoundError(
+                f"Fold-isolated Stage 1 FinBERT text-bag cache not found at {text_cache_path} "
+                f"for multimodal model {cfg.model.name!r} (fold={fold_id}, layer_mode={layer_mode!r}). "
+                "Run scripts/prepare_stage1_cache.py or set data.text.enabled=false."
+            )
+        return None, None, None
+
+    text_cache = load_stage1_text_bag_cache(text_cache_path)
+    text_calendar = pd.DatetimeIndex(pd.to_datetime(text_cache["calendar"])).normalize()
+    if len(text_calendar) != len(calendar) or not text_calendar.equals(calendar):
+        raise ValueError(
+            f"Text-bag cache calendar at {text_cache_path} does not match panel cache calendar"
+        )
+    text_tickers = [str(t) for t in text_cache["tickers"].tolist()]
+    if text_tickers != tickers:
+        raise ValueError(
+            f"Text-bag cache tickers {text_tickers[:5]}... do not match config {tickers[:5]}..."
+        )
+    if int(text_cache["fold_id"]) != fold_id:
+        raise ValueError(
+            f"Text-bag cache fold_id={text_cache['fold_id']} does not match fold={fold_id}"
+        )
+    cached_layer_mode = str(text_cache.get("layer_mode", layer_mode))
+    if cached_layer_mode != layer_mode:
+        raise ValueError(
+            f"Text-bag cache layer_mode={cached_layer_mode!r} does not match config {layer_mode!r}"
+        )
+
+    return (
+        text_cache["bag_embs"],
+        text_cache["bag_mask"],
+        text_cache["msg_count"],
     )
 
-    model = build_model(cfg).to(device)
-    param_device = next(model.parameters()).device
-    log.info("Model parameters on %s", param_device)
-    if device.type == "cuda" and param_device.type != "cuda":
-        raise RuntimeError(f"Model parameters on {param_device}, expected {device}")
-    log_cuda_memory("after model.to")
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=float(cfg.train.lr),
-        weight_decay=float(cfg.train.weight_decay),
+
+def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader, DataLoader, DataLoader]:
+    """Load precomputed Stage 1 FNSPID panel/text caches and build 4-stage DataLoaders."""
+    root = Path(str(cfg.data.root))
+    fold_id = int(cfg.data.get("fold", 3))
+    if fold_id < 1 or fold_id > len(DEFAULT_FOLDS):
+        raise ValueError(f"Unsupported Stage 1 fold {fold_id}; expected 1..{len(DEFAULT_FOLDS)}")
+    lookback = int(cfg.data.lookback_T)
+    horizon = int(cfg.data.horizon)
+    embargo = int(cfg.data.get("embargo_bars", 14))
+    ticker_set = str(cfg.train.get("ticker_set", "dev"))
+    tickers = [str(t) for t in cfg.data.tickers[ticker_set]]
+
+    cache_path = stage1_panel_cache_path(root, ticker_set, fold_id)
+    if not cache_path.is_file():
+        raise FileNotFoundError(
+            f"Stage 1 panel cache not found at {cache_path}. "
+            "Prepare the FNSPID synchronized panel cache before running full Stage 1 training."
+        )
+
+    panel = load_stage1_panel_cache(cache_path)
+    calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
+    cached_tickers = [str(t) for t in panel["tickers"].tolist()]
+    if cached_tickers != tickers:
+        raise ValueError(f"Cached tickers {cached_tickers[:5]}... do not match config {tickers[:5]}...")
+    endo_panel = panel["endo_panel"].astype(np.float32)
+    exo_raw_panel = panel["exo_panel"].astype(np.float32)
+    close_panel = panel["close_panel"].astype(np.float64)
+    is_tradable_panel = panel["is_tradable_panel"].astype(bool)
+
+    bag_embs_panel, bag_mask_panel, msg_count_panel = _load_optional_text_bags(
+        cfg,
+        root=root,
+        ticker_set=ticker_set,
+        fold_id=fold_id,
+        calendar=calendar,
+        tickers=tickers,
     )
 
-    ckpt_dir = Path(cfg.paths.checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    text_cfg = cfg.data.get("text", {})
+    use_indexed = bool(text_cfg.get("indexed", True))
+    storage_dtype_raw = str(text_cfg.get("storage_dtype", "float16")).strip().lower()
+    if storage_dtype_raw not in ("float16", "float32"):
+        raise ValueError(
+            f"Unsupported data.text.storage_dtype {storage_dtype_raw!r}; expected 'float16' or 'float32'"
+        )
+    storage_dtype = cast(Literal["float16", "float32"], storage_dtype_raw)
 
-    best_val = float("inf")
-    patience_left = int(cfg.train.patience)
-    lambda_c = float(cfg.model.loss.lambda_c)
-    lambda_e = float(cfg.model.loss.lambda_e)
-    lambda_d = float(cfg.model.loss.lambda_d)
+    text_bag_store: IndexedTextBagStore | None = None
+    text_bag_mode: Literal["dense", "indexed"] = "indexed" if use_indexed else "dense"
+    if use_indexed and bag_embs_panel is not None:
+        assert bag_mask_panel is not None
+        assert msg_count_panel is not None
+        text_bag_store = IndexedTextBagStore.from_dense_arrays(
+            bag_embs_panel,
+            bag_mask_panel,
+            msg_count_panel,
+            storage_dtype=storage_dtype,
+        )
+        bag_embs_panel = None
+        bag_mask_panel = None
+        msg_count_panel = None
 
-    mlflow_enabled = bool(cfg.train.mlflow.enabled)
-    if mlflow_enabled:
-        mlflow.set_tracking_uri(str(cfg.train.mlflow.tracking_uri))
-        mlflow.set_experiment(str(cfg.train.mlflow.experiment_name))
+    fw = stage1_walk_forward_splits(
+        calendar,
+        horizon=horizon,
+        embargo=embargo,
+        lookback=lookback,
+        folds=(DEFAULT_FOLDS[fold_id - 1],),
+    )[0]
+    train_idx = _cap_sample_indices(fw.train_end_idx, cfg.train.get("max_train_windows"))
+    val1_idx = _cap_sample_indices(fw.val1_end_idx, cfg.train.get("max_val_windows"))
+    val2_idx = _cap_sample_indices(fw.val2_end_idx, cfg.train.get("max_val_windows"))
+    test_idx = _cap_sample_indices(fw.test_end_idx, cfg.train.get("max_test_windows"))
 
-    with mlflow.start_run(run_name=str(cfg.experiment.name), nested=False) if mlflow_enabled else _nullcontext():
+    raw_exo_clip = cfg.data.get("exo_clip", 10.0)
+    exo_clip = None if raw_exo_clip is None else float(raw_exo_clip)
+    revin_vol_mode = str(cfg.data.get("revin_vol_mode", "window_std")).strip().lower()
+    if revin_vol_mode not in ("window_std", "ewma"):
+        raise ValueError(
+            f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; expected 'window_std' or 'ewma'"
+        )
+    revin_ewma_span = int(cfg.data.get("revin_ewma_span", 20))
+    zero_drift_denorm = bool(cfg.data.get("zero_drift_denorm", False))
+
+    train_mask = np.zeros(len(calendar), dtype=bool)
+    train_last = int(train_idx.max())
+    train_mask[:train_last] = True
+    exo_names = list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS)
+    exo_scaled = (
+        RobustExoScaler(clip_value=exo_clip)
+        .fit(exo_raw_panel, exo_names, train_mask)
+        .transform(exo_raw_panel)
+    )
+
+    datasets = [
+        SynchronizedPanelDataset(
+            calendar=calendar,
+            tickers=tickers,
+            endo_panel=endo_panel,
+            exo_panel=exo_scaled,
+            close_panel=close_panel,
+            is_tradable_panel=is_tradable_panel,
+            sample_indices=split_idx,
+            lookback=lookback,
+            horizon=horizon,
+            revin_vol_mode=cast(Literal["window_std", "ewma"], revin_vol_mode),
+            revin_ewma_span=revin_ewma_span,
+            zero_drift_denorm=zero_drift_denorm,
+            bag_embs_panel=bag_embs_panel,
+            bag_mask_panel=bag_mask_panel,
+            msg_count_panel=msg_count_panel,
+            text_bag_mode=text_bag_mode,
+            text_bag_store=text_bag_store,
+        )
+        for split_idx in (train_idx, val1_idx, val2_idx, test_idx)
+    ]
+
+    device = _resolve_device(str(cfg.train.device))
+    pin_memory = device.type == "cuda"
+    batch_size = int(cfg.train.batch_size)
+    num_workers = int(cfg.train.num_workers)
+    return (
+        make_panel_loader(datasets[0], batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[1], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[2], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
+        make_panel_loader(datasets[3], batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory),
+    )
+
+
+def _resolve_summary_target(
+    cfg: DictConfig,
+    *,
+    run_id: str | None,
+    runs_dir: Path | str | None,
+) -> tuple[str, Path]:
+    if run_id is not None:
+        resolved_run_id = str(run_id)
+    else:
+        exp_cfg = cfg.get("experiment", {})
+        cfg_run_id = exp_cfg.get("run_id") if exp_cfg is not None else None
+        resolved_run_id = (
+            str(cfg_run_id)
+            if cfg_run_id
+            else str(exp_cfg.get("name", "stage1_run") if exp_cfg is not None else "stage1_run")
+        )
+    clean_run_id = resolved_run_id.strip()
+    if (
+        not clean_run_id
+        or "/" in clean_run_id
+        or "\\" in clean_run_id
+        or clean_run_id in {".", ".."}
+    ):
+        raise ValueError(
+            f"Invalid run_id {resolved_run_id!r}; expected a single non-empty directory name"
+        )
+
+    if runs_dir is not None:
+        resolved_runs_dir = Path(runs_dir)
+    else:
+        paths_cfg = cfg.get("paths", {})
+        raw_runs_dir = (
+            paths_cfg.get("runs_dir", "artifacts/runs")
+            if paths_cfg is not None
+            else "artifacts/runs"
+        )
+        resolved_runs_dir = Path(str(raw_runs_dir))
+
+    return clean_run_id, resolved_runs_dir
+
+
+def _has_non_finite_metric(metrics: dict[str, float]) -> bool:
+    _, has_non_finite = sanitize_flat_metrics(metrics)
+    return has_non_finite
+
+
+def _exception_indicates_nan(exc: BaseException) -> bool:
+    if isinstance(exc, FloatingPointError):
+        return True
+    msg = str(exc).lower()
+    if "non-finite" in msg or "nonfinite" in msg:
+        return True
+    tokens = set(re.findall(r"[a-z0-9_]+", msg))
+    return bool(tokens & {"nan", "inf"})
+
+
+def _build_stage1_optimizer(
+    cfg: DictConfig,
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None,
+) -> tuple[torch.optim.AdamW, int]:
+    """Build AdamW with separate param groups for backbone vs text_encoder."""
+    base_lr = float(cfg.train.lr)
+    base_wd = float(cfg.train.weight_decay)
+    text_lr_mult = float(cfg.train.get("text_lr_mult", 0.5))
+    text_wd = float(cfg.train.get("text_weight_decay", 0.01))
+
+    backbone_params = [p for p in model.parameters() if p.requires_grad]
+    param_groups: list[dict[str, Any]] = [
+        {"params": backbone_params, "lr": base_lr, "weight_decay": base_wd}
+    ]
+    if text_encoder is not None:
+        text_params = [p for p in text_encoder.parameters() if p.requires_grad]
+        if text_params:
+            param_groups.append(
+                {
+                    "params": text_params,
+                    "lr": base_lr * text_lr_mult,
+                    "weight_decay": text_wd,
+                }
+            )
+    n_params = sum(p.numel() for group in param_groups for p in group["params"])
+    optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=base_wd)
+    return optimizer, n_params
+
+
+def _build_stage1_scheduler(
+    cfg: DictConfig,
+    optimizer: torch.optim.Optimizer,
+) -> torch.optim.lr_scheduler.LRScheduler | None:
+    """Build optional epoch-level linear-warmup + cosine-annealing LR scheduler."""
+    sched_cfg = cfg.train.get("scheduler", {})
+    if sched_cfg is None:
+        sched_cfg = {}
+    kind = str(sched_cfg.get("kind", "none")).strip().lower()
+    if kind in ("none", "constant", ""):
+        return None
+    if kind != "cosine":
+        raise ValueError(f"Unsupported train.scheduler.kind {kind!r}; expected 'none' or 'cosine'")
+
+    total_epochs = int(cfg.train.epochs)
+    warmup_epochs = max(0, int(sched_cfg.get("warmup_epochs", 2)))
+    min_lr_ratio = float(sched_cfg.get("min_lr_ratio", 0.05))
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError(f"train.scheduler.min_lr_ratio must lie in [0, 1], got {min_lr_ratio}")
+
+    if total_epochs <= 1:
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda _epoch: 1.0)
+
+    eff_warmup = min(warmup_epochs, total_epochs - 1)
+    decay_steps = max(total_epochs - 1 - eff_warmup, 1)
+
+    def _lr_lambda(epoch_idx: int) -> float:
+        if eff_warmup > 0 and epoch_idx < eff_warmup:
+            return float(epoch_idx + 1) / float(eff_warmup + 1)
+        progress = min(1.0, max(0.0, float(epoch_idx - eff_warmup) / float(decay_steps)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return float(min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+
+def _build_prediction_payload(tensors: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    payload: dict[str, torch.Tensor] = {
+        "preds": tensors["preds"],
+        "targets": tensors["targets"],
+        "valid_mask": tensors["valid_mask"],
+    }
+    if "sigma" in tensors:
+        payload["sigma"] = tensors["sigma"]
+    if "msg_vol" in tensors:
+        payload["msg_vol"] = tensors["msg_vol"]
+    return payload
+
+
+def _resolve_loader_tickers(loader: DataLoader, cfg: DictConfig, n_tickers: int) -> list[str] | None:
+    ds: Any = getattr(loader, "dataset", None)
+    while ds is not None:
+        raw_tickers = getattr(ds, "tickers", None)
+        if raw_tickers is not None and len(raw_tickers) == n_tickers:
+            return [str(t) for t in raw_tickers]
+        ds = getattr(ds, "dataset", getattr(ds, "base", None))
+
+    data_cfg = cfg.get("data", {})
+    tickers_map = data_cfg.get("tickers", {}) if data_cfg is not None else {}
+    ticker_set = str(cfg.train.get("ticker_set", "dev"))
+    cfg_tickers = tickers_map.get(ticker_set) if tickers_map is not None else None
+    if cfg_tickers is not None and len(cfg_tickers) == n_tickers:
+        return [str(t) for t in cfg_tickers]
+    return None
+
+
+def run_stage1_training(
+    cfg: DictConfig,
+    train_loader: DataLoader,
+    val1_loader: DataLoader,
+    val2_loader: DataLoader,
+    test_loader: DataLoader,
+    *,
+    device: torch.device | None = None,
+    run_id: str | None = None,
+    runs_dir: Path | str | None = None,
+    text_bag_store: IndexedTextBagStore | None = None,
+) -> dict[str, float]:
+    """Execute full Stage 1 Train -> Val-1 selection -> Val-2/Test CQR+ACI calibration."""
+    resolved_run_id, resolved_runs_dir = _resolve_summary_target(
+        cfg, run_id=run_id, runs_dir=runs_dir
+    )
+    last_metrics: dict[str, float] = {}
+    nan_detected = False
+
+    try:
+        set_seed(int(cfg.train.seed))
+        resolved_device = device if device is not None else _resolve_device(str(cfg.train.device))
+        log_torch_device(resolved_device, role="train")
+
+        quantiles = _resolve_quantiles(cfg)
+        cal_cfg = cfg.train.get("calibration", {})
+        cal_mode = str(cal_cfg.get("mode", "asymmetric_cqr_aci")).strip().lower()
+        if cal_mode not in CALIBRATION_MODES:
+            raise ValueError(
+                f"Unsupported train.calibration.mode {cal_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
+            )
+        alpha = float(cal_cfg.get("alpha", 0.10))
+        gamma = float(cal_cfg.get("gamma", 0.005))
+        window_size = int(cal_cfg.get("window_size", 250))
+        scale_gamma_by_horizon = bool(cal_cfg.get("scale_gamma_by_horizon", True))
+
+        model = build_model(cfg).to(resolved_device)
+        text_encoder = build_text_encoder(cfg)
+        if text_encoder is not None:
+            text_encoder = text_encoder.to(resolved_device)
+        criterion = build_stage1_loss(cfg)
+
+        optimizer, n_params = _build_stage1_optimizer(cfg, model, text_encoder)
+        scheduler = _build_stage1_scheduler(cfg, optimizer)
+        log.info("Stage 1 model=%s parameters=%d device=%s", cfg.model.name, n_params, resolved_device)
+        log_cuda_memory("after model.to")
+
+        out_dir = Path(str(cfg.paths.output_dir))
+        ckpt_dir = Path(str(cfg.paths.checkpoint_dir))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        best_path = ckpt_dir / "best.pt"
+
+        val_metric_name = str(cfg.train.get("val_metric", "crps")).lower()
+        patience = int(cfg.train.get("patience", 5))
+        eval_every = max(1, int(cfg.train.get("eval_every", 1)))
+        grad_clip = float(cfg.train.get("grad_clip", 1.0))
+        best_val = float("inf")
+        patience_left = patience
+
+        mlflow_cfg = cfg.train.get("mlflow", {})
+        mlflow_enabled = bool(mlflow_cfg.get("enabled", False))
         if mlflow_enabled:
-            log_cfg_params(cfg)
-            mlflow.log_param("device", str(device))
-            if coverage:
-                mlflow.log_metrics({k: float(v) for k, v in coverage.items()})
+            mlflow.set_tracking_uri(str(mlflow_cfg.get("tracking_uri", "sqlite:///mlflow.db")))
+            mlflow.set_experiment(str(mlflow_cfg.get("experiment_name", "decision-forecast")))
 
-        for epoch in range(1, int(cfg.train.epochs) + 1):
-            model.train()
-            epoch_loss = 0.0
-            n_batches = 0
-            for batch in train_loader:
-                x = batch["x"].to(device)
-                y = batch["y"].to(device)
-                text = batch["text"].to(device)
-                if n_batches == 0:
-                    log.info(
-                        "First batch text L2 mean=%.4f (0 means empty/zero embeddings)",
-                        float(text.norm(dim=-1).mean()),
-                    )
-                    log.info(
-                        "First batch shapes x=%s text=%s text_seq=%s",
-                        tuple(x.shape),
-                        tuple(text.shape),
-                        tuple(batch["text_seq"].shape),
-                    )
-                    log.info("First batch tensors on x=%s text=%s", x.device, text.device)
-                    log_cuda_memory("first train batch")
-                optimizer.zero_grad(set_to_none=True)
-                out = model(x, text)
-                if not hasattr(model, "compute_loss"):
-                    raise NotImplementedError(f"{type(model).__name__} has no compute_loss")
-                loss, train_metrics = model.compute_loss(
-                    out, y, lambda_c, lambda_e, lambda_d
+        with (
+            mlflow.start_run(run_name=str(cfg.experiment.name), nested=False)
+            if mlflow_enabled
+            else _nullcontext()
+        ):
+            if mlflow_enabled:
+                log_cfg_params(cfg)
+                mlflow.log_param("device", str(resolved_device))
+                mlflow.log_param("n_params", n_params)
+                mlflow.log_param("val_metric", val_metric_name)
+
+            for epoch in range(1, int(cfg.train.epochs) + 1):
+                train_stats = train_stage1_epoch(
+                    model,
+                    text_encoder,
+                    train_loader,
+                    optimizer,
+                    criterion,
+                    resolved_device,
+                    grad_clip=grad_clip,
+                    text_bag_store=text_bag_store,
                 )
-                loss.backward()
-                if cfg.train.grad_clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.train.grad_clip))
-                optimizer.step()
-                epoch_loss += train_metrics["loss"]
-                n_batches += 1
+                if scheduler is not None:
+                    scheduler.step()
+                if _has_non_finite_metric(train_stats):
+                    nan_detected = True
+                last_metrics["epoch"] = float(epoch)
+                last_metrics.update({f"train_{k}": float(v) for k, v in train_stats.items()})
+                if epoch % eval_every != 0:
+                    continue
 
-            if epoch % int(cfg.train.eval_every) == 0:
-                val_metrics = evaluate(model, val_loader, device)
-                avg_loss = epoch_loss / max(n_batches, 1)
+                val1_metrics = evaluate_stage1_panel(
+                    model,
+                    text_encoder,
+                    val1_loader,
+                    criterion,
+                    resolved_device,
+                    quantiles=quantiles,
+                    alpha=alpha,
+                    return_tensors=False,
+                    text_bag_store=text_bag_store,
+                )
+                if _has_non_finite_metric(val1_metrics):
+                    nan_detected = True
+                last_metrics.update({f"val1_{k}": float(v) for k, v in val1_metrics.items()})
+                if val_metric_name not in val1_metrics:
+                    raise KeyError(
+                        f"val_metric={val_metric_name!r} missing from Val-1 metrics {sorted(val1_metrics)}"
+                    )
+                current_val = float(val1_metrics[val_metric_name])
                 log.info(
-                    "Epoch %d — train_loss=%.4f val_mse=%.4f val_mae=%.4f",
+                    "Epoch %d — train_loss=%.5f val1_%s=%.5f val1_crps=%.5f val1_winkler=%.5f val1_fz0=%.5f",
                     epoch,
-                    avg_loss,
-                    val_metrics["mse"],
-                    val_metrics["mae"],
+                    train_stats["loss"],
+                    val_metric_name,
+                    current_val,
+                    val1_metrics["crps"],
+                    val1_metrics["winkler"],
+                    val1_metrics["fz0"],
                 )
                 if mlflow_enabled:
-                    mlflow.log_metrics(
-                        {
-                            "train_loss": avg_loss,
-                            "val_mse": val_metrics["mse"],
-                            "val_mae": val_metrics["mae"],
-                        },
-                        step=epoch,
-                    )
-                if val_metrics["mse"] < best_val:
-                    best_val = val_metrics["mse"]
-                    patience_left = int(cfg.train.patience)
-                    torch.save(model.state_dict(), ckpt_dir / "best.pt")
+                    mlflow_row = {f"train_{k}": v for k, v in train_stats.items()}
+                    mlflow_row.update({f"val1_{k}": v for k, v in val1_metrics.items()})
+                    mlflow.log_metrics(mlflow_row, step=epoch)
+
+                if current_val < best_val:
+                    best_val = current_val
+                    patience_left = patience
+                    _save_stage1_checkpoint(best_path, model, text_encoder)
                 else:
                     patience_left -= 1
                     if patience_left <= 0:
                         log.info("Early stopping at epoch %d", epoch)
                         break
 
-        best_path = ckpt_dir / "best.pt"
-        if best_path.exists():
-            model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
+            if best_path.exists():
+                _load_stage1_checkpoint(best_path, model, text_encoder, resolved_device)
 
-        test_metrics = evaluate(model, test_loader, device)
-        log.info("Test — mse=%.4f mae=%.4f", test_metrics["mse"], test_metrics["mae"])
-        log.info(
-            "METRICS_ROW model=%s horizon=%s mse=%.4f mae=%.4f",
-            cfg.model.name,
-            cfg.data.horizon,
-            test_metrics["mse"],
-            test_metrics["mae"],
-        )
-        log.info(
-            "H1_ROW model=%s horizon=%s mse=%.4f mae=%.4f",
-            cfg.model.name,
-            cfg.data.horizon,
-            test_metrics["mse"],
-            test_metrics["mae"],
-        )
-        metrics_path = Path(cfg.paths.output_dir) / "metrics.json"
-        metrics_path.write_text(
-            json.dumps(
-                {
-                    "model": str(cfg.model.name),
-                    "horizon": int(cfg.data.horizon),
-                    "mse": test_metrics["mse"],
-                    "mae": test_metrics["mae"],
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        if mlflow_enabled:
-            mlflow.log_metrics(
-                {"test_mse": test_metrics["mse"], "test_mae": test_metrics["mae"]}
+            val1_final = evaluate_stage1_panel(
+                model,
+                text_encoder,
+                val1_loader,
+                criterion,
+                resolved_device,
+                quantiles=quantiles,
+                alpha=alpha,
+                return_tensors=False,
+                text_bag_store=text_bag_store,
             )
-            mlflow.log_artifact(str(metrics_path))
+            _, val2_tensors = evaluate_stage1_panel(
+                model,
+                text_encoder,
+                val2_loader,
+                criterion,
+                resolved_device,
+                quantiles=quantiles,
+                alpha=alpha,
+                return_tensors=True,
+                text_bag_store=text_bag_store,
+            )
+            test_raw_metrics, test_tensors = evaluate_stage1_panel(
+                model,
+                text_encoder,
+                test_loader,
+                criterion,
+                resolved_device,
+                quantiles=quantiles,
+                alpha=alpha,
+                return_tensors=True,
+                text_bag_store=text_bag_store,
+            )
 
-        h3_paths = write_h3_artifacts(
-            model,
-            train_ds,
-            test_loader,
-            cfg,
-            Path(cfg.paths.output_dir),
+            cal_res, cal_metrics = _calibrate_and_score_test(
+                val2_tensors,
+                test_tensors,
+                quantiles=quantiles,
+                alpha=alpha,
+                gamma=gamma,
+                window_size=window_size,
+                calibration_mode=cal_mode,
+                scale_gamma_by_horizon=scale_gamma_by_horizon,
+            )
+
+            torch.save(_build_prediction_payload(val2_tensors), out_dir / "val2_predictions.pt")
+            torch.save(_build_prediction_payload(test_tensors), out_dir / "test_predictions.pt")
+            torch.save(
+                {
+                    "quantiles_cal": torch.from_numpy(cal_res.quantiles_cal)
+                    if cal_res.quantiles_cal is not None
+                    else None,
+                    "lower_cal": torch.from_numpy(cal_res.lower_cal),
+                    "upper_cal": torch.from_numpy(cal_res.upper_cal),
+                    "es_cal": torch.from_numpy(cal_res.es_cal) if cal_res.es_cal is not None else None,
+                },
+                out_dir / "calibrated_predictions.pt",
+            )
+
+            combined: dict[str, float] = {
+                **{f"val1_{k}": float(v) for k, v in val1_final.items()},
+                **{f"test_raw_{k}": float(v) for k, v in test_raw_metrics.items()},
+                **cal_metrics,
+            }
+
+            gate_fn = getattr(model, "get_text_gate_values", None)
+            if callable(gate_fn):
+                gate_vals = gate_fn()
+                if isinstance(gate_vals, Mapping) and gate_vals:
+                    for gate_key, gate_val in gate_vals.items():
+                        combined[f"text_gate_{gate_key}"] = float(gate_val)
+
+            valid_mask_test = test_tensors["valid_mask"]
+            n_tickers = int(valid_mask_test.size(1))
+            active_mask = valid_mask_test.sum(dim=0) >= 2
+            n_active_tickers = int(active_mask.sum().item())
+            combined["n_active_tickers"] = float(n_active_tickers)
+            if n_active_tickers < n_tickers:
+                ticker_names = _resolve_loader_tickers(test_loader, cfg, n_tickers)
+                inactive_labels = [
+                    ticker_names[k] if ticker_names is not None else f"idx={k}"
+                    for k in range(n_tickers)
+                    if not bool(active_mask[k].item())
+                ]
+                log.warning(
+                    "Stage 1 Test split has %d/%d active tickers (>=2 valid bars); inactive tickers: %s",
+                    n_active_tickers,
+                    n_tickers,
+                    ", ".join(inactive_labels),
+                )
+
+            if _has_non_finite_metric(combined):
+                nan_detected = True
+            last_metrics = dict(combined)
+
+            metrics_path = out_dir / "metrics.json"
+            metrics_payload: dict[str, Any] = {
+                "model": str(cfg.model.name),
+                "variant": str(cfg.model.get("variant", cfg.model.name)),
+                "calibration_mode": cal_mode,
+                "horizon": int(cfg.data.horizon),
+                "seed": int(cfg.train.seed),
+                "val_metric": val_metric_name,
+                **combined,
+            }
+            metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+            OmegaConf.save(cfg, out_dir / "config_resolved.yaml")
+
+            summary_path = write_run_summary(
+                resolved_run_id,
+                combined,
+                status="ok",
+                nan_detected=nan_detected,
+                runs_dir=resolved_runs_dir,
+            )
+            log.info("Wrote deterministic run summary to %s", summary_path)
+
+            if mlflow_enabled:
+                mlflow.log_metrics(combined)
+                mlflow.log_artifact(str(metrics_path))
+
+            return combined
+    except BaseException as exc:
+        exc_status = classify_exception_status(exc)
+        exc_nan = (
+            nan_detected
+            or _exception_indicates_nan(exc)
+            or _has_non_finite_metric(last_metrics)
         )
-        if mlflow_enabled:
-            for path in h3_paths.values():
-                mlflow.log_artifact(str(path))
+        write_run_summary(
+            resolved_run_id,
+            last_metrics,
+            status=exc_status,
+            nan_detected=exc_nan,
+            runs_dir=resolved_runs_dir,
+        )
+        raise
 
-        OmegaConf.save(cfg, Path(cfg.paths.output_dir) / "config_resolved.yaml")
-        return test_metrics
+
+def run_training(cfg: DictConfig) -> dict[str, float]:
+    """Build Stage 1 panel loaders from config and run full Stage 1 training."""
+    train_loader, val1_loader, val2_loader, test_loader = build_stage1_panel_loaders(cfg)
+    return run_stage1_training(cfg, train_loader, val1_loader, val2_loader, test_loader)
 
 
 class _nullcontext:
-    def __enter__(self):
+    def __enter__(self) -> None:
         return None
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: object) -> Literal[False]:
         return False
 
 
@@ -302,7 +1541,7 @@ def main(cfg: DictConfig) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s — %(message)s",
     )
-    log.info("Resolved experiment: %s", cfg.experiment.name)
+    log.info("Resolved Stage 1 experiment: %s", cfg.experiment.name)
     run_training(cfg)
 
 

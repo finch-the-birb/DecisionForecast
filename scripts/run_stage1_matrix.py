@@ -1,0 +1,597 @@
+"""Resume-safe Stage 1 experiment matrix generator and CLI driver.
+
+Builds deterministic ``Stage1Job`` specs for all Table 5.1 models (econometric,
+Level 1 unimodal, Level 2 multimodal) and all Table 5.2 4-axis ablations
+(Axes 1-4: M0-M3, T0-T2, N0-N3, D1/D2 x C0/C1/C2) across folds 1-3 and seeds
+(42, 123, 456, 789, 2024), automatically skipping runs whose
+``runs_dir/<run_id>/summary.json`` already records ``status == "ok"`` and
+``nan_detected == False``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import shlex
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+log = logging.getLogger("run_stage1_matrix")
+
+DEFAULT_FOLDS: tuple[int, ...] = (1, 2, 3)
+DEFAULT_SEEDS: tuple[int, ...] = (42, 123, 456, 789, 2024)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ECONOMETRIC_SCRIPT = Path("scripts/run_stage1_econometric.py")
+
+
+@dataclass(frozen=True)
+class Stage1ModelSpec:
+    """Declarative specification for one Stage 1 model or ablation cell."""
+
+    name: str
+    suite: Literal["core", "ablations", "econometric"]
+    runner: Literal["neural", "econometric"]
+    overrides: tuple[str, ...] = ()
+    description: str = ""
+    econometric_model: str | None = None
+
+
+@dataclass(frozen=True)
+class Stage1Job:
+    """Concrete deterministic execution unit for one (spec, fold[, seed])."""
+
+    run_id: str
+    spec_name: str
+    runner: Literal["neural", "econometric"]
+    suite: Literal["core", "ablations", "econometric"]
+    fold: int
+    seed: int | None
+    ticker_set: str
+    command: tuple[str, ...]
+    output_dir: Path
+    summary_path: Path
+
+
+STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
+    # Table 5.1 — Econometric baselines (deterministic per fold)
+    Stage1ModelSpec(
+        name="qr_ridge",
+        suite="econometric",
+        runner="econometric",
+        description="Table 5.1 Level 1: linear quantile regression with L2 penalty",
+    ),
+    Stage1ModelSpec(
+        name="gjr_garch",
+        suite="econometric",
+        runner="econometric",
+        description="Table 5.1 Level 1: GJR-GARCH(1,1) Skew-t parametric baseline",
+    ),
+    Stage1ModelSpec(
+        name="caviar_as",
+        suite="econometric",
+        runner="econometric",
+        description="Table 5.1 Level 1: CAViaR Asymmetric Slope semiparametric baseline",
+    ),
+    Stage1ModelSpec(
+        name="gjr_garch_frozen",
+        suite="econometric",
+        runner="econometric",
+        econometric_model="gjr_garch",
+        overrides=("--fit-mode", "frozen"),
+        description="Table 5.1 Level 1: GJR-GARCH(1,1) Skew-t frozen Train-only fit + causal filter",
+    ),
+    Stage1ModelSpec(
+        name="caviar_as_frozen",
+        suite="econometric",
+        runner="econometric",
+        econometric_model="caviar_as",
+        overrides=("--fit-mode", "frozen"),
+        description="Table 5.1 Level 1: CAViaR Asymmetric Slope frozen Train-only fit + causal recursion",
+    ),
+    # Table 5.1 — Level 1 Unimodal neural baselines
+    Stage1ModelSpec(
+        name="dlinear_qr",
+        suite="core",
+        runner="neural",
+        overrides=("model=dlinear_qr",),
+        description="Table 5.1 Level 1: DLinear-QR unimodal baseline",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_qr",
+        suite="core",
+        runner="neural",
+        overrides=("model=patchtst_qr",),
+        description="Table 5.1 Level 1: PatchTST-QR unimodal baseline",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_qr",
+        suite="core",
+        runner="neural",
+        overrides=("model=itransformer_qr",),
+        description="Table 5.1 Level 1: iTransformer-QR unimodal baseline",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1",
+        suite="core",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M1"),
+        description="Table 5.1 Level 1 / Table 5.2 T0: TimeXer-QR (M1) numerical cross-attention",
+    ),
+    # Table 5.1 — Level 2 Multimodal models
+    Stage1ModelSpec(
+        name="dlinear_qr_timemmd",
+        suite="core",
+        runner="neural",
+        overrides=("model=dlinear_qr_timemmd",),
+        description="Table 5.1 Level 2: DLinear-QR + Time-MMD late fusion",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_qr_timemmd",
+        suite="core",
+        runner="neural",
+        overrides=("model=patchtst_qr_timemmd",),
+        description="Table 5.1 Level 2: PatchTST-QR + Time-MMD late fusion",
+    ),
+    Stage1ModelSpec(
+        name="timexer_late",
+        suite="core",
+        runner="neural",
+        overrides=("model=timexer_late",),
+        description="Table 5.1 Level 2: TimeXer-QR(M1) + Time-MMD late fusion control",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m3",
+        suite="core",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M3"),
+        description="Table 5.1 Level 2 target: TimeXer-QR (M3 + T2 + N3 + D2 + C2)",
+    ),
+    # Table 5.2 — 4-axis ablations beyond M1/M3
+    Stage1ModelSpec(
+        name="timexer_m0",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M0"),
+        description="Axis 1 M0: TimeXer-QR price-only endogenous patches",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m2",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr_m2",),
+        description="Axis 1 M2: TimeXer-QR early text concatenation into patches",
+    ),
+    Stage1ModelSpec(
+        name="timexer_t1",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M3", "+data.text.aggregation=naive_mean"),
+        description="Axis 2 T1: Naive daily mean FinBERT pooling without Gated MIL",
+    ),
+    Stage1ModelSpec(
+        name="timexer_n0",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M3",
+            "+model.monotonicity_mode=none",
+            "model.loss.lambda_cross=0.0",
+        ),
+        description="Axis 3 N0: Unconstrained quantile regression (no penalty, no eval sort)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_n1",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M3",
+            "+model.monotonicity_mode=softplus",
+            "model.loss.lambda_cross=0.0",
+        ),
+        description="Axis 3 N1: Cumulative Softplus increments anchored at tau_1",
+    ),
+    Stage1ModelSpec(
+        name="timexer_n2",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M3", "+model.monotonicity_mode=pava"),
+        description="Axis 3 N2: Isotonic PAVA projection at evaluation",
+    ),
+    Stage1ModelSpec(
+        name="timexer_d1",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr_d1",),
+        description="Axis 4 D1: Recursive 1-step rollout across H=10",
+    ),
+    Stage1ModelSpec(
+        name="timexer_c0",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr", "model.mode=M3", "+train.calibration.mode=raw"),
+        description="Axis 4 C0: Raw uncalibrated QR passthrough (Cal-0)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_c1",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M3",
+            "+train.calibration.mode=static_split_cqr",
+        ),
+        description="Axis 4 C1: Static Split-CQR fitted once on Val-2 (Cal-1)",
+    ),
+)
+
+SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
+
+MODEL_ALIASES: dict[str, str] = {
+    "timexer_qr": "timexer_m3",
+    "timexer_qr_m3": "timexer_m3",
+    "timexer_qr_m2": "timexer_m2",
+    "timexer_qr_m1": "timexer_m1",
+    "timexer_qr_m0": "timexer_m0",
+    "timexer_qr_d1": "timexer_d1",
+}
+
+
+def is_run_completed(summary_path: Path) -> bool:
+    """Return True only if ``summary.json`` exists with ``status=='ok'`` and ``nan_detected==False``."""
+    if not summary_path.is_file():
+        return False
+    try:
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    status = str(payload.get("status", "")).strip().lower()
+    if status != "ok":
+        return False
+    if payload.get("nan_detected") is not False:
+        return False
+    metrics = payload.get("metrics")
+    if isinstance(metrics, dict):
+        for val in metrics.values():
+            if isinstance(val, float) and not math.isfinite(val):
+                return False
+    return True
+
+
+def _resolve_selected_specs(
+    suite: Literal["core", "ablations", "econometric", "all"],
+    models: Sequence[str] | None,
+) -> list[Stage1ModelSpec]:
+    if suite == "all":
+        suite_specs = list(STAGE1_MATRIX_SPECS)
+    else:
+        suite_specs = [spec for spec in STAGE1_MATRIX_SPECS if spec.suite == suite]
+
+    if not models:
+        return suite_specs
+
+    suite_by_name = {spec.name: spec for spec in suite_specs}
+    selected: list[Stage1ModelSpec] = []
+    seen: set[str] = set()
+    for raw in models:
+        key = raw.strip().lower()
+        canonical = MODEL_ALIASES.get(key, key)
+        if canonical not in SPECS_BY_NAME:
+            available = ", ".join(SPECS_BY_NAME.keys())
+            raise ValueError(f"Unknown Stage 1 model {raw!r}; available specs: {available}")
+        if canonical not in suite_by_name:
+            raise ValueError(
+                f"Model {canonical!r} belongs to suite {SPECS_BY_NAME[canonical].suite!r}, "
+                f"not --suite {suite!r}"
+            )
+        if canonical not in seen:
+            seen.add(canonical)
+            selected.append(suite_by_name[canonical])
+    return selected
+
+
+def build_stage1_matrix_jobs(
+    *,
+    suite: Literal["core", "ablations", "econometric", "all"] = "all",
+    models: Sequence[str] | None = None,
+    folds: Sequence[int] = DEFAULT_FOLDS,
+    seeds: Sequence[int] = DEFAULT_SEEDS,
+    ticker_set: str = "paper",
+    data_root: Path | str = Path("Data/FNSPID"),
+    runs_dir: Path | str = Path("artifacts/runs"),
+    outputs_root: Path | str = Path("outputs/stage1_matrix"),
+    python_executable: str = sys.executable,
+    extra_hydra_overrides: Sequence[str] = (),
+    extra_econometric_args: Sequence[str] = (),
+) -> list[Stage1Job]:
+    """Generate deterministic ``Stage1Job`` specs for the requested Stage 1 matrix slice."""
+    if suite not in ("core", "ablations", "econometric", "all"):
+        raise ValueError(f"Unsupported suite {suite!r}")
+    if ticker_set not in ("dev", "paper"):
+        raise ValueError(f"Unsupported ticker_set {ticker_set!r}; expected 'dev' or 'paper'")
+
+    fold_list = [int(f) for f in folds]
+    if not fold_list or any(f not in (1, 2, 3) for f in fold_list):
+        raise ValueError(f"folds must be a non-empty subset of (1, 2, 3), got {fold_list}")
+
+    seed_list = [int(s) for s in seeds]
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
+
+    data_root_path = Path(data_root)
+    runs_dir_path = Path(runs_dir)
+    outputs_root_path = Path(outputs_root)
+    specs = _resolve_selected_specs(suite, models)
+
+    jobs: list[Stage1Job] = []
+    for spec in specs:
+        for fold in fold_list:
+            if spec.runner == "econometric":
+                run_id = f"{spec.name}_{ticker_set}_fold{fold}"
+                out_dir = outputs_root_path / run_id
+                summary_path = runs_dir_path / run_id / "summary.json"
+                cmd = (
+                    python_executable,
+                    str(ECONOMETRIC_SCRIPT),
+                    "--model",
+                    spec.econometric_model or spec.name,
+                    *(str(arg) for arg in spec.overrides),
+                    "--data-root",
+                    str(data_root_path),
+                    "--ticker-set",
+                    ticker_set,
+                    "--fold",
+                    str(fold),
+                    "--output-dir",
+                    str(out_dir),
+                    "--run-id",
+                    run_id,
+                    "--runs-dir",
+                    str(runs_dir_path),
+                    *(str(arg) for arg in extra_econometric_args),
+                )
+                jobs.append(
+                    Stage1Job(
+                        run_id=run_id,
+                        spec_name=spec.name,
+                        runner="econometric",
+                        suite=spec.suite,
+                        fold=fold,
+                        seed=None,
+                        ticker_set=ticker_set,
+                        command=cmd,
+                        output_dir=out_dir,
+                        summary_path=summary_path,
+                    )
+                )
+            else:
+                for seed in seed_list:
+                    run_id = f"{spec.name}_{ticker_set}_fold{fold}_s{seed}"
+                    out_dir = outputs_root_path / run_id
+                    ckpt_dir = out_dir / "checkpoints"
+                    summary_path = runs_dir_path / run_id / "summary.json"
+                    cmd = (
+                        python_executable,
+                        "-m",
+                        "src.training.train",
+                        "data=fnspid_stage1",
+                        *spec.overrides,
+                        f"data.root={data_root_path}",
+                        f"data.fold={fold}",
+                        "+data.text.indexed=true",
+                        f"train.ticker_set={ticker_set}",
+                        f"train.seed={seed}",
+                        f"paths.output_dir={out_dir}",
+                        f"paths.checkpoint_dir={ckpt_dir}",
+                        f"+paths.runs_dir={runs_dir_path}",
+                        f"+experiment.run_id={run_id}",
+                        *(str(ov) for ov in extra_hydra_overrides),
+                    )
+                    jobs.append(
+                        Stage1Job(
+                            run_id=run_id,
+                            spec_name=spec.name,
+                            runner="neural",
+                            suite=spec.suite,
+                            fold=fold,
+                            seed=seed,
+                            ticker_set=ticker_set,
+                            command=cmd,
+                            output_dir=out_dir,
+                            summary_path=summary_path,
+                        )
+                    )
+    return jobs
+
+
+def partition_resume_jobs(jobs: Sequence[Stage1Job]) -> tuple[list[Stage1Job], list[Stage1Job]]:
+    """Split jobs into ``(pending, skipped)`` based on completed ``summary.json`` files."""
+    pending: list[Stage1Job] = []
+    skipped: list[Stage1Job] = []
+    for job in jobs:
+        if is_run_completed(job.summary_path):
+            skipped.append(job)
+        else:
+            pending.append(job)
+    return pending, skipped
+
+
+def _parse_str_tokens(raw_tokens: Sequence[str] | None) -> list[str] | None:
+    if not raw_tokens:
+        return None
+    out: list[str] = []
+    for token in raw_tokens:
+        for part in str(token).split(","):
+            clean = part.strip()
+            if clean:
+                out.append(clean)
+    return out or None
+
+
+def _parse_int_tokens(raw_tokens: Sequence[str] | None, default: Sequence[int]) -> tuple[int, ...]:
+    parsed = _parse_str_tokens(raw_tokens)
+    if not parsed:
+        return tuple(int(x) for x in default)
+    return tuple(int(x) for x in parsed)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Resume-safe Stage 1 matrix generator and runner for Table 5.1 & Table 5.2."
+    )
+    parser.add_argument(
+        "--suite",
+        choices=("core", "ablations", "econometric", "all"),
+        default="all",
+        help="Matrix subset to generate (default: all).",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help="Optional model/ablation spec names (comma- or space-separated).",
+    )
+    parser.add_argument(
+        "--folds",
+        nargs="+",
+        default=None,
+        help="Walk-forward fold IDs (default: 1 2 3).",
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=None,
+        help="Random seeds for neural specs (default: 42 123 456 789 2024).",
+    )
+    parser.add_argument(
+        "--ticker-set",
+        choices=("dev", "paper"),
+        default="paper",
+        help="Ticker universe cache key (default: paper).",
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=Path(os.environ.get("FNSPID_ROOT", "Data/FNSPID")),
+        help="FNSPID root directory containing cache/stage1_*.npz.",
+    )
+    parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=Path("artifacts/runs"),
+        help="Summary root directory for <runs_dir>/<run_id>/summary.json.",
+    )
+    parser.add_argument(
+        "--outputs-root",
+        type=Path,
+        default=Path("outputs/stage1_matrix"),
+        help="Output root directory for per-run checkpoints/predictions/metrics.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned/skipped jobs without executing subprocesses (default if --execute omitted).",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute pending jobs sequentially via subprocess.",
+    )
+    parser.add_argument(
+        "--extra-hydra-override",
+        action="append",
+        default=[],
+        help="Extra Hydra override appended to neural training commands (repeatable).",
+    )
+    parser.add_argument(
+        "--extra-econometric-arg",
+        action="append",
+        default=[],
+        help="Extra CLI arg appended to econometric commands (repeatable).",
+    )
+    parser.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="Stop executing remaining jobs after the first non-zero exit code.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+    )
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.dry_run and args.execute:
+        parser.error("Cannot specify both --dry-run and --execute")
+
+    models = _parse_str_tokens(args.models)
+    folds = _parse_int_tokens(args.folds, DEFAULT_FOLDS)
+    seeds = _parse_int_tokens(args.seeds, DEFAULT_SEEDS)
+
+    jobs = build_stage1_matrix_jobs(
+        suite=args.suite,
+        models=models,
+        folds=folds,
+        seeds=seeds,
+        ticker_set=args.ticker_set,
+        data_root=args.data_root,
+        runs_dir=args.runs_dir,
+        outputs_root=args.outputs_root,
+        extra_hydra_overrides=args.extra_hydra_override,
+        extra_econometric_args=args.extra_econometric_arg,
+    )
+    pending, skipped = partition_resume_jobs(jobs)
+
+    for job in skipped:
+        print(f"SKIP {job.run_id} ({job.summary_path})")
+    for job in pending:
+        print(f"RUN  {job.run_id} :: {shlex.join(job.command)}")
+
+    log.info(
+        "Stage 1 matrix plan: total=%d pending=%d skipped=%d execute=%s",
+        len(jobs),
+        len(pending),
+        len(skipped),
+        bool(args.execute and not args.dry_run),
+    )
+
+    if not args.execute or args.dry_run:
+        return 0
+
+    failures = 0
+    succeeded = 0
+    for idx, job in enumerate(pending, start=1):
+        log.info("[%d/%d] Running %s", idx, len(pending), job.run_id)
+        result = subprocess.run(list(job.command), cwd=REPO_ROOT, check=False)
+        if result.returncode != 0:
+            failures += 1
+            log.error("Job %s exited with returncode=%d", job.run_id, result.returncode)
+            if args.stop_on_error:
+                break
+        else:
+            succeeded += 1
+
+    log.info(
+        "Stage 1 matrix execution complete: succeeded=%d failed=%d skipped=%d",
+        succeeded,
+        failures,
+        len(skipped),
+    )
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

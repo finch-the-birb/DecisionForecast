@@ -13,6 +13,7 @@ from src.data.embeddings import (
     encoder_slug,
     extract_article_payloads,
 )
+from src.data.news_binding import bind_news_to_sessions
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +28,12 @@ def build_daily_series(
     mu: np.ndarray,
     lam: float,
     missing_policy: str = "decay",
+    *,
+    market_tz: str = "America/New_York",
+    close_hour: int = 16,
+    close_minute: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Map articles in [prev_trading_day, d) onto trading day d.
+    """Map articles in ``(Close(t-1), Close(t)]`` onto trading session ``t``.
 
     Days before the first news are zeros. A day with news is mean(raw) - mu.
     A day without news follows missing_policy: zero | carry | decay (× exp(-lam)).
@@ -47,33 +52,36 @@ def build_daily_series(
     if article_vecs.size == 0 or len(article_dates) == 0:
         return e, has_news
 
-    art_dates = pd.DatetimeIndex(pd.to_datetime(article_dates, utc=True)).tz_convert(None).normalize()
+    session_idx = bind_news_to_sessions(
+        article_dates,
+        trading_dates,
+        market_tz=market_tz,
+        close_hour=close_hour,
+        close_minute=close_minute,
+    )
     vecs = np.asarray(article_vecs, dtype=np.float32)
-    order = np.argsort(art_dates.values)
-    art_dates = art_dates[order]
-    vecs = vecs[order]
-    art_ns = art_dates.asi8
-    day_ns = dates.asi8
+    valid = session_idx >= 0
+    valid_sessions = session_idx[valid]
+    valid_vecs = vecs[valid]
+    order = np.argsort(valid_sessions, kind="mergesort")
+    valid_sessions = valid_sessions[order]
+    valid_vecs = valid_vecs[order]
 
     seen_news = False
     left = 0
-    n_art = len(art_ns)
+    n_valid = len(valid_sessions)
     for i in range(n_days):
-        lo = day_ns[i - 1] if i > 0 else np.iinfo(np.int64).min
-        hi = day_ns[i]
-        while left < n_art and art_ns[left] < lo:
+        while left < n_valid and valid_sessions[left] < i:
             left += 1
         right = left
-        while right < n_art and art_ns[right] < hi:
+        while right < n_valid and valid_sessions[right] == i:
             right += 1
         if right > left:
-            raw_mean = vecs[left:right].mean(axis=0)
+            raw_mean = valid_vecs[left:right].mean(axis=0)
             e[i] = raw_mean - mu
             has_news[i] = True
             seen_news = True
-        elif not seen_news:
-            e[i] = 0.0
-        elif missing_policy == "zero":
+        elif not seen_news or missing_policy == "zero":
             e[i] = 0.0
         elif missing_policy == "carry":
             e[i] = e[i - 1]
@@ -119,12 +127,40 @@ def series_cache_dir(cache_root: Path, model_name: str) -> Path:
     return path
 
 
-def mu_path(cache_root: Path, model_name: str, ticker_set: str) -> Path:
-    return series_cache_dir(cache_root, model_name) / f"mu_{ticker_set}.npy"
+def mu_path(
+    cache_root: Path,
+    model_name: str,
+    ticker_set: str,
+    train_start: pd.Timestamp | str | None = None,
+    train_end: pd.Timestamp | str | None = None,
+) -> Path:
+    if train_start is not None and train_end is not None:
+        ts = pd.Timestamp(train_start).strftime("%Y-%m-%d")
+        te = pd.Timestamp(train_end).strftime("%Y-%m-%d")
+        name = f"mu_{ticker_set}_{ts}_{te}.npy"
+    else:
+        name = f"mu_{ticker_set}.npy"
+    return series_cache_dir(cache_root, model_name) / name
 
 
-def ticker_series_path(cache_root: Path, model_name: str, ticker: str) -> Path:
-    return series_cache_dir(cache_root, model_name) / f"{ticker}.npz"
+def ticker_series_path(
+    cache_root: Path,
+    model_name: str,
+    ticker: str,
+    lam: float = 0.03,
+    missing_policy: str = "decay",
+    fold_id: int | None = None,
+) -> Path:
+    lam_str = f"{float(lam):.4f}".rstrip("0").rstrip(".")
+    fold_suffix = ""
+    if fold_id is not None:
+        if isinstance(fold_id, bool) or int(fold_id) < 1:
+            raise ValueError(f"fold_id must be >= 1 when provided, got {fold_id!r}")
+        fold_suffix = f"_fold{int(fold_id)}"
+    return (
+        series_cache_dir(cache_root, model_name)
+        / f"{ticker}_{missing_policy}_lam{lam_str}{fold_suffix}.npz"
+    )
 
 
 def compute_train_mu(
@@ -134,6 +170,7 @@ def compute_train_mu(
     train_end: pd.Timestamp,
     article_field: str,
     article_fallback: str,
+    train_start: pd.Timestamp | None = None,
 ) -> np.ndarray:
     chunks: list[np.ndarray] = []
     for ticker in tickers:
@@ -148,6 +185,8 @@ def compute_train_mu(
         dates = pd.to_datetime(news.iloc[np.flatnonzero(mask)]["Date"], utc=True, errors="coerce")
         dates = dates.dt.tz_convert(None).dt.normalize()
         keep = (dates <= train_end).to_numpy()
+        if train_start is not None:
+            keep = keep & (dates >= train_start).to_numpy()
         if keep.any():
             chunks.append(vecs[keep])
     if not chunks:
@@ -169,16 +208,30 @@ def load_or_build_daily_series(
     article_fallback: str,
     lam: float,
     missing_policy: str,
+    fold_id: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    path = ticker_series_path(cache_root, model_name, ticker)
+    path = ticker_series_path(
+        cache_root=cache_root,
+        model_name=model_name,
+        ticker=ticker,
+        lam=lam,
+        missing_policy=missing_policy,
+        fold_id=fold_id,
+    )
     date_iso = pd.DatetimeIndex(pd.to_datetime(trading_dates)).tz_localize(None).strftime("%Y-%m-%d").to_numpy()
     if path.exists():
         with np.load(path, allow_pickle=True) as data:
             cached_dates = np.asarray(data["dates"]).astype(str)
+            cached_lam = float(data["lam"]) if "lam" in data else None
+            cached_policy = str(data["missing_policy"]) if "missing_policy" in data else None
+            lam_match = cached_lam is not None and np.isclose(cached_lam, float(lam), atol=1e-6)
+            policy_match = cached_policy == str(missing_policy)
             if (
                 cached_dates.shape == date_iso.shape
                 and np.array_equal(cached_dates, date_iso)
                 and data["E"].shape[-1] == mu.shape[-1]
+                and lam_match
+                and policy_match
             ):
                 return np.asarray(data["E"], dtype=np.float32), np.asarray(data["has_news"], dtype=bool)
     keys, texts, mask = extract_article_payloads(news, article_field, article_fallback)
@@ -193,5 +246,12 @@ def load_or_build_daily_series(
         trading_dates, art_dates, vecs, mu, lam, missing_policy=missing_policy
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, E=e, has_news=has_news, dates=date_iso)
+    np.savez(
+        path,
+        E=e,
+        has_news=has_news,
+        dates=date_iso,
+        lam=float(lam),
+        missing_policy=str(missing_policy),
+    )
     return e, has_news
