@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Metric-agnostic Markdown table generator for artifacts/runs/*/summary.json."""
+"""Metric-agnostic Markdown table generator for summary.json and oos_report.json."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ import argparse
 import glob
 import json
 import math
+import re
+import statistics
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 DEFAULT_RUNS_DIR = Path("artifacts/runs")
+SEED_SUFFIX_RE = re.compile(r"_s\d+$")
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,14 @@ def _format_metric_value(value: Any) -> str:
             return "Inf" if value > 0 else "-Inf"
         return f"{value:.6g}"
     return _escape_md(str(value))
+
+
+def _format_mean_std(values: list[float]) -> str:
+    if not values:
+        return "—"
+    if len(values) == 1:
+        return f"{values[0]:.6g}"
+    return f"{statistics.mean(values):.6g} ± {statistics.stdev(values):.4g}"
 
 
 def _resolve_status_label(raw_status: str, nan_detected: bool, metrics: dict[str, Any]) -> str:
@@ -82,7 +93,7 @@ def load_run_summary(path: Path) -> RunSummary:
     return RunSummary(run_id, git_sha, _resolve_status_label(raw_status, nan_detected, metrics), metrics)
 
 
-def discover_summary_paths(run_specs: list[str] | None) -> list[Path]:
+def discover_paths(specs: list[str] | None, default_filename: str = "summary.json") -> list[Path]:
     resolved: list[Path] = []
     seen: set[Path] = set()
 
@@ -92,17 +103,21 @@ def discover_summary_paths(run_specs: list[str] | None) -> list[Path]:
             seen.add(norm)
             resolved.append(candidate)
 
-    if not run_specs:
+    if not specs:
         if DEFAULT_RUNS_DIR.is_dir():
-            for path in sorted(DEFAULT_RUNS_DIR.glob("*/summary.json")):
+            for path in sorted(DEFAULT_RUNS_DIR.glob(f"*/{default_filename}")):
                 _add(path)
         return resolved
 
-    for spec in run_specs:
+    for spec in specs:
         matches = sorted(glob.glob(spec))
         for path in [Path(m) for m in matches] if matches else [Path(spec)]:
-            _add(path / "summary.json" if path.is_dir() else path)
+            _add(path / default_filename if path.is_dir() else path)
     return resolved
+
+
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 def build_markdown_table(
@@ -124,7 +139,7 @@ def build_markdown_table(
     else:
         def _sort_key(run: RunSummary) -> tuple[Any, ...]:
             val = run.metrics.get(sort_by)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            if _is_finite_number(val):
                 return (0, float(val), run.run_id)
             return (1, str(val) if val is not None else "", run.run_id)
 
@@ -146,12 +161,140 @@ def build_markdown_table(
     return "\n".join(lines)
 
 
+def build_seed_aggregated_table(
+    runs: list[RunSummary],
+    metric_keys: list[str] | None = None,
+    sort_by: str | None = None,
+) -> str:
+    if not runs:
+        return "_No run summaries found._"
+
+    grouped: dict[str, list[RunSummary]] = {}
+    for run in runs:
+        base_id = SEED_SUFFIX_RE.sub("", run.run_id)
+        grouped.setdefault(base_id, []).append(run)
+
+    columns = (
+        sorted({k for run in runs for k in run.metrics})
+        if metric_keys is None
+        else metric_keys
+    )
+
+    rows_data: list[tuple[str, int, int, dict[str, list[float]]]] = []
+    for group_id, members in grouped.items():
+        valid = [m for m in members if m.status_label == "OK"]
+        invalid_count = len(members) - len(valid)
+        metric_vals: dict[str, list[float]] = {}
+        for col in columns:
+            vals = [float(m.metrics[col]) for m in valid if col in m.metrics and _is_finite_number(m.metrics[col])]
+            if vals:
+                metric_vals[col] = vals
+        rows_data.append((group_id, len(valid), invalid_count, metric_vals))
+
+    if sort_by is None:
+        rows_data.sort(key=lambda item: item[0])
+    else:
+        rows_data.sort(
+            key=lambda item: (
+                0 if sort_by in item[3] else 1,
+                statistics.mean(item[3][sort_by]) if sort_by in item[3] else 0.0,
+                item[0],
+            )
+        )
+
+    headers = ["group_id", "n_ok", "n_invalid", *columns]
+    lines = [
+        "| " + " | ".join(_escape_md(h) for h in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for group_id, n_ok, n_invalid, metric_vals in rows_data:
+        row = [
+            _escape_md(group_id),
+            str(n_ok),
+            str(n_invalid),
+            *(_format_mean_std(metric_vals.get(col, [])) for col in columns),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def build_oos_report_table(
+    paths: list[Path],
+    metric_keys: list[str] | None = None,
+    sort_by: str | None = None,
+) -> str:
+    if not paths:
+        return "_No oos_report.json files found._"
+
+    by_model: dict[str, dict[str, list[float]]] = {}
+    model_counts: dict[str, int] = {}
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(models, dict):
+            continue
+        for model_name, metrics in models.items():
+            if not isinstance(metrics, dict):
+                continue
+            mkey = str(model_name)
+            model_counts[mkey] = model_counts.get(mkey, 0) + 1
+            bucket = by_model.setdefault(mkey, {})
+            for k, v in metrics.items():
+                if _is_finite_number(v):
+                    bucket.setdefault(str(k), []).append(float(v))
+
+    if not by_model:
+        return "_No valid model entries found in oos_report.json._"
+
+    columns = (
+        sorted({k for m in by_model.values() for k in m})
+        if metric_keys is None
+        else metric_keys
+    )
+    model_names = sorted(
+        by_model,
+        key=lambda name: (
+            (0, statistics.mean(by_model[name][sort_by]), name)
+            if sort_by and sort_by in by_model[name]
+            else (1, 0.0, name)
+        ),
+    )
+
+    headers = ["model", "n_reports", *columns]
+    lines = [
+        "| " + " | ".join(_escape_md(h) for h in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for name in model_names:
+        row = [
+            _escape_md(name),
+            str(model_counts[name]),
+            *(_format_mean_std(by_model[name].get(col, [])) for col in columns),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate a Markdown comparison table from Runpod summary.json artifacts."
+        description="Generate Markdown tables from Runpod summary.json or oos_report.json."
     )
     parser.add_argument("--runs", nargs="+", default=None, help="Summary paths, run dirs, or globs.")
-    parser.add_argument("--sort-by", default=None, help="Metric key to sort by (default: run_id).")
+    parser.add_argument(
+        "--oos-report",
+        nargs="+",
+        default=None,
+        help="One or more oos_report.json paths, run dirs, or globs (aggregates across seeds).",
+    )
+    parser.add_argument(
+        "--aggregate-seeds",
+        action="store_true",
+        help="Group summary.json runs by stripping trailing `_s<seed>` and report mean ± std.",
+    )
+    parser.add_argument("--sort-by", default=None, help="Metric key to sort by.")
     parser.add_argument("--metrics", default=None, help="Comma-separated metric keys to display.")
     args = parser.parse_args(argv)
 
@@ -160,8 +303,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.metrics is not None
         else None
     )
-    runs = [load_run_summary(p) for p in discover_summary_paths(args.runs)]
-    print(build_markdown_table(runs=runs, metric_keys=metric_keys, sort_by=args.sort_by))
+
+    if args.oos_report is not None:
+        oos_paths = discover_paths(args.oos_report, default_filename="oos_report.json")
+        print(build_oos_report_table(oos_paths, metric_keys=metric_keys, sort_by=args.sort_by))
+        return 0
+
+    runs = [load_run_summary(p) for p in discover_paths(args.runs, default_filename="summary.json")]
+    if args.aggregate_seeds:
+        print(build_seed_aggregated_table(runs, metric_keys=metric_keys, sort_by=args.sort_by))
+    else:
+        print(build_markdown_table(runs, metric_keys=metric_keys, sort_by=args.sort_by))
     return 0
 
 

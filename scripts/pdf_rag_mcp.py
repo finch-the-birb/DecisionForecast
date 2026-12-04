@@ -200,8 +200,11 @@ def list_papers() -> str:
 
 
 @mcp.tool()
-def search_papers(query: str, top_k: int = 5) -> str:
-    """Search indexed PDF chunks with SQLite FTS5 (BM25), capped at ~1500 tokens."""
+def search_papers(query: str, top_k: int = 5, filename: str | None = None) -> str:
+    """Search indexed PDF chunks with SQLite FTS5 (BM25), capped at ~1500 tokens.
+
+    Optionally restrict results to a specific paper via `filename` (exact or substring).
+    """
     db_path = _ensure_index()
     fts_query = _sanitize_fts_query(query)
     if not fts_query:
@@ -209,32 +212,55 @@ def search_papers(query: str, top_k: int = 5) -> str:
 
     limit = max(1, min(int(top_k), 15))
     with _connect(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT filename, page, content, bm25(chunks_fts) AS rank
-            FROM chunks_fts
-            WHERE chunks_fts MATCH ?
-            ORDER BY rank ASC
-            LIMIT ?
-            """,
-            (fts_query, limit),
-        ).fetchall()
+        matched_files: list[str] | None = None
+        if filename is not None and filename.strip():
+            target = filename.strip()
+            exact = conn.execute(
+                "SELECT filename FROM papers WHERE filename = ?",
+                (target,),
+            ).fetchall()
+            if exact:
+                matched_files = [str(r["filename"]) for r in exact]
+            else:
+                partial = conn.execute(
+                    "SELECT filename FROM papers WHERE lower(filename) LIKE ?",
+                    (f"%{target.lower()}%",),
+                ).fetchall()
+                if not partial:
+                    return f"No indexed paper matches filename={filename!r}. Call list_papers() first."
+                matched_files = [str(r["filename"]) for r in partial]
 
-        if not rows and " AND " in fts_query:
-            or_query = fts_query.replace(" AND ", " OR ")
-            rows = conn.execute(
-                """
+        def _run_fts(expr: str) -> list[sqlite3.Row]:
+            if matched_files is None:
+                return conn.execute(
+                    """
+                    SELECT filename, page, content, bm25(chunks_fts) AS rank
+                    FROM chunks_fts
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY rank ASC
+                    LIMIT ?
+                    """,
+                    (expr, limit),
+                ).fetchall()
+            placeholders = ",".join("?" for _ in matched_files)
+            return conn.execute(
+                f"""
                 SELECT filename, page, content, bm25(chunks_fts) AS rank
                 FROM chunks_fts
-                WHERE chunks_fts MATCH ?
+                WHERE chunks_fts MATCH ? AND filename IN ({placeholders})
                 ORDER BY rank ASC
                 LIMIT ?
                 """,
-                (or_query, limit),
+                (expr, *matched_files, limit),
             ).fetchall()
 
+        rows = _run_fts(fts_query)
+        if not rows and " AND " in fts_query:
+            rows = _run_fts(fts_query.replace(" AND ", " OR "))
+
     if not rows:
-        return f"No matches found for query: {query!r}"
+        scope = f" in {filename!r}" if filename else ""
+        return f"No matches found for query: {query!r}{scope}"
 
     sections: list[str] = []
     used_chars = 0
