@@ -20,7 +20,11 @@ from torch.utils.data import DataLoader, Dataset
 
 from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.panel_dataset import SynchronizedPanelDataset
-from src.data.selective_norm import RobustExoScaler
+from src.data.selective_norm import (
+    GJRParams,
+    RobustExoScaler,
+    fit_train_gjr_ewma_baselines,
+)
 from src.data.stage1_cache import (
     load_stage1_panel_cache,
     load_stage1_text_bag_cache,
@@ -31,6 +35,7 @@ from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 from src.evaluation.asymmetric_cqr_aci import (
     CALIBRATION_MODES,
     AsymmetricCQRACIResult,
+    ScoreScaleMode,
     calibrate_panel_asymmetric_cqr_aci,
     calibrate_panel_raw_passthrough,
     calibrate_panel_static_split_cqr,
@@ -163,6 +168,9 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     individual = bool(cfg.model.get("individual", False))
     use_instance_norm = bool(cfg.model.get("use_instance_norm", True))
     use_exo_instance_norm = bool(cfg.model.get("use_exo_instance_norm", False))
+    use_horizon_scale_head = bool(cfg.model.get("use_horizon_scale_head", False))
+    use_destat_conditioning = bool(cfg.model.get("use_destat_conditioning", False))
+    rollout_step_clip = float(cfg.model.get("rollout_step_clip", 6.0))
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -186,6 +194,9 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             decoding_mode=cast(Literal["direct", "recursive"], decoding_mode),
             text_gate_init=text_gate_init,
             use_exo_instance_norm=use_exo_instance_norm,
+            use_horizon_scale_head=use_horizon_scale_head,
+            use_destat_conditioning=use_destat_conditioning,
+            rollout_step_clip=rollout_step_clip,
         )
 
     if model_key == "dlinear_qr":
@@ -249,6 +260,9 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             quantiles=quantiles,
             text_gate_init=text_gate_init,
             use_exo_instance_norm=use_exo_instance_norm,
+            use_horizon_scale_head=use_horizon_scale_head,
+            use_destat_conditioning=use_destat_conditioning,
+            rollout_step_clip=rollout_step_clip,
         )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
@@ -357,10 +371,13 @@ def build_stage1_loss(cfg: DictConfig) -> Stage1QuantileHuberLoss:
     kind = str(loss_cfg.get("kind", "quantile_huber")).lower()
     if kind != "quantile_huber":
         raise ValueError(f"Stage 1 requires loss.kind='quantile_huber', got {kind!r}")
+    lambda_cross = float(loss_cfg.get("lambda_cross", 0.05))
+    scale_cross_by_delta_tau = bool(loss_cfg.get("scale_cross_by_delta_tau", True))
     return Stage1QuantileHuberLoss(
         quantiles=quantiles,
         delta=float(loss_cfg.get("delta", 1e-3)),
-        lambda_cross=float(loss_cfg.get("lambda_cross", 1.0)),
+        lambda_cross=lambda_cross,
+        scale_cross_by_delta_tau=scale_cross_by_delta_tau,
     )
 
 
@@ -474,6 +491,8 @@ def _unpack_panel_batch(
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
     torch.Tensor,
     torch.Tensor,
 ]:
@@ -506,6 +525,21 @@ def _unpack_panel_batch(
             f"Expected revin_sigma {(b_dates, n_assets)}, got {tuple(revin_sigma.shape)}"
         )
 
+    gjr_raw = batch.get("gjr_cum_sigma")
+    gjr_cum_sigma = gjr_raw.to(device) if isinstance(gjr_raw, torch.Tensor) else None
+    if gjr_cum_sigma is not None:
+        assert gjr_cum_sigma.shape == (b_dates, n_assets, y.size(2)), (
+            f"Expected gjr_cum_sigma {(b_dates, n_assets, y.size(2))}, "
+            f"got {tuple(gjr_cum_sigma.shape)}"
+        )
+
+    regime_raw = batch.get("regime_stats")
+    regime_stats = regime_raw.to(device) if isinstance(regime_raw, torch.Tensor) else None
+    if regime_stats is not None:
+        assert regime_stats.shape == (b_dates, n_assets, 4), (
+            f"Expected regime_stats {(b_dates, n_assets, 4)}, got {tuple(regime_stats.shape)}"
+        )
+
     tradable_raw = batch.get("is_tradable")
     if isinstance(tradable_raw, torch.Tensor):
         is_tradable = tradable_raw.to(device=device, dtype=torch.bool)
@@ -524,7 +558,17 @@ def _unpack_panel_batch(
         seq_len,
         text_bag_store=text_bag_store,
     )
-    return x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable
+    return (
+        x_endo,
+        x_exo,
+        x_text,
+        revin_mu,
+        revin_sigma,
+        gjr_cum_sigma,
+        regime_stats,
+        y,
+        is_tradable,
+    )
 
 
 def _panel_forward(
@@ -535,7 +579,19 @@ def _panel_forward(
     x_text: torch.Tensor | None,
     revin_mu: torch.Tensor | None,
     revin_sigma: torch.Tensor | None,
+    gjr_cum_sigma: torch.Tensor | None = None,
+    regime_stats: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if isinstance(model, TimeXerQR):
+        return model.forward_panel(
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=regime_stats,
+        )
     forward_panel = getattr(model, "forward_panel", None)
     if not callable(forward_panel):
         raise TypeError(f"{type(model).__name__} must implement forward_panel")
@@ -582,7 +638,17 @@ def train_stage1_epoch(
         params.extend(text_encoder.parameters())
 
     for batch in loader:
-        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+        (
+            x_endo,
+            x_exo,
+            x_text,
+            revin_mu,
+            revin_sigma,
+            gjr_cum_sigma,
+            regime_stats,
+            y,
+            is_tradable,
+        ) = _unpack_panel_batch(
             batch,
             text_encoder,
             device,
@@ -596,6 +662,8 @@ def train_stage1_epoch(
             x_text=x_text,
             revin_mu=revin_mu,
             revin_sigma=revin_sigma,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=regime_stats,
         )  # [B_dates, N, H, Q]
         assert preds.shape[:3] == y.shape, (
             f"Expected preds leading shape {tuple(y.shape)}, got {tuple(preds.shape[:3])}"
@@ -705,7 +773,17 @@ def evaluate_stage1_panel(
     n_batches = 0
 
     for batch in loader:
-        x_endo, x_exo, x_text, revin_mu, revin_sigma, y, is_tradable = _unpack_panel_batch(
+        (
+            x_endo,
+            x_exo,
+            x_text,
+            revin_mu,
+            revin_sigma,
+            gjr_cum_sigma,
+            regime_stats,
+            y,
+            is_tradable,
+        ) = _unpack_panel_batch(
             batch,
             text_encoder,
             device,
@@ -718,6 +796,8 @@ def evaluate_stage1_panel(
             x_text=x_text,
             revin_mu=revin_mu,
             revin_sigma=revin_sigma,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=regime_stats,
         )  # [B_dates, N, H, Q]
         _, step_metrics = criterion(preds, y, valid_mask=is_tradable)
 
@@ -810,16 +890,27 @@ def _calibrate_and_score_test(
     window_size: int,
     calibration_mode: str = "asymmetric_cqr_aci",
     scale_gamma_by_horizon: bool = True,
+    score_scale_mode: str = "none",
 ) -> tuple[AsymmetricCQRACIResult, dict[str, float]]:
     mode_norm = str(calibration_mode).strip().lower()
     if mode_norm not in CALIBRATION_MODES:
         raise ValueError(
             f"Unsupported calibration.mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
         )
+    scale_mode_norm = str(score_scale_mode).strip().lower()
+    if scale_mode_norm not in ("none", "spread", "sigma"):
+        raise ValueError(
+            f"Unsupported calibration.score_scale_mode {score_scale_mode!r}; "
+            "expected 'none', 'spread', or 'sigma'"
+        )
 
     y_test_np = test_tensors["targets"].numpy()
     valid_test_np = test_tensors["valid_mask"].numpy()
     test_preds_np = test_tensors["preds"].numpy()
+
+    sigma_cal_t = val2_tensors.get("sigma")
+    sigma_test_t = test_tensors.get("sigma")
+    has_sigma = sigma_cal_t is not None and sigma_test_t is not None
 
     if mode_norm == "raw":
         cal_res = calibrate_panel_raw_passthrough(
@@ -830,6 +921,10 @@ def _calibrate_and_score_test(
             test_valid_mask=valid_test_np,
         )
     elif mode_norm == "static_split_cqr":
+        eff_static_mode = cast(
+            ScoreScaleMode,
+            "spread" if (scale_mode_norm == "sigma" and not has_sigma) else scale_mode_norm,
+        )
         cal_res = calibrate_panel_static_split_cqr(
             val2_tensors["preds"].numpy(),
             val2_tensors["targets"].numpy(),
@@ -839,8 +934,20 @@ def _calibrate_and_score_test(
             alpha=alpha,
             val_valid_mask=val2_tensors["valid_mask"].numpy(),
             test_valid_mask=valid_test_np,
+            score_scale_mode=eff_static_mode,
+            scale_cal=sigma_cal_t.numpy() if (eff_static_mode == "sigma" and sigma_cal_t is not None) else None,
+            scale_test=sigma_test_t.numpy() if (eff_static_mode == "sigma" and sigma_test_t is not None) else None,
         )
     else:
+        raw_eff_mode = (
+            "spread"
+            if (mode_norm == "vol_scaled_cqr_aci" and scale_mode_norm == "none")
+            else scale_mode_norm
+        )
+        eff_aci_mode = cast(
+            ScoreScaleMode,
+            "spread" if (raw_eff_mode == "sigma" and not has_sigma) else raw_eff_mode,
+        )
         cal_res = calibrate_panel_asymmetric_cqr_aci(
             val2_tensors["preds"].numpy(),
             val2_tensors["targets"].numpy(),
@@ -853,6 +960,9 @@ def _calibrate_and_score_test(
             valid_cal=val2_tensors["valid_mask"].numpy(),
             valid_test=valid_test_np,
             scale_gamma_by_horizon=bool(scale_gamma_by_horizon),
+            score_scale_mode=eff_aci_mode,
+            scale_cal=sigma_cal_t.numpy() if (eff_aci_mode == "sigma" and sigma_cal_t is not None) else None,
+            scale_test=sigma_test_t.numpy() if (eff_aci_mode == "sigma" and sigma_test_t is not None) else None,
         )
     assert cal_res.quantiles_cal is not None
     cal_scores = evaluate_stage1_scores(
@@ -1034,9 +1144,10 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     raw_exo_clip = cfg.data.get("exo_clip", 10.0)
     exo_clip = None if raw_exo_clip is None else float(raw_exo_clip)
     revin_vol_mode = str(cfg.data.get("revin_vol_mode", "window_std")).strip().lower()
-    if revin_vol_mode not in ("window_std", "ewma"):
+    if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma"):
         raise ValueError(
-            f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; expected 'window_std' or 'ewma'"
+            f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; "
+            "expected 'window_std', 'ewma', or 'gjr_ewma'"
         )
     revin_ewma_span = int(cfg.data.get("revin_ewma_span", 20))
     zero_drift_denorm = bool(cfg.data.get("zero_drift_denorm", False))
@@ -1050,6 +1161,18 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
         .fit(exo_raw_panel, exo_names, train_mask)
         .transform(exo_raw_panel)
     )
+    default_gjr = GJRParams(
+        alpha_arch=float(cfg.data.get("gjr_alpha", 0.05)),
+        gamma_lev=float(cfg.data.get("gjr_gamma", 0.08)),
+        beta_garch=float(cfg.data.get("gjr_beta", 0.90)),
+    )
+    sigma_train_per_ticker, gjr_params = fit_train_gjr_ewma_baselines(
+        endo_panel,
+        is_tradable_panel,
+        train_mask,
+        fit_gjr_params=bool(cfg.data.get("fit_gjr_params", True)),
+        default_params=default_gjr,
+    )
 
     datasets = [
         SynchronizedPanelDataset(
@@ -1062,9 +1185,11 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             sample_indices=split_idx,
             lookback=lookback,
             horizon=horizon,
-            revin_vol_mode=cast(Literal["window_std", "ewma"], revin_vol_mode),
+            revin_vol_mode=cast(Literal["window_std", "ewma", "gjr_ewma"], revin_vol_mode),
             revin_ewma_span=revin_ewma_span,
             zero_drift_denorm=zero_drift_denorm,
+            sigma_train_per_ticker=sigma_train_per_ticker,
+            gjr_params=gjr_params,
             bag_embs_panel=bag_embs_panel,
             bag_mask_panel=bag_mask_panel,
             msg_count_panel=msg_count_panel,
@@ -1269,6 +1394,12 @@ def run_stage1_training(
             raise ValueError(
                 f"Unsupported train.calibration.mode {cal_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
             )
+        score_scale_mode_raw = str(cal_cfg.get("score_scale_mode", "none")).strip().lower()
+        if score_scale_mode_raw not in ("none", "spread", "sigma"):
+            raise ValueError(
+                f"Unsupported train.calibration.score_scale_mode {score_scale_mode_raw!r}; "
+                "expected 'none', 'spread', or 'sigma'"
+            )
         alpha = float(cal_cfg.get("alpha", 0.10))
         gamma = float(cal_cfg.get("gamma", 0.005))
         window_size = int(cal_cfg.get("window_size", 250))
@@ -1425,6 +1556,7 @@ def run_stage1_training(
                 window_size=window_size,
                 calibration_mode=cal_mode,
                 scale_gamma_by_horizon=scale_gamma_by_horizon,
+                score_scale_mode=score_scale_mode_raw,
             )
 
             torch.save(_build_prediction_payload(val2_tensors), out_dir / "val2_predictions.pt")
@@ -1482,6 +1614,7 @@ def run_stage1_training(
                 "model": str(cfg.model.name),
                 "variant": str(cfg.model.get("variant", cfg.model.name)),
                 "calibration_mode": cal_mode,
+                "calibration_score_scale_mode": score_scale_mode_raw,
                 "horizon": int(cfg.data.horizon),
                 "seed": int(cfg.train.seed),
                 "val_metric": val_metric_name,

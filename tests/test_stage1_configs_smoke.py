@@ -85,8 +85,11 @@ def test_stage1_hydra_composition() -> None:
     assert list(cfg.model.quantiles) == pytest.approx(EXPECTED_QUANTILES)
     assert cfg.model.loss.kind == "quantile_huber"
     assert cfg.model.loss.delta == pytest.approx(0.001)
-    assert cfg.model.loss.lambda_cross == pytest.approx(1.0)
+    assert cfg.model.loss.lambda_cross == pytest.approx(0.05)
+    assert cfg.model.loss.scale_cross_by_delta_tau is True
     assert cfg.model.chernozhukov_sort_eval_only is True
+    assert cfg.model.use_horizon_scale_head is True
+    assert cfg.model.use_destat_conditioning is True
 
     resolved_exp = OmegaConf.to_container(cfg.experiment, resolve=True)
     assert resolved_exp["name"] == "timexer_qr_T96_H10_s42"

@@ -35,6 +35,7 @@ quantiles:
 loss:
   kind: quantile_huber
   delta: 0.001
-  lambda_cross: 1.0
+  lambda_cross: 0.05
+  scale_cross_by_delta_tau: true
 
 chernozhukov_sort_eval_only: true
