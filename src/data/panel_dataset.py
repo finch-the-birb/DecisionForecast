@@ -12,9 +12,12 @@ from torch.utils.data import Dataset
 
 from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.selective_norm import (
+    HAR_FEATURE_DIM,
+    FrozenGJRAnchorPanel,
     GJRParams,
     build_regime_stats,
     compute_gjr_ewma_window_stats,
+    compute_har_range_vol_panel,
     normalize_endo_with_sigma,
     selective_revin_stage1,
 )
@@ -47,11 +50,13 @@ class SynchronizedPanelDataset(Dataset):
         horizon: int = 10,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
-        revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = "window_std",
+        revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"] = "window_std",
         revin_ewma_span: int = 20,
         zero_drift_denorm: bool = False,
         sigma_train_per_ticker: Sequence[float] | np.ndarray | None = None,
         gjr_params: GJRParams | None = None,
+        anchor_panel: FrozenGJRAnchorPanel | None = None,
+        har_features_panel: np.ndarray | None = None,
         bag_embs_panel: np.ndarray | None = None,
         bag_mask_panel: np.ndarray | None = None,
         msg_count_panel: np.ndarray | None = None,
@@ -65,13 +70,16 @@ class SynchronizedPanelDataset(Dataset):
         self.horizon = int(horizon)
         self.endo_ret_idx = int(endo_ret_idx)
         self.std_floor = float(std_floor)
-        if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma"):
+        if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"):
             raise ValueError(
-                f"revin_vol_mode must be 'window_std', 'ewma', or 'gjr_ewma', got {revin_vol_mode!r}"
+                "revin_vol_mode must be 'window_std', 'ewma', 'gjr_ewma', or 'gjr_garch_frozen', "
+                f"got {revin_vol_mode!r}"
             )
         if int(revin_ewma_span) < 1:
             raise ValueError(f"revin_ewma_span must be >= 1, got {revin_ewma_span}")
-        self.revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = revin_vol_mode
+        self.revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"] = (
+            revin_vol_mode
+        )
         self.revin_ewma_span = int(revin_ewma_span)
         self.zero_drift_denorm = bool(zero_drift_denorm)
 
@@ -151,6 +159,87 @@ class SynchronizedPanelDataset(Dataset):
                     f"[{self.lookback}, {n_dates - self.horizon}]"
                 )
         self.sample_indices = idx_arr
+
+        if anchor_panel is not None:
+            if not isinstance(anchor_panel, FrozenGJRAnchorPanel):
+                raise TypeError(
+                    f"anchor_panel must be FrozenGJRAnchorPanel or None, got {type(anchor_panel)}"
+                )
+            if anchor_panel.anchor_mu.shape != (n_dates, n_tickers, self.horizon):
+                raise ValueError(
+                    f"anchor_panel.anchor_mu must have shape ({n_dates}, {n_tickers}, {self.horizon}), "
+                    f"got {anchor_panel.anchor_mu.shape}"
+                )
+            if anchor_panel.anchor_sigma.shape != (n_dates, n_tickers, self.horizon):
+                raise ValueError(
+                    f"anchor_panel.anchor_sigma must have shape ({n_dates}, {n_tickers}, {self.horizon}), "
+                    f"got {anchor_panel.anchor_sigma.shape}"
+                )
+            if anchor_panel.anchor_gjr_sigma.shape != (n_dates, n_tickers, self.horizon):
+                raise ValueError(
+                    f"anchor_panel.anchor_gjr_sigma must have shape ({n_dates}, {n_tickers}, {self.horizon}), "
+                    f"got {anchor_panel.anchor_gjr_sigma.shape}"
+                )
+            if anchor_panel.anchor_u_init.shape != (n_tickers,):
+                raise ValueError(
+                    f"anchor_panel.anchor_u_init must have shape ({n_tickers},), "
+                    f"got {anchor_panel.anchor_u_init.shape}"
+                )
+            if anchor_panel.anchor_v_init.shape != (n_tickers,):
+                raise ValueError(
+                    f"anchor_panel.anchor_v_init must have shape ({n_tickers},), "
+                    f"got {anchor_panel.anchor_v_init.shape}"
+                )
+            if anchor_panel.sigma_train_per_ticker.shape != (n_tickers,):
+                raise ValueError(
+                    f"anchor_panel.sigma_train_per_ticker must have shape ({n_tickers},), "
+                    f"got {anchor_panel.sigma_train_per_ticker.shape}"
+                )
+        self.anchor_panel: FrozenGJRAnchorPanel | None = anchor_panel
+
+        if har_features_panel is not None:
+            har_arr = np.ascontiguousarray(har_features_panel, dtype=np.float32)
+            if har_arr.shape != (n_dates, n_tickers, HAR_FEATURE_DIM):
+                raise ValueError(
+                    f"har_features_panel must have shape ({n_dates}, {n_tickers}, {HAR_FEATURE_DIM}), "
+                    f"got {har_arr.shape}"
+                )
+            if not np.isfinite(har_arr).all():
+                har_arr = np.nan_to_num(har_arr, nan=0.0, posinf=0.0, neginf=0.0)
+            self.har_features_panel = har_arr
+        else:
+            if self.sigma_train_per_ticker is not None:
+                sigma_for_har = self.sigma_train_per_ticker
+            elif self.anchor_panel is not None:
+                sigma_for_har = self.anchor_panel.sigma_train_per_ticker
+            else:
+                floor_har = max(self.std_floor, 1e-4)
+                prefix_ret = np.asarray(
+                    self.endo_panel[: self.lookback, :, self.endo_ret_idx], dtype=np.float64
+                )
+                prefix_tradable = self.is_tradable_panel[: self.lookback]
+                raw_stds = np.full(n_tickers, np.nan, dtype=np.float64)
+                valid_stds: list[float] = []
+                for k in range(n_tickers):
+                    vk = prefix_tradable[:, k] & np.isfinite(prefix_ret[:, k])
+                    if int(vk.sum()) >= 2:
+                        s_k = float(np.std(prefix_ret[vk, k], ddof=0))
+                        if np.isfinite(s_k):
+                            raw_stds[k] = s_k
+                            if s_k > 0.0:
+                                valid_stds.append(s_k)
+                fb_std = float(np.median(valid_stds)) if valid_stds else 0.015
+                sigma_for_har = np.maximum(
+                    np.where(np.isfinite(raw_stds), raw_stds, fb_std),
+                    floor_har,
+                ).astype(np.float64)
+            self.har_features_panel = compute_har_range_vol_panel(
+                self.endo_panel,
+                self.is_tradable_panel,
+                sigma_for_har,
+                std_floor=self.std_floor,
+                endo_ret_idx=self.endo_ret_idx,
+            )
 
         if text_bag_mode not in ("dense", "indexed"):
             raise ValueError(
@@ -255,7 +344,76 @@ class SynchronizedPanelDataset(Dataset):
                 if self.sigma_train_per_ticker is not None
                 else None
             )
-            if self.revin_vol_mode == "gjr_ewma":
+            vol_mode = self.revin_vol_mode
+            if vol_mode == "gjr_garch_frozen" and self.anchor_panel is not None:
+                sigma = max(
+                    float(self.anchor_panel.anchor_gjr_sigma[t_origin, k, 0]),
+                    self.std_floor,
+                )
+                sigma_prev = (
+                    max(
+                        float(self.anchor_panel.anchor_gjr_sigma[t_origin - 1, k, 0]),
+                        self.std_floor,
+                    )
+                    if t_origin > 0
+                    else sigma
+                )
+                gjr_cum = np.maximum(
+                    np.asarray(self.anchor_panel.anchor_gjr_sigma[t_origin, k], dtype=np.float32),
+                    np.float32(self.std_floor),
+                )
+                sigma_train_ref = (
+                    sigma_train_k
+                    if sigma_train_k is not None
+                    else max(
+                        float(self.anchor_panel.sigma_train_per_ticker[k]),
+                        self.std_floor,
+                    )
+                )
+                reg_stats = build_regime_stats(
+                    sigma_t=sigma,
+                    sigma_prev=sigma_prev,
+                    sigma_train=sigma_train_ref,
+                    last_ret=float(raw_endo[-1, self.endo_ret_idx]),
+                )
+                endo_norm, mu = normalize_endo_with_sigma(
+                    raw_endo,
+                    endo_ret_idx=self.endo_ret_idx,
+                    sigma=sigma,
+                    zero_drift_denorm=self.zero_drift_denorm,
+                )
+                exo_pass = np.array(raw_exo, dtype=np.float32, copy=True)
+            elif vol_mode in ("window_std", "ewma"):
+                revin_mode: Literal["window_std", "ewma"] = vol_mode
+                endo_norm, exo_pass, mu, sigma = selective_revin_stage1(
+                    raw_endo,
+                    raw_exo,
+                    endo_ret_idx=self.endo_ret_idx,
+                    std_floor=self.std_floor,
+                    vol_mode=revin_mode,
+                    ewma_span=self.revin_ewma_span,
+                    zero_drift_denorm=self.zero_drift_denorm,
+                )
+                if raw_endo.shape[0] == 1:
+                    sigma_prev = sigma
+                else:
+                    _, _, _, sigma_prev = selective_revin_stage1(
+                        raw_endo[:-1],
+                        raw_exo[:-1],
+                        endo_ret_idx=self.endo_ret_idx,
+                        std_floor=self.std_floor,
+                        vol_mode=revin_mode,
+                        ewma_span=self.revin_ewma_span,
+                        zero_drift_denorm=self.zero_drift_denorm,
+                    )
+                gjr_cum = (sigma * h_sqrt).astype(np.float32)
+                reg_stats = build_regime_stats(
+                    sigma_t=sigma,
+                    sigma_prev=sigma_prev,
+                    sigma_train=sigma_train_k if sigma_train_k is not None else sigma,
+                    last_ret=float(raw_endo[-1, self.endo_ret_idx]),
+                )
+            else:
                 ret_k = np.asarray(raw_endo[:, self.endo_ret_idx], dtype=np.float64)
                 sigma, _, gjr_cum, reg_stats = compute_gjr_ewma_window_stats(
                     ret_k,
@@ -271,35 +429,6 @@ class SynchronizedPanelDataset(Dataset):
                     zero_drift_denorm=self.zero_drift_denorm,
                 )
                 exo_pass = np.array(raw_exo, dtype=np.float32, copy=True)
-            else:
-                endo_norm, exo_pass, mu, sigma = selective_revin_stage1(
-                    raw_endo,
-                    raw_exo,
-                    endo_ret_idx=self.endo_ret_idx,
-                    std_floor=self.std_floor,
-                    vol_mode=self.revin_vol_mode,
-                    ewma_span=self.revin_ewma_span,
-                    zero_drift_denorm=self.zero_drift_denorm,
-                )
-                if raw_endo.shape[0] == 1:
-                    sigma_prev = sigma
-                else:
-                    _, _, _, sigma_prev = selective_revin_stage1(
-                        raw_endo[:-1],
-                        raw_exo[:-1],
-                        endo_ret_idx=self.endo_ret_idx,
-                        std_floor=self.std_floor,
-                        vol_mode=self.revin_vol_mode,
-                        ewma_span=self.revin_ewma_span,
-                        zero_drift_denorm=self.zero_drift_denorm,
-                    )
-                gjr_cum = (sigma * h_sqrt).astype(np.float32)
-                reg_stats = build_regime_stats(
-                    sigma_t=sigma,
-                    sigma_prev=sigma_prev,
-                    sigma_train=sigma_train_k if sigma_train_k is not None else sigma,
-                    last_ret=float(raw_endo[-1, self.endo_ret_idx]),
-                )
 
             x_endo_out[k] = endo_norm
             x_exo_out[k] = exo_pass
@@ -322,6 +451,27 @@ class SynchronizedPanelDataset(Dataset):
         assert regime_stats_out.shape == (n_tickers, 4)
         assert tradable.shape == (n_tickers,)
 
+        har_out = np.ascontiguousarray(self.har_features_panel[t_origin], dtype=np.float32)
+        if self.anchor_panel is not None:
+            anchor_mu_out = np.ascontiguousarray(
+                self.anchor_panel.anchor_mu[t_origin], dtype=np.float32
+            )
+            anchor_sigma_out = np.ascontiguousarray(
+                self.anchor_panel.anchor_sigma[t_origin], dtype=np.float32
+            )
+            anchor_gjr_sigma_out = np.ascontiguousarray(
+                self.anchor_panel.anchor_gjr_sigma[t_origin], dtype=np.float32
+            )
+            anchor_u_out = np.ascontiguousarray(self.anchor_panel.anchor_u_init, dtype=np.float32)
+            anchor_v_out = np.ascontiguousarray(self.anchor_panel.anchor_v_init, dtype=np.float32)
+        else:
+            h_steps = np.arange(1, self.horizon + 1, dtype=np.float32)[None, :]
+            anchor_mu_out = np.ascontiguousarray(mu_out[:, None] * h_steps, dtype=np.float32)
+            anchor_sigma_out = np.ascontiguousarray(gjr_cum_out, dtype=np.float32)
+            anchor_gjr_sigma_out = np.ascontiguousarray(gjr_cum_out, dtype=np.float32)
+            anchor_u_out = np.zeros(n_tickers, dtype=np.float32)
+            anchor_v_out = np.zeros(n_tickers, dtype=np.float32)
+
         out: dict[str, torch.Tensor] = {
             "x_endo": torch.from_numpy(x_endo_out),
             "x_exo": torch.from_numpy(x_exo_out),
@@ -330,6 +480,12 @@ class SynchronizedPanelDataset(Dataset):
             "revin_sigma": torch.from_numpy(sigma_out),
             "gjr_cum_sigma": torch.from_numpy(gjr_cum_out),
             "regime_stats": torch.from_numpy(regime_stats_out),
+            "har_features": torch.from_numpy(har_out),
+            "anchor_mu": torch.from_numpy(anchor_mu_out),
+            "anchor_sigma": torch.from_numpy(anchor_sigma_out),
+            "anchor_gjr_sigma": torch.from_numpy(anchor_gjr_sigma_out),
+            "anchor_u_init": torch.from_numpy(anchor_u_out),
+            "anchor_v_init": torch.from_numpy(anchor_v_out),
             "is_tradable": torch.from_numpy(tradable),
             "date_idx": torch.tensor(end_idx, dtype=torch.int64),
         }
