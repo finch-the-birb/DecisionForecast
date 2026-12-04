@@ -29,6 +29,7 @@ calibration:
   gamma: 0.005
   window_size: 250
   scale_gamma_by_horizon: true
+  score_scale_mode: spread
 
 mlflow:
   enabled: true

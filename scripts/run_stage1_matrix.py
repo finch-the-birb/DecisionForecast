@@ -231,6 +231,53 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Axis 4 C1: Static Split-CQR fitted once on Val-2 (Cal-1)",
     ),
+    # Sprint 4.7 — M1 unimodal regime/scale/calibration ablations
+    Stage1ModelSpec(
+        name="timexer_m1_no_scalehead",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M1",
+            "model.use_horizon_scale_head=false",
+        ),
+        description="Sprint 4.7 ablation: M1 without HorizonScaleHead",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_no_destat",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M1",
+            "model.use_destat_conditioning=false",
+        ),
+        description="Sprint 4.7 ablation: M1 without DeStationaryConditioning",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_ewma20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M1",
+            "data.revin_vol_mode=ewma",
+            "model.use_horizon_scale_head=false",
+            "model.use_destat_conditioning=false",
+        ),
+        description="Sprint 4.7 ablation: M1 with legacy EWMA-20 RevIN and no regime heads",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_unscaled_cqr",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr",
+            "model.mode=M1",
+            "train.calibration.score_scale_mode=none",
+        ),
+        description="Sprint 4.7 ablation: M1 with unscaled CQR+ACI conformity scores",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
