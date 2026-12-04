@@ -6,7 +6,7 @@ horizon: 10
 d_endo: 3
 d_exo: 19
 kernel_size: 25
-individual: false
+individual: true
 
 quantiles:
   - 0.005

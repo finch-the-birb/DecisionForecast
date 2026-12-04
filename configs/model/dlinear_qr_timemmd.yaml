@@ -7,6 +7,7 @@ d_endo: 3
 d_exo: 19
 d_text: 17
 kernel_size: 25
+# Note: `individual` is intentionally omitted here so Hydra `+model.individual=true` append overrides remain valid.
 fusion_hidden_dim: 64
 fusion_dropout: 0.2
 
