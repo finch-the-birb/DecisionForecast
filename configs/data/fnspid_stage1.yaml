@@ -21,7 +21,7 @@ target_mode: log_return
 selective_revin: true
 basis: four_group_orthogonal_plus_macro
 exo_clip: 10.0
-revin_vol_mode: gjr_ewma
+revin_vol_mode: gjr_garch_frozen
 revin_ewma_span: 20
 fit_gjr_params: true
 gjr_alpha: 0.05

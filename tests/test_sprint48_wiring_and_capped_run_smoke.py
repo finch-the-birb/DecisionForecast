@@ -123,7 +123,7 @@ def test_sprint48_configs_and_matrix_specs_compose(tmp_path: Path) -> None:
     assert str(cfg.train.calibration.score_scale_mode) == "none"
     assert bool(cfg.data.use_frozen_gjr_anchor) is True
     assert float(cfg.data.anchor_htqf_a) == pytest.approx(4.0)
-    assert str(cfg.data.revin_vol_mode) == "gjr_ewma"
+    assert str(cfg.data.revin_vol_mode) == "gjr_garch_frozen"
 
     assert str(cfg.model.name) == "timexer_qr_htqf"
     assert str(cfg.model.variant) == "timexer_qr"

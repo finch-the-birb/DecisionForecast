@@ -105,7 +105,13 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
     raw_variant_obj = cfg.model.get("variant")
     raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
 
-    if raw_name in ("timexer_qr", "timexer_qr_m2", "timexer_qr_d1", "timexer_qr_htqf") or raw_variant in (
+    if raw_name in (
+        "timexer_qr",
+        "timexer_qr_m2",
+        "timexer_qr_d1",
+        "timexer_qr_htqf",
+        "timexer_qr_iqf",
+    ) or raw_variant in (
         "timexer_qr",
         "m0",
         "m1",
@@ -176,18 +182,19 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
         )
     text_gate_init = float(cfg.model.get("text_gate_init", 0.0))
-    individual = bool(cfg.model.get("individual", False))
-    use_instance_norm = bool(cfg.model.get("use_instance_norm", True))
+    individual = bool(cfg.model.get("individual", True))
+    use_instance_norm = bool(cfg.model.get("use_instance_norm", False))
     use_exo_instance_norm = bool(cfg.model.get("use_exo_instance_norm", False))
     use_horizon_scale_head = bool(cfg.model.get("use_horizon_scale_head", False))
     use_destat_conditioning = bool(cfg.model.get("use_destat_conditioning", False))
     rollout_step_clip = float(cfg.model.get("rollout_step_clip", 6.0))
     head_type_raw = str(cfg.model.get("head_type", "linear")).strip().lower()
-    if head_type_raw not in ("linear", "htqf_residual"):
+    if head_type_raw not in ("linear", "htqf_residual", "iqf_resmoe"):
         raise ValueError(
-            f"Unsupported head_type {head_type_raw!r}; expected 'linear' or 'htqf_residual'"
+            f"Unsupported head_type {head_type_raw!r}; "
+            "expected 'linear', 'htqf_residual', or 'iqf_resmoe'"
         )
-    head_type = cast(Literal["linear", "htqf_residual"], head_type_raw)
+    head_type = cast(Literal["linear", "htqf_residual", "iqf_resmoe"], head_type_raw)
     htqf_a = float(cfg.model.get("htqf_a", 4.0))
     htqf_hidden = int(cfg.model.get("htqf_hidden", 32))
     htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
@@ -197,6 +204,27 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     d_har = int(cfg.model.get("d_har", 16))
     use_cross_sectional_attn = bool(cfg.model.get("use_cross_sectional_attn", False))
     cs_max_attn_k = float(cfg.model.get("cs_max_attn_k", 0.1))
+    cs_use_asset_embeddings = bool(cfg.model.get("cs_use_asset_embeddings", False))
+    cs_max_assets = int(cfg.model.get("cs_max_assets", 128))
+    exo_embed_mode_raw = str(cfg.model.get("exo_embed_mode", "linear")).strip().lower()
+    if exo_embed_mode_raw not in ("linear", "tide_gate"):
+        raise ValueError(
+            f"Unsupported exo_embed_mode {exo_embed_mode_raw!r}; expected 'linear' or 'tide_gate'"
+        )
+    exo_embed_mode = cast(Literal["linear", "tide_gate"], exo_embed_mode_raw)
+    use_market_gate = bool(cfg.model.get("use_market_gate", True))
+    tide_rank = int(cfg.model.get("tide_rank", 8))
+    macro_exo_dim = int(cfg.model.get("macro_exo_dim", 7))
+    market_gate_temp = float(cfg.model.get("market_gate_temp", 1.0))
+    n_experts = int(cfg.model.get("n_experts", cfg.model.get("iqf_n_experts", 4)))
+    iqf_hidden = int(cfg.model.get("iqf_hidden", 32))
+    router_hidden = int(cfg.model.get("router_hidden", cfg.model.get("iqf_router_hidden", 32)))
+    max_delta_med = float(
+        cfg.model.get("max_delta_med", cfg.model.get("iqf_max_delta_med", 0.5))
+    )
+    max_log_inc = float(cfg.model.get("max_log_inc", cfg.model.get("iqf_max_log_inc", 0.6)))
+    alpha_res = float(cfg.model.get("alpha_res", cfg.model.get("iqf_alpha_res", 0.01)))
+    lambda_lb = float(cfg.model.get("lambda_lb", cfg.model.get("iqf_lambda_lb", 0.05)))
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -233,6 +261,20 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             d_har=d_har,
             use_cross_sectional_attn=use_cross_sectional_attn,
             cs_max_attn_k=cs_max_attn_k,
+            cs_use_asset_embeddings=cs_use_asset_embeddings,
+            cs_max_assets=cs_max_assets,
+            exo_embed_mode=exo_embed_mode,
+            use_market_gate=use_market_gate,
+            tide_rank=tide_rank,
+            macro_exo_dim=macro_exo_dim,
+            market_gate_temp=market_gate_temp,
+            n_experts=n_experts,
+            iqf_hidden=iqf_hidden,
+            router_hidden=router_hidden,
+            max_delta_med=max_delta_med,
+            max_log_inc=max_log_inc,
+            alpha_res=alpha_res,
+            lambda_lb=lambda_lb,
         )
 
     if model_key == "dlinear_qr":
@@ -542,7 +584,9 @@ class _PanelBatch:
     har_features: torch.Tensor | None
     anchor_mu: torch.Tensor | None
     anchor_sigma: torch.Tensor | None
+    anchor_gjr_mu: torch.Tensor | None
     anchor_gjr_sigma: torch.Tensor | None
+    anchor_z_q: torch.Tensor | None
     anchor_u_init: torch.Tensor | None
     anchor_v_init: torch.Tensor | None
     y: torch.Tensor
@@ -613,12 +657,15 @@ def _unpack_panel_batch(
 
     anchor_mu = _optional_tensor(batch, "anchor_mu", device)
     anchor_sigma = _optional_tensor(batch, "anchor_sigma", device)
+    anchor_gjr_mu = _optional_tensor(batch, "anchor_gjr_mu", device)
     anchor_gjr_sigma = _optional_tensor(batch, "anchor_gjr_sigma", device)
+    anchor_z_q = _optional_tensor(batch, "anchor_z_q", device)
     anchor_u_init = _optional_tensor(batch, "anchor_u_init", device)
     anchor_v_init = _optional_tensor(batch, "anchor_v_init", device)
     for name, tensor in (
         ("anchor_mu", anchor_mu),
         ("anchor_sigma", anchor_sigma),
+        ("anchor_gjr_mu", anchor_gjr_mu),
         ("anchor_u_init", anchor_u_init),
         ("anchor_v_init", anchor_v_init),
     ):
@@ -630,6 +677,10 @@ def _unpack_panel_batch(
         assert anchor_gjr_sigma.shape == (b_dates, n_assets, horizon), (
             f"Expected anchor_gjr_sigma {(b_dates, n_assets, horizon)}, "
             f"got {tuple(anchor_gjr_sigma.shape)}"
+        )
+    if anchor_z_q is not None and anchor_z_q.ndim >= 3:
+        assert anchor_z_q.shape[:2] == (b_dates, n_assets), (
+            f"Expected anchor_z_q leading shape {(b_dates, n_assets)}, got {tuple(anchor_z_q.shape)}"
         )
 
     tradable_raw = batch.get("is_tradable")
@@ -661,7 +712,9 @@ def _unpack_panel_batch(
         har_features=har_features,
         anchor_mu=anchor_mu,
         anchor_sigma=anchor_sigma,
+        anchor_gjr_mu=anchor_gjr_mu,
         anchor_gjr_sigma=anchor_gjr_sigma,
+        anchor_z_q=anchor_z_q,
         anchor_u_init=anchor_u_init,
         anchor_v_init=anchor_v_init,
         y=y,
@@ -687,6 +740,8 @@ def _panel_forward(
             anchor_sigma=batch.anchor_sigma,
             anchor_u_init=batch.anchor_u_init,
             anchor_v_init=batch.anchor_v_init,
+            anchor_gjr_mu=batch.anchor_gjr_mu,
+            anchor_z_q=batch.anchor_z_q,
             is_tradable=batch.is_tradable,
         )
     forward_panel = getattr(model, "forward_panel", None)
@@ -728,6 +783,8 @@ def train_stage1_epoch(
     sum_huber = 0.0
     sum_cross = 0.0
     sum_cross_rate = 0.0
+    sum_aux_res = 0.0
+    sum_aux_lb = 0.0
     n_batches = 0
 
     params: list[torch.nn.Parameter] = list(model.parameters())
@@ -758,18 +815,32 @@ def train_stage1_epoch(
             valid_mask=unpacked.is_tradable,
             scale_sigma=scale_sigma,
         )
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"Non-finite training loss encountered: {loss.item()}")
+        if isinstance(model, TimeXerQR):
+            aux_loss, aux_metrics = model.compute_aux_loss(valid_mask=unpacked.is_tradable)
+            total_loss = loss + aux_loss
+            step_aux_total = float(aux_metrics["l_aux_total"])
+            step_aux_res = float(aux_metrics["l_aux_res"])
+            step_aux_lb = float(aux_metrics["l_aux_lb"])
+        else:
+            total_loss = loss
+            step_aux_total = 0.0
+            step_aux_res = 0.0
+            step_aux_lb = 0.0
 
-        loss.backward()
+        if not torch.isfinite(total_loss):
+            raise FloatingPointError(f"Non-finite training loss encountered: {total_loss.item()}")
+
+        total_loss.backward()
         if grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(params, float(grad_clip))
         optimizer.step()
 
-        sum_total += step_metrics["l_total"]
+        sum_total += float(step_metrics["l_total"]) + step_aux_total
         sum_huber += step_metrics["l_huber"]
         sum_cross += step_metrics["l_cross"]
         sum_cross_rate += step_metrics["crossing_rate"]
+        sum_aux_res += step_aux_res
+        sum_aux_lb += step_aux_lb
         n_batches += 1
 
     denom = max(n_batches, 1)
@@ -779,6 +850,8 @@ def train_stage1_epoch(
         "l_huber": sum_huber / denom,
         "l_cross": sum_cross / denom,
         "crossing_rate": sum_cross_rate / denom,
+        "l_aux_res": sum_aux_res / denom,
+        "l_aux_lb": sum_aux_lb / denom,
     }
 
 
@@ -1257,12 +1330,12 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
         default_params=default_gjr,
     )
 
+    quantiles = _resolve_quantiles(cfg)
     use_frozen_gjr_anchor = bool(cfg.data.get("use_frozen_gjr_anchor", False)) or (
         revin_vol_mode == "gjr_garch_frozen"
     )
     anchor_panel: FrozenGJRAnchorPanel | None = None
     if use_frozen_gjr_anchor:
-        quantiles = _resolve_quantiles(cfg)
         anchor_htqf_a = float(cfg.data.get("anchor_htqf_a", 4.0))
         anchor_panel = precompute_frozen_gjr_anchor_panel(
             endo_panel,
@@ -1292,6 +1365,7 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             sample_indices=split_idx,
             lookback=lookback,
             horizon=horizon,
+            quantiles=quantiles,
             revin_vol_mode=cast(
                 Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"], revin_vol_mode
             ),
@@ -1383,27 +1457,67 @@ def _build_stage1_optimizer(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
 ) -> tuple[torch.optim.AdamW, int]:
-    """Build AdamW with separate param groups for backbone vs text_encoder."""
+    """Build AdamW with decoupled param groups for backbone, residual head/router, and text_encoder."""
     base_lr = float(cfg.train.lr)
     base_wd = float(cfg.train.weight_decay)
+    head_lr_mult = float(cfg.train.get("head_lr_mult", 0.15))
     text_lr_mult = float(cfg.train.get("text_lr_mult", 0.5))
     text_wd = float(cfg.train.get("text_weight_decay", 0.01))
 
-    backbone_params = [p for p in model.parameters() if p.requires_grad]
-    param_groups: list[dict[str, Any]] = [
-        {"params": backbone_params, "lr": base_lr, "weight_decay": base_wd}
-    ]
-    if text_encoder is not None:
-        text_params = [p for p in text_encoder.parameters() if p.requires_grad]
-        if text_params:
+    head_param_ids: set[int] = set()
+    if isinstance(model, TimeXerQR) and model.head_type in ("iqf_resmoe", "htqf_residual"):
+        for submod in (model.iqf_head, model.htqf_head, model.enc_pool_proj):
+            if submod is not None:
+                for p in submod.parameters():
+                    if p.requires_grad:
+                        head_param_ids.add(id(p))
+
+    model_trainable = [p for p in model.parameters() if p.requires_grad]
+    param_groups: list[dict[str, Any]] = []
+    if head_param_ids and head_lr_mult != 1.0:
+        backbone_params = [p for p in model_trainable if id(p) not in head_param_ids]
+        head_params = [p for p in model_trainable if id(p) in head_param_ids]
+        if backbone_params:
+            param_groups.append(
+                {"params": backbone_params, "lr": base_lr, "weight_decay": base_wd}
+            )
+        if head_params:
             param_groups.append(
                 {
-                    "params": text_params,
+                    "params": head_params,
+                    "lr": base_lr * head_lr_mult,
+                    "weight_decay": base_wd,
+                }
+            )
+    else:
+        param_groups.append(
+            {"params": model_trainable, "lr": base_lr, "weight_decay": base_wd}
+        )
+
+    text_trainable: list[torch.nn.Parameter] = []
+    if text_encoder is not None:
+        text_trainable = [p for p in text_encoder.parameters() if p.requires_grad]
+        if text_trainable:
+            param_groups.append(
+                {
+                    "params": text_trainable,
                     "lr": base_lr * text_lr_mult,
                     "weight_decay": text_wd,
                 }
             )
+
+    seen_ids: set[int] = set()
+    for group in param_groups:
+        for p in group["params"]:
+            assert id(p) not in seen_ids, "Duplicate parameter in optimizer param_groups"
+            seen_ids.add(id(p))
+    expected_total = sum(p.numel() for p in model_trainable) + sum(
+        p.numel() for p in text_trainable
+    )
     n_params = sum(p.numel() for group in param_groups for p in group["params"])
+    assert n_params == expected_total, (
+        f"Optimizer n_params={n_params} != total trainable params={expected_total}"
+    )
     optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=base_wd)
     return optimizer, n_params
 

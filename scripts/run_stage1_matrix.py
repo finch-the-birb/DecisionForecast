@@ -319,9 +319,49 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Sprint 4.8 ablation: M1 HTQF trained with Quantile Huber pinball loss",
     ),
+    # Sprint 4.9 — M1 IQF-ResMoE + Exact Skew-t Anchor + TiDE+MASTER Exo ablations
+    Stage1ModelSpec(
+        name="timexer_m1_iqf_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_iqf",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+        ),
+        description="Sprint 4.9 ablation: M1 IQF-ResMoE + TiDE+MASTER exo at weekly-aligned L=60 (P=10, S=5)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_iqf_L96",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=timexer_qr_iqf", "model.mode=M1"),
+        description="Sprint 4.9 ablation: M1 IQF-ResMoE + TiDE+MASTER exo at default L=96 (P=16, S=8)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_iqf_L60_no_har",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_iqf",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+            "model.use_har_features=false",
+        ),
+        description="Sprint 4.9 ablation: M1 IQF-ResMoE L=60 without causal HAR router features",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
+_SPECS_BY_LOWER: dict[str, str] = {spec.name.lower(): spec.name for spec in STAGE1_MATRIX_SPECS}
 
 MODEL_ALIASES: dict[str, str] = {
     "timexer_qr": "timexer_m3",
@@ -330,6 +370,7 @@ MODEL_ALIASES: dict[str, str] = {
     "timexer_qr_m1": "timexer_m1",
     "timexer_qr_m0": "timexer_m0",
     "timexer_qr_d1": "timexer_d1",
+    "timexer_qr_iqf": "timexer_m1_iqf_L60",
 }
 
 
@@ -373,7 +414,7 @@ def _resolve_selected_specs(
     seen: set[str] = set()
     for raw in models:
         key = raw.strip().lower()
-        canonical = MODEL_ALIASES.get(key, key)
+        canonical = MODEL_ALIASES.get(key, _SPECS_BY_LOWER.get(key, raw.strip()))
         if canonical not in SPECS_BY_NAME:
             available = ", ".join(SPECS_BY_NAME.keys())
             raise ValueError(f"Unknown Stage 1 model {raw!r}; available specs: {available}")
