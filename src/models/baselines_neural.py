@@ -328,6 +328,13 @@ class PatchTSTQR(nn.Module):
                 f"Invalid patching params: seq_len={seq_len}, patch_len={patch_len}, "
                 f"patch_stride={patch_stride}"
             )
+        if (int(seq_len) - int(patch_len)) % int(patch_stride) != 0:
+            raise ValueError(
+                f"(seq_len - patch_len) must be divisible by patch_stride to prevent silent tail "
+                f"truncation in unfold; got seq_len={seq_len}, patch_len={patch_len}, "
+                f"patch_stride={patch_stride} "
+                f"(remainder={(int(seq_len) - int(patch_len)) % int(patch_stride)})"
+            )
         if horizon < 1 or d_endo < 1 or d_exo < 0 or d_model < 1 or e_layers < 1 or d_ff < 1:
             raise ValueError("horizon, d_endo, d_model, e_layers, d_ff must be >= 1 and d_exo >= 0")
         if d_model % n_heads != 0:
@@ -390,6 +397,7 @@ class PatchTSTQR(nn.Module):
         patches = x_ci.unfold(
             dimension=1, size=self.patch_len, step=self.patch_stride
         )  # [B * C, N_p, P]
+        assert patches.shape == (bsz * self.total_channels, self.n_patches, self.patch_len)
 
         pos_emb = self.pos_emb.to(device=patches.device, dtype=patches.dtype)
         tokens = self.embed_dropout(self.patch_proj(patches) + pos_emb)  # [B * C, N_p, D]
@@ -618,7 +626,7 @@ class TimeMMDLateFusionWrapper(nn.Module):
         forward_raw = getattr(self.backbone, "_forward_raw", None)
         if callable(forward_raw):
             return cast(torch.Tensor, forward_raw(x_endo, x_exo=x_exo))
-        if isinstance(self.backbone, TimeXerQR):
+        if isinstance(self.backbone, TimeXerQR) and self.backbone.head is not None:
             bsz, seq_len, d_endo = x_endo.shape
             assert seq_len == self.backbone.seq_len and d_endo == self.backbone.d_endo, (
                 f"Expected x_endo [B, {self.backbone.seq_len}, {self.backbone.d_endo}], "

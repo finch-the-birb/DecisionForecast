@@ -12,8 +12,9 @@ n_heads: 4
 e_layers: 2
 d_ff: 256
 dropout: 0.1
-patch_len: 16
-patch_stride: 8
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+# Note: `use_instance_norm` is intentionally omitted here so Hydra `+model.use_instance_norm=false` append overrides remain valid.
 fusion_hidden_dim: 64
 fusion_dropout: 0.2
 
