@@ -28,6 +28,8 @@ gjr_alpha: 0.05
 gjr_gamma: 0.08
 gjr_beta: 0.90
 zero_drift_denorm: true
+use_frozen_gjr_anchor: true
+anchor_htqf_a: 4.0
 
 tickers:
   dev:

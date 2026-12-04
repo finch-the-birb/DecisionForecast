@@ -153,7 +153,7 @@ def test_sprint47_configs_and_builders_forwarding(tmp_path: Path) -> None:
         assert float(cfg.data.gjr_alpha) == pytest.approx(0.05)
         assert float(cfg.data.gjr_gamma) == pytest.approx(0.08)
         assert float(cfg.data.gjr_beta) == pytest.approx(0.90)
-        assert str(cfg.train.calibration.score_scale_mode) == "spread"
+        assert str(cfg.train.calibration.score_scale_mode) == "none"
         assert "mode" not in cfg.train.calibration
 
         assert float(cfg.model.loss.lambda_cross) == pytest.approx(0.05)
@@ -179,12 +179,17 @@ def test_sprint47_configs_and_builders_forwarding(tmp_path: Path) -> None:
             assert tx.destat_proj is not None
             assert tx.rollout_step_clip == pytest.approx(6.0)
 
-    # Also verify +train.calibration.mode=... Hydra override remains compatible
+    # Also verify +train.calibration.mode=... and train.calibration.score_scale_mode=spread overrides
     cfg_plus = _compose_cfg(
         ["data=fnspid_stage1", "model=timexer_qr", "+train.calibration.mode=vol_scaled_cqr_aci"]
     )
     assert str(cfg_plus.train.calibration.mode) == "vol_scaled_cqr_aci"
-    assert str(cfg_plus.train.calibration.score_scale_mode) == "spread"
+    assert str(cfg_plus.train.calibration.score_scale_mode) == "none"
+
+    cfg_spread = _compose_cfg(
+        ["data=fnspid_stage1", "model=timexer_qr", "train.calibration.score_scale_mode=spread"]
+    )
+    assert str(cfg_spread.train.calibration.score_scale_mode) == "spread"
 
     # Verify build_stage1_panel_loaders forwards gjr_ewma, sigma_train_per_ticker, gjr_params
     tickers = ["AAPL", "MSFT", "GOOGL"]
@@ -294,7 +299,7 @@ def test_sprint47_capped_end_to_end_training_smoke(
 
     metrics_json = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
     assert metrics_json["calibration_mode"] == "asymmetric_cqr_aci"
-    assert metrics_json["calibration_score_scale_mode"] == "spread"
+    assert metrics_json["calibration_score_scale_mode"] == "none"
 
     summary_path = runs_dir / run_id / "summary.json"
     summary = load_run_summary(summary_path)
@@ -308,9 +313,9 @@ def test_sprint47_capped_end_to_end_training_smoke(
 def test_sprint47_new_matrix_ablation_specs_compose(tmp_path: Path) -> None:
     """Verify all 4 new Sprint 4.7 M1 ablation specs compose cleanly with Hydra and build_model."""
     expected = {
-        "timexer_m1_no_scalehead": (False, True, "gjr_ewma", "spread"),
-        "timexer_m1_no_destat": (True, False, "gjr_ewma", "spread"),
-        "timexer_m1_ewma20": (False, False, "ewma", "spread"),
+        "timexer_m1_no_scalehead": (False, True, "gjr_ewma", "none"),
+        "timexer_m1_no_destat": (True, False, "gjr_ewma", "none"),
+        "timexer_m1_ewma20": (False, False, "ewma", "none"),
         "timexer_m1_unscaled_cqr": (True, True, "gjr_ewma", "none"),
     }
     for spec_name, (want_scale, want_destat, want_vol, want_scale_mode) in expected.items():

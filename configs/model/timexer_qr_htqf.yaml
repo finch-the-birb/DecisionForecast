@@ -1,0 +1,65 @@
+# Stage 1 TimeXer-QR HTQF — Direct H=10, Q=15 left-skewed quantile regression.
+name: timexer_qr_htqf
+variant: timexer_qr
+mode: M1
+
+horizon: 10
+d_endo: 3
+d_exo: 19
+d_text: 17
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+patch_len: 16
+patch_stride: 8
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+head_type: htqf_residual
+htqf_a: 4.0
+htqf_hidden: 32
+htqf_max_delta_mu: 0.5
+htqf_max_log_scale: 0.5
+htqf_max_delta_tail: 0.5
+
+use_har_features: true
+d_har: 16
+
+use_cross_sectional_attn: true
+cs_max_attn_k: 0.1
+
+use_horizon_scale_head: false
+use_destat_conditioning: true
+monotonicity_mode: none
+chernozhukov_sort_eval_only: false
+text_gate_init: 0.0
+use_exo_instance_norm: false
+rollout_step_clip: 6.0
+
+loss:
+  kind: crps_norm
+  delta: 0.001
+  lambda_cross: 0.0
+  scale_cross_by_delta_tau: true
+  tail_weight: 0.05
+  tail_tau_max: 0.05
+  sigma_floor: 1.0e-4
+  use_huber: true

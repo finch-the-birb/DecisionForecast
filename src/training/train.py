@@ -8,6 +8,7 @@ import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -22,9 +23,12 @@ from torch.utils.data import DataLoader, Dataset
 from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.panel_dataset import SynchronizedPanelDataset
 from src.data.selective_norm import (
+    FrozenGJRAnchorPanel,
     GJRParams,
     RobustExoScaler,
+    compute_har_range_vol_panel,
     fit_train_gjr_ewma_baselines,
+    precompute_frozen_gjr_anchor_panel,
 )
 from src.data.stage1_cache import (
     load_stage1_panel_cache,
@@ -49,7 +53,11 @@ from src.models.baselines_neural import (
     TimeMMDLateFusionWrapper,
     iTransformerQR,
 )
-from src.models.quantile_losses import STAGE1_QUANTILES, Stage1QuantileHuberLoss
+from src.models.quantile_losses import (
+    STAGE1_QUANTILES,
+    ScaleNormalizedTrapezoidalCRPSLoss,
+    Stage1QuantileHuberLoss,
+)
 from src.models.text_mil import GatedAttentionMILTextEncoder, NaiveMeanTextEncoder
 from src.models.timexer_qr import TimeXerQR
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
@@ -76,6 +84,7 @@ STAGE1_MODEL_NAMES = frozenset(
 )
 _TEXT_MODEL_NAMES = frozenset({"timexer_late", "dlinear_qr_timemmd", "patchtst_qr_timemmd"})
 TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder
+Stage1Loss = Stage1QuantileHuberLoss | ScaleNormalizedTrapezoidalCRPSLoss
 
 
 def _resolve_device(device_cfg: str) -> torch.device:
@@ -83,7 +92,8 @@ def _resolve_device(device_cfg: str) -> torch.device:
 
 
 def _resolve_quantiles(cfg: DictConfig) -> tuple[float, ...]:
-    raw_q = cfg.model.get("quantiles", STAGE1_QUANTILES)
+    model_cfg = cfg.get("model")
+    raw_q = model_cfg.get("quantiles", STAGE1_QUANTILES) if model_cfg is not None else STAGE1_QUANTILES
     taus = tuple(float(q) for q in raw_q)
     if len(taus) == 0:
         raise ValueError("cfg.model.quantiles must be non-empty")
@@ -95,7 +105,7 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
     raw_variant_obj = cfg.model.get("variant")
     raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
 
-    if raw_name in ("timexer_qr", "timexer_qr_m2", "timexer_qr_d1") or raw_variant in (
+    if raw_name in ("timexer_qr", "timexer_qr_m2", "timexer_qr_d1", "timexer_qr_htqf") or raw_variant in (
         "timexer_qr",
         "m0",
         "m1",
@@ -172,6 +182,21 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     use_horizon_scale_head = bool(cfg.model.get("use_horizon_scale_head", False))
     use_destat_conditioning = bool(cfg.model.get("use_destat_conditioning", False))
     rollout_step_clip = float(cfg.model.get("rollout_step_clip", 6.0))
+    head_type_raw = str(cfg.model.get("head_type", "linear")).strip().lower()
+    if head_type_raw not in ("linear", "htqf_residual"):
+        raise ValueError(
+            f"Unsupported head_type {head_type_raw!r}; expected 'linear' or 'htqf_residual'"
+        )
+    head_type = cast(Literal["linear", "htqf_residual"], head_type_raw)
+    htqf_a = float(cfg.model.get("htqf_a", 4.0))
+    htqf_hidden = int(cfg.model.get("htqf_hidden", 32))
+    htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
+    htqf_max_log_scale = float(cfg.model.get("htqf_max_log_scale", 0.5))
+    htqf_max_delta_tail = float(cfg.model.get("htqf_max_delta_tail", 0.5))
+    use_har_features = bool(cfg.model.get("use_har_features", True))
+    d_har = int(cfg.model.get("d_har", 16))
+    use_cross_sectional_attn = bool(cfg.model.get("use_cross_sectional_attn", False))
+    cs_max_attn_k = float(cfg.model.get("cs_max_attn_k", 0.1))
 
     if model_key == "timexer_qr":
         return TimeXerQR(
@@ -198,6 +223,16 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             use_horizon_scale_head=use_horizon_scale_head,
             use_destat_conditioning=use_destat_conditioning,
             rollout_step_clip=rollout_step_clip,
+            head_type=head_type,
+            htqf_a=htqf_a,
+            htqf_hidden=htqf_hidden,
+            htqf_max_delta_mu=htqf_max_delta_mu,
+            htqf_max_log_scale=htqf_max_log_scale,
+            htqf_max_delta_tail=htqf_max_delta_tail,
+            use_har_features=use_har_features,
+            d_har=d_har,
+            use_cross_sectional_attn=use_cross_sectional_attn,
+            cs_max_attn_k=cs_max_attn_k,
         )
 
     if model_key == "dlinear_qr":
@@ -365,20 +400,35 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
     )
 
 
-def build_stage1_loss(cfg: DictConfig) -> Stage1QuantileHuberLoss:
-    """Construct Stage1QuantileHuberLoss forwarding cfg.model.quantiles."""
+def build_stage1_loss(cfg: DictConfig) -> Stage1Loss:
+    """Construct Stage 1 loss (Quantile Huber or Scale-Normalized Trapezoidal CRPS)."""
     quantiles = _resolve_quantiles(cfg)
     loss_cfg = cfg.model.get("loss", {})
-    kind = str(loss_cfg.get("kind", "quantile_huber")).lower()
-    if kind != "quantile_huber":
-        raise ValueError(f"Stage 1 requires loss.kind='quantile_huber', got {kind!r}")
-    lambda_cross = float(loss_cfg.get("lambda_cross", 0.05))
+    kind = str(loss_cfg.get("kind", "quantile_huber")).strip().lower()
+    delta = float(loss_cfg.get("delta", 1e-3))
     scale_cross_by_delta_tau = bool(loss_cfg.get("scale_cross_by_delta_tau", True))
-    return Stage1QuantileHuberLoss(
-        quantiles=quantiles,
-        delta=float(loss_cfg.get("delta", 1e-3)),
-        lambda_cross=lambda_cross,
-        scale_cross_by_delta_tau=scale_cross_by_delta_tau,
+    if kind == "quantile_huber":
+        lambda_cross = float(loss_cfg.get("lambda_cross", 0.05))
+        return Stage1QuantileHuberLoss(
+            quantiles=quantiles,
+            delta=delta,
+            lambda_cross=lambda_cross,
+            scale_cross_by_delta_tau=scale_cross_by_delta_tau,
+        )
+    if kind == "crps_norm":
+        lambda_cross = float(loss_cfg.get("lambda_cross", 0.0))
+        return ScaleNormalizedTrapezoidalCRPSLoss(
+            quantiles=quantiles,
+            delta=delta,
+            lambda_cross=lambda_cross,
+            scale_cross_by_delta_tau=scale_cross_by_delta_tau,
+            tail_weight=float(loss_cfg.get("tail_weight", 0.05)),
+            tail_tau_max=float(loss_cfg.get("tail_tau_max", 0.05)),
+            sigma_floor=float(loss_cfg.get("sigma_floor", 1e-4)),
+            use_huber=bool(loss_cfg.get("use_huber", True)),
+        )
+    raise ValueError(
+        f"Stage 1 requires loss.kind in ('quantile_huber', 'crps_norm'), got {kind!r}"
     )
 
 
@@ -480,29 +530,46 @@ def _resolve_panel_text(
     return None
 
 
+@dataclass(frozen=True)
+class _PanelBatch:
+    x_endo: torch.Tensor
+    x_exo: torch.Tensor | None
+    x_text: torch.Tensor | None
+    revin_mu: torch.Tensor | None
+    revin_sigma: torch.Tensor | None
+    gjr_cum_sigma: torch.Tensor | None
+    regime_stats: torch.Tensor | None
+    har_features: torch.Tensor | None
+    anchor_mu: torch.Tensor | None
+    anchor_sigma: torch.Tensor | None
+    anchor_gjr_sigma: torch.Tensor | None
+    anchor_u_init: torch.Tensor | None
+    anchor_v_init: torch.Tensor | None
+    y: torch.Tensor
+    is_tradable: torch.Tensor
+
+
+def _optional_tensor(
+    batch: Mapping[str, Any],
+    key: str,
+    device: torch.device,
+) -> torch.Tensor | None:
+    raw = batch.get(key)
+    return raw.to(device) if isinstance(raw, torch.Tensor) else None
+
+
 def _unpack_panel_batch(
     batch: dict[str, Any],
     text_encoder: TextEncoder | None,
     device: torch.device,
     *,
     text_bag_store: IndexedTextBagStore | None = None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-]:
+) -> _PanelBatch:
     x_endo = batch["x_endo"].to(device)
     assert x_endo.ndim == 4, f"Expected x_endo [B_dates, N, L, d_endo], got {tuple(x_endo.shape)}"
     b_dates, n_assets, seq_len, _ = x_endo.shape
 
-    x_exo_raw = batch.get("x_exo")
-    x_exo = x_exo_raw.to(device) if isinstance(x_exo_raw, torch.Tensor) else None
+    x_exo = _optional_tensor(batch, "x_exo", device)
     if x_exo is not None:
         assert x_exo.shape[:3] == (b_dates, n_assets, seq_len), (
             f"Expected x_exo leading shape {(b_dates, n_assets, seq_len)}, got {tuple(x_exo.shape[:3])}"
@@ -512,11 +579,10 @@ def _unpack_panel_batch(
     assert y.ndim == 3 and y.shape[:2] == (b_dates, n_assets), (
         f"Expected y [B_dates, N, H], got {tuple(y.shape)}"
     )
+    horizon = y.size(2)
 
-    mu_raw = batch.get("revin_mu")
-    sigma_raw = batch.get("revin_sigma")
-    revin_mu = mu_raw.to(device) if isinstance(mu_raw, torch.Tensor) else None
-    revin_sigma = sigma_raw.to(device) if isinstance(sigma_raw, torch.Tensor) else None
+    revin_mu = _optional_tensor(batch, "revin_mu", device)
+    revin_sigma = _optional_tensor(batch, "revin_sigma", device)
     if revin_mu is not None:
         assert revin_mu.shape == (b_dates, n_assets), (
             f"Expected revin_mu {(b_dates, n_assets)}, got {tuple(revin_mu.shape)}"
@@ -526,19 +592,44 @@ def _unpack_panel_batch(
             f"Expected revin_sigma {(b_dates, n_assets)}, got {tuple(revin_sigma.shape)}"
         )
 
-    gjr_raw = batch.get("gjr_cum_sigma")
-    gjr_cum_sigma = gjr_raw.to(device) if isinstance(gjr_raw, torch.Tensor) else None
+    gjr_cum_sigma = _optional_tensor(batch, "gjr_cum_sigma", device)
     if gjr_cum_sigma is not None:
-        assert gjr_cum_sigma.shape == (b_dates, n_assets, y.size(2)), (
-            f"Expected gjr_cum_sigma {(b_dates, n_assets, y.size(2))}, "
+        assert gjr_cum_sigma.shape == (b_dates, n_assets, horizon), (
+            f"Expected gjr_cum_sigma {(b_dates, n_assets, horizon)}, "
             f"got {tuple(gjr_cum_sigma.shape)}"
         )
 
-    regime_raw = batch.get("regime_stats")
-    regime_stats = regime_raw.to(device) if isinstance(regime_raw, torch.Tensor) else None
+    regime_stats = _optional_tensor(batch, "regime_stats", device)
     if regime_stats is not None:
         assert regime_stats.shape == (b_dates, n_assets, 4), (
             f"Expected regime_stats {(b_dates, n_assets, 4)}, got {tuple(regime_stats.shape)}"
+        )
+
+    har_features = _optional_tensor(batch, "har_features", device)
+    if har_features is not None:
+        assert har_features.ndim == 3 and har_features.shape[:2] == (b_dates, n_assets), (
+            f"Expected har_features {(b_dates, n_assets, 'D_har')}, got {tuple(har_features.shape)}"
+        )
+
+    anchor_mu = _optional_tensor(batch, "anchor_mu", device)
+    anchor_sigma = _optional_tensor(batch, "anchor_sigma", device)
+    anchor_gjr_sigma = _optional_tensor(batch, "anchor_gjr_sigma", device)
+    anchor_u_init = _optional_tensor(batch, "anchor_u_init", device)
+    anchor_v_init = _optional_tensor(batch, "anchor_v_init", device)
+    for name, tensor in (
+        ("anchor_mu", anchor_mu),
+        ("anchor_sigma", anchor_sigma),
+        ("anchor_u_init", anchor_u_init),
+        ("anchor_v_init", anchor_v_init),
+    ):
+        if tensor is not None:
+            assert tensor.shape[:2] == (b_dates, n_assets), (
+                f"Expected {name} leading shape {(b_dates, n_assets)}, got {tuple(tensor.shape)}"
+            )
+    if anchor_gjr_sigma is not None:
+        assert anchor_gjr_sigma.shape == (b_dates, n_assets, horizon), (
+            f"Expected anchor_gjr_sigma {(b_dates, n_assets, horizon)}, "
+            f"got {tuple(anchor_gjr_sigma.shape)}"
         )
 
     tradable_raw = batch.get("is_tradable")
@@ -559,39 +650,44 @@ def _unpack_panel_batch(
         seq_len,
         text_bag_store=text_bag_store,
     )
-    return (
-        x_endo,
-        x_exo,
-        x_text,
-        revin_mu,
-        revin_sigma,
-        gjr_cum_sigma,
-        regime_stats,
-        y,
-        is_tradable,
+    return _PanelBatch(
+        x_endo=x_endo,
+        x_exo=x_exo,
+        x_text=x_text,
+        revin_mu=revin_mu,
+        revin_sigma=revin_sigma,
+        gjr_cum_sigma=gjr_cum_sigma,
+        regime_stats=regime_stats,
+        har_features=har_features,
+        anchor_mu=anchor_mu,
+        anchor_sigma=anchor_sigma,
+        anchor_gjr_sigma=anchor_gjr_sigma,
+        anchor_u_init=anchor_u_init,
+        anchor_v_init=anchor_v_init,
+        y=y,
+        is_tradable=is_tradable,
     )
 
 
 def _panel_forward(
     model: torch.nn.Module,
-    x_endo: torch.Tensor,
-    *,
-    x_exo: torch.Tensor | None,
-    x_text: torch.Tensor | None,
-    revin_mu: torch.Tensor | None,
-    revin_sigma: torch.Tensor | None,
-    gjr_cum_sigma: torch.Tensor | None = None,
-    regime_stats: torch.Tensor | None = None,
+    batch: _PanelBatch,
 ) -> torch.Tensor:
     if isinstance(model, TimeXerQR):
         return model.forward_panel(
-            x_endo,
-            x_exo=x_exo,
-            x_text=x_text,
-            revin_mu=revin_mu,
-            revin_sigma=revin_sigma,
-            gjr_cum_sigma=gjr_cum_sigma,
-            regime_stats=regime_stats,
+            batch.x_endo,
+            x_exo=batch.x_exo,
+            x_text=batch.x_text,
+            revin_mu=batch.revin_mu,
+            revin_sigma=batch.revin_sigma,
+            gjr_cum_sigma=batch.gjr_cum_sigma,
+            regime_stats=batch.regime_stats,
+            har_features=batch.har_features,
+            anchor_mu=batch.anchor_mu,
+            anchor_sigma=batch.anchor_sigma,
+            anchor_u_init=batch.anchor_u_init,
+            anchor_v_init=batch.anchor_v_init,
+            is_tradable=batch.is_tradable,
         )
     forward_panel = getattr(model, "forward_panel", None)
     if not callable(forward_panel):
@@ -599,11 +695,11 @@ def _panel_forward(
     return cast(
         torch.Tensor,
         forward_panel(
-            x_endo,
-            x_exo=x_exo,
-            x_text=x_text,
-            revin_mu=revin_mu,
-            revin_sigma=revin_sigma,
+            batch.x_endo,
+            x_exo=batch.x_exo,
+            x_text=batch.x_text,
+            revin_mu=batch.revin_mu,
+            revin_sigma=batch.revin_sigma,
         ),
     )
 
@@ -613,7 +709,7 @@ def train_stage1_epoch(
     text_encoder: TextEncoder | None,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    criterion: Stage1QuantileHuberLoss,
+    criterion: Stage1Loss,
     device: torch.device,
     *,
     grad_clip: float = 1.0,
@@ -639,38 +735,29 @@ def train_stage1_epoch(
         params.extend(text_encoder.parameters())
 
     for batch in loader:
-        (
-            x_endo,
-            x_exo,
-            x_text,
-            revin_mu,
-            revin_sigma,
-            gjr_cum_sigma,
-            regime_stats,
-            y,
-            is_tradable,
-        ) = _unpack_panel_batch(
+        unpacked = _unpack_panel_batch(
             batch,
             text_encoder,
             device,
             text_bag_store=resolved_store,
         )
         optimizer.zero_grad(set_to_none=True)
-        preds = _panel_forward(
-            model,
-            x_endo,
-            x_exo=x_exo,
-            x_text=x_text,
-            revin_mu=revin_mu,
-            revin_sigma=revin_sigma,
-            gjr_cum_sigma=gjr_cum_sigma,
-            regime_stats=regime_stats,
-        )  # [B_dates, N, H, Q]
-        assert preds.shape[:3] == y.shape, (
-            f"Expected preds leading shape {tuple(y.shape)}, got {tuple(preds.shape[:3])}"
+        preds = _panel_forward(model, unpacked)  # [B_dates, N, H, Q]
+        assert preds.shape[:3] == unpacked.y.shape, (
+            f"Expected preds leading shape {tuple(unpacked.y.shape)}, got {tuple(preds.shape[:3])}"
         )
 
-        loss, step_metrics = criterion(preds, y, valid_mask=is_tradable)
+        scale_sigma = (
+            unpacked.anchor_gjr_sigma
+            if unpacked.anchor_gjr_sigma is not None
+            else unpacked.gjr_cum_sigma
+        )
+        loss, step_metrics = criterion(
+            preds,
+            unpacked.y,
+            valid_mask=unpacked.is_tradable,
+            scale_sigma=scale_sigma,
+        )
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite training loss encountered: {loss.item()}")
 
@@ -713,7 +800,7 @@ def evaluate_stage1_panel(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
     loader: DataLoader,
-    criterion: Stage1QuantileHuberLoss,
+    criterion: Stage1Loss,
     device: torch.device,
     *,
     quantiles: Sequence[float] = STAGE1_QUANTILES,
@@ -728,7 +815,7 @@ def evaluate_stage1_panel(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
     loader: DataLoader,
-    criterion: Stage1QuantileHuberLoss,
+    criterion: Stage1Loss,
     device: torch.device,
     *,
     quantiles: Sequence[float] = STAGE1_QUANTILES,
@@ -743,7 +830,7 @@ def evaluate_stage1_panel(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
     loader: DataLoader,
-    criterion: Stage1QuantileHuberLoss,
+    criterion: Stage1Loss,
     device: torch.device,
     *,
     quantiles: Sequence[float] = STAGE1_QUANTILES,
@@ -774,44 +861,39 @@ def evaluate_stage1_panel(
     n_batches = 0
 
     for batch in loader:
-        (
-            x_endo,
-            x_exo,
-            x_text,
-            revin_mu,
-            revin_sigma,
-            gjr_cum_sigma,
-            regime_stats,
-            y,
-            is_tradable,
-        ) = _unpack_panel_batch(
+        unpacked = _unpack_panel_batch(
             batch,
             text_encoder,
             device,
             text_bag_store=resolved_store,
         )
-        preds = _panel_forward(
-            model,
-            x_endo,
-            x_exo=x_exo,
-            x_text=x_text,
-            revin_mu=revin_mu,
-            revin_sigma=revin_sigma,
-            gjr_cum_sigma=gjr_cum_sigma,
-            regime_stats=regime_stats,
-        )  # [B_dates, N, H, Q]
-        _, step_metrics = criterion(preds, y, valid_mask=is_tradable)
+        preds = _panel_forward(model, unpacked)  # [B_dates, N, H, Q]
+        scale_sigma = (
+            unpacked.anchor_gjr_sigma
+            if unpacked.anchor_gjr_sigma is not None
+            else unpacked.gjr_cum_sigma
+        )
+        _, step_metrics = criterion(
+            preds,
+            unpacked.y,
+            valid_mask=unpacked.is_tradable,
+            scale_sigma=scale_sigma,
+        )
 
         preds_list.append(preds.cpu())
-        targets_list.append(y.cpu())
-        valid_list.append(is_tradable.cpu())
+        targets_list.append(unpacked.y.cpu())
+        valid_list.append(unpacked.is_tradable.cpu())
         if return_tensors:
-            if revin_sigma is not None and has_sigma:
-                sigma_list.append(_masked_cross_sectional_mean(revin_sigma, is_tradable))
+            if unpacked.revin_sigma is not None and has_sigma:
+                sigma_list.append(
+                    _masked_cross_sectional_mean(unpacked.revin_sigma, unpacked.is_tradable)
+                )
             else:
                 has_sigma = False
-            if x_text is not None and has_msg_vol:
-                msg_vol_list.append(_masked_cross_sectional_mean(x_text[:, :, -1, -1], is_tradable))
+            if unpacked.x_text is not None and has_msg_vol:
+                msg_vol_list.append(
+                    _masked_cross_sectional_mean(unpacked.x_text[:, :, -1, -1], unpacked.is_tradable)
+                )
             else:
                 has_msg_vol = False
 
@@ -1145,10 +1227,10 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     raw_exo_clip = cfg.data.get("exo_clip", 10.0)
     exo_clip = None if raw_exo_clip is None else float(raw_exo_clip)
     revin_vol_mode = str(cfg.data.get("revin_vol_mode", "window_std")).strip().lower()
-    if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma"):
+    if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"):
         raise ValueError(
             f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; "
-            "expected 'window_std', 'ewma', or 'gjr_ewma'"
+            "expected 'window_std', 'ewma', 'gjr_ewma', or 'gjr_garch_frozen'"
         )
     revin_ewma_span = int(cfg.data.get("revin_ewma_span", 20))
     zero_drift_denorm = bool(cfg.data.get("zero_drift_denorm", False))
@@ -1175,6 +1257,30 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
         default_params=default_gjr,
     )
 
+    use_frozen_gjr_anchor = bool(cfg.data.get("use_frozen_gjr_anchor", False)) or (
+        revin_vol_mode == "gjr_garch_frozen"
+    )
+    anchor_panel: FrozenGJRAnchorPanel | None = None
+    if use_frozen_gjr_anchor:
+        quantiles = _resolve_quantiles(cfg)
+        anchor_htqf_a = float(cfg.data.get("anchor_htqf_a", 4.0))
+        anchor_panel = precompute_frozen_gjr_anchor_panel(
+            endo_panel,
+            is_tradable_panel,
+            train_mask,
+            horizon=horizon,
+            quantiles=quantiles,
+            htqf_a=anchor_htqf_a,
+        )
+        har_sigma_ref = anchor_panel.sigma_train_per_ticker
+    else:
+        har_sigma_ref = sigma_train_per_ticker
+    har_features_panel = compute_har_range_vol_panel(
+        endo_panel,
+        is_tradable_panel,
+        har_sigma_ref,
+    )
+
     datasets = [
         SynchronizedPanelDataset(
             calendar=calendar,
@@ -1186,11 +1292,15 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             sample_indices=split_idx,
             lookback=lookback,
             horizon=horizon,
-            revin_vol_mode=cast(Literal["window_std", "ewma", "gjr_ewma"], revin_vol_mode),
+            revin_vol_mode=cast(
+                Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"], revin_vol_mode
+            ),
             revin_ewma_span=revin_ewma_span,
             zero_drift_denorm=zero_drift_denorm,
             sigma_train_per_ticker=sigma_train_per_ticker,
             gjr_params=gjr_params,
+            anchor_panel=anchor_panel,
+            har_features_panel=har_features_panel,
             bag_embs_panel=bag_embs_panel,
             bag_mask_panel=bag_mask_panel,
             msg_count_panel=msg_count_panel,
