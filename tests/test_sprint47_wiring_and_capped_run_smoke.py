@@ -148,7 +148,7 @@ def test_sprint47_configs_and_builders_forwarding(tmp_path: Path) -> None:
     """Verify Sprint 4.7 YAML defaults and builder forwarding across all Stage 1 configs."""
     for model_name in STAGE1_ALL_MODEL_CONFIGS:
         cfg = _compose_cfg(["data=fnspid_stage1", f"model={model_name}"])
-        assert cfg.data.revin_vol_mode == "gjr_ewma"
+        assert cfg.data.revin_vol_mode == "gjr_garch_frozen"
         assert cfg.data.fit_gjr_params is True
         assert float(cfg.data.gjr_alpha) == pytest.approx(0.05)
         assert float(cfg.data.gjr_gamma) == pytest.approx(0.08)
@@ -195,7 +195,9 @@ def test_sprint47_configs_and_builders_forwarding(tmp_path: Path) -> None:
     tickers = ["AAPL", "MSFT", "GOOGL"]
     data_root = tmp_path / "fnspid"
     _build_synthetic_caches(data_root, tickers=tickers, fold_id=1, ticker_set="dev", with_text=False)
-    cfg_loader = _compose_cfg(["data=fnspid_stage1", "model=timexer_qr", "model.mode=M1"])
+    cfg_loader = _compose_cfg(
+        ["data=fnspid_stage1", "data.revin_vol_mode=gjr_ewma", "model=timexer_qr", "model.mode=M1"]
+    )
     with open_dict(cfg_loader):
         cfg_loader.data.root = str(data_root)
         cfg_loader.data.fold = 1
@@ -313,10 +315,10 @@ def test_sprint47_capped_end_to_end_training_smoke(
 def test_sprint47_new_matrix_ablation_specs_compose(tmp_path: Path) -> None:
     """Verify all 4 new Sprint 4.7 M1 ablation specs compose cleanly with Hydra and build_model."""
     expected = {
-        "timexer_m1_no_scalehead": (False, True, "gjr_ewma", "none"),
-        "timexer_m1_no_destat": (True, False, "gjr_ewma", "none"),
+        "timexer_m1_no_scalehead": (False, True, "gjr_garch_frozen", "none"),
+        "timexer_m1_no_destat": (True, False, "gjr_garch_frozen", "none"),
         "timexer_m1_ewma20": (False, False, "ewma", "none"),
-        "timexer_m1_unscaled_cqr": (True, True, "gjr_ewma", "none"),
+        "timexer_m1_unscaled_cqr": (True, True, "gjr_garch_frozen", "none"),
     }
     for spec_name, (want_scale, want_destat, want_vol, want_scale_mode) in expected.items():
         jobs = build_stage1_matrix_jobs(
