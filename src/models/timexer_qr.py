@@ -3,6 +3,9 @@
 Grounded in:
 - [models/TSmodels/TimeXer.pdf | page 4-6 | Eq. (2)-(8) & Fig. 2]
 - [models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | page 3, 5, 19, 21 | Eq. (2.1)-(2.2)]
+- [models/nonstationarity/NonStationary_Transformers_Liu_2022.pdf | p. 4-5 | Sec. 3.2, Eqs. (5)-(6)]
+- [models/nonstationarity/GAS_Norm_Urettini_2024.pdf | p. 4-5 | Eqs. (3)-(4)]
+- [models/nonstationarity/Dish_TS_Fan_2023.pdf | p. 4 | Eqs. (5)-(6)]
 - [Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3, 5.2]
 - [Articles/text/Диплом_v2.md | Section 5.2.2 Table 5.2]
 """
@@ -74,6 +77,117 @@ def _sinusoidal_pos_encoding(length: int, d_model: int) -> torch.Tensor:
     return pe.unsqueeze(0)  # [1, N_p, D]
 
 
+class _HorizonScaleHead(nn.Module):
+    """Regime-conditioned horizon log-scale multiplier around baseline GJR/sqrt(h) scale."""
+
+    h_feats: torch.Tensor
+
+    def __init__(
+        self,
+        horizon: int,
+        scale_head_hidden: int = 16,
+        max_log_scale: float = 1.0,
+        vix_exo_idx: int = 16,
+    ) -> None:
+        super().__init__()
+        self.horizon = int(horizon)
+        self.max_log_scale = float(max_log_scale)
+        self.vix_exo_idx = int(vix_exo_idx)
+
+        h_lin = torch.arange(self.horizon, dtype=torch.float32) / float(max(self.horizon - 1, 1))
+        h_log = torch.log(torch.arange(1, self.horizon + 1, dtype=torch.float32)) / math.log(
+            max(self.horizon, 2)
+        )
+        self.register_buffer(
+            "h_feats",
+            torch.stack([h_lin, h_log], dim=-1).unsqueeze(0),
+            persistent=False,
+        )
+
+        self.in_proj = nn.Linear(5, int(scale_head_hidden))
+        self.act = nn.GELU()
+        self.out_proj = nn.Linear(int(scale_head_hidden), 1)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, regime_stats: torch.Tensor, x_exo: torch.Tensor | None) -> torch.Tensor:
+        """Compute bounded log-scale multiplier ``[B, H, 1]``, strictly 0.0 at init."""
+        bsz = regime_stats.size(0)
+        device = regime_stats.device
+        dtype = regime_stats.dtype
+
+        h_feats = self.h_feats.to(device=device, dtype=dtype).expand(bsz, -1, -1)
+        log_vol_ratio = (
+            regime_stats[:, 1].to(device=device, dtype=dtype).view(bsz, 1, 1).expand(-1, self.horizon, 1)
+        )
+        shock_curr = (
+            regime_stats[:, 3].to(device=device, dtype=dtype).view(bsz, 1, 1).expand(-1, self.horizon, 1)
+        )
+        if x_exo is not None and 0 <= self.vix_exo_idx < x_exo.size(-1):
+            vix_t = (
+                x_exo[:, -1, self.vix_exo_idx]
+                .to(device=device, dtype=dtype)
+                .view(bsz, 1, 1)
+                .expand(-1, self.horizon, 1)
+            )
+        else:
+            vix_t = torch.zeros((bsz, self.horizon, 1), device=device, dtype=dtype)
+
+        feats = torch.cat([h_feats, log_vol_ratio, shock_curr, vix_t], dim=-1).clamp(-10.0, 10.0)
+        raw = self.out_proj(self.act(self.in_proj(feats)))
+        return self.max_log_scale * torch.tanh(raw / self.max_log_scale)
+
+
+class _DeStationaryRegimeProjector(nn.Module):
+    """Project causal regime statistics into De-stationary attention (tau, delta) and FiLM (gamma, beta)."""
+
+    def __init__(
+        self,
+        n_patches: int,
+        d_model: int,
+        destat_hidden: int = 32,
+    ) -> None:
+        super().__init__()
+        self.n_patches = int(n_patches)
+        self.d_model = int(d_model)
+        hidden = int(destat_hidden)
+
+        self.trunk = nn.Sequential(
+            nn.Linear(3, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+            nn.GELU(),
+        )
+        self.log_tau_head = nn.Linear(hidden, 1)
+        self.delta_head = nn.Linear(hidden, self.n_patches + 1)
+        self.film_head = nn.Linear(hidden, 2 * self.d_model)
+
+        for head in (self.log_tau_head, self.delta_head, self.film_head):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(
+        self,
+        regime_stats: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(tau [B, 1, 1], delta [B, 1, N_p+1], gamma_g [B, 1, D], beta_g [B, 1, D])``."""
+        s_regime = regime_stats[:, :3].clamp(-12.0, 12.0)
+        h = self.trunk(s_regime)
+
+        raw_tau = self.log_tau_head(h)
+        tau = torch.exp(1.5 * torch.tanh(raw_tau / 1.5)).unsqueeze(-1)  # [B, 1, 1]
+
+        raw_delta = self.delta_head(h)
+        delta = (2.0 * torch.tanh(raw_delta / 2.0)).unsqueeze(1)  # [B, 1, N_p + 1]
+
+        raw_film = self.film_head(h)
+        gamma_raw, beta_raw = (0.5 * torch.tanh(raw_film / 0.5)).chunk(2, dim=-1)
+        gamma_g = gamma_raw.unsqueeze(1)  # [B, 1, D]
+        beta_g = beta_raw.unsqueeze(1)  # [B, 1, D]
+        return tau, delta, gamma_g, beta_g
+
+
 class _TimeXerEncoderBlock(nn.Module):
     """Self-attention on [E_patch; g], numeric variate-to-global, and gated text cross-attention."""
 
@@ -119,6 +233,41 @@ class _TimeXerEncoderBlock(nn.Module):
         self.norm3 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
+    def _destationary_self_attn(
+        self,
+        tokens: torch.Tensor,
+        destat_tau: torch.Tensor | None,
+        destat_delta: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Liu et al. (2022) Eq. (6) De-stationary Attention on ``[E_patch; g]`` tokens."""
+        if destat_tau is None and destat_delta is None:
+            return self.self_attn(tokens, tokens, tokens, need_weights=False)[0]
+
+        bsz, seq_tokens, d_model = tokens.shape
+        n_heads = self.self_attn.num_heads
+        d_k = d_model // n_heads
+
+        qkv = F.linear(tokens, self.self_attn.in_proj_weight, self.self_attn.in_proj_bias)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(bsz, seq_tokens, n_heads, d_k).transpose(1, 2)
+        k = k.view(bsz, seq_tokens, n_heads, d_k).transpose(1, 2)
+        v = v.view(bsz, seq_tokens, n_heads, d_k).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-2, -1))
+        if destat_tau is not None:
+            scores = destat_tau.to(device=q.device, dtype=q.dtype).unsqueeze(1) * scores
+        logits = scores / math.sqrt(d_k)
+        if destat_delta is not None:
+            logits = logits + destat_delta.to(device=q.device, dtype=q.dtype).unsqueeze(1)
+
+        attn = F.softmax(logits, dim=-1)
+        if self.training and self.self_attn.dropout > 0.0:
+            attn = F.dropout(attn, p=self.self_attn.dropout, training=True)
+
+        out = torch.matmul(attn, v)
+        out = out.transpose(1, 2).contiguous().reshape(bsz, seq_tokens, d_model)
+        return F.linear(out, self.self_attn.out_proj.weight, self.self_attn.out_proj.bias)
+
     def forward(
         self,
         patches: torch.Tensor,
@@ -126,10 +275,14 @@ class _TimeXerEncoderBlock(nn.Module):
         v_exo: torch.Tensor | None,
         v_txt: torch.Tensor | None = None,
         text_has_news: torch.Tensor | None = None,
+        destat_tau: torch.Tensor | None = None,
+        destat_delta: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # [TimeXer.pdf | p. 5 | Eq. (5)] Self-attention over [P; G]
         tokens = torch.cat([patches, g], dim=1)  # [B, N_p + 1, D]
-        sa_out, _ = self.self_attn(tokens, tokens, tokens, need_weights=False)
+        sa_out = self._destationary_self_attn(
+            tokens, destat_tau=destat_tau, destat_delta=destat_delta
+        )
         tokens = self.norm1(tokens + self.dropout(sa_out))
         patches, g = tokens[:, :-1, :], tokens[:, -1:, :]
 
@@ -188,6 +341,13 @@ class TimeXerQR(nn.Module):
         endo_ret_idx: int = 0,
         text_gate_init: float = 0.0,
         use_exo_instance_norm: bool = False,
+        use_horizon_scale_head: bool = False,
+        scale_head_hidden: int = 16,
+        max_log_scale: float = 1.0,
+        vix_exo_idx: int = 16,
+        use_destat_conditioning: bool = False,
+        destat_hidden: int = 32,
+        rollout_step_clip: float = 6.0,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -212,6 +372,16 @@ class TimeXerQR(nn.Module):
             raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
         if not 0 <= int(endo_ret_idx) < int(d_endo):
             raise ValueError(f"endo_ret_idx={endo_ret_idx} out of bounds for d_endo={d_endo}")
+        if not math.isfinite(float(rollout_step_clip)) or float(rollout_step_clip) <= 0.0:
+            raise ValueError(f"rollout_step_clip must be finite and > 0.0, got {rollout_step_clip}")
+        if not math.isfinite(float(max_log_scale)) or float(max_log_scale) <= 0.0:
+            raise ValueError(f"max_log_scale must be finite and > 0.0, got {max_log_scale}")
+        if int(scale_head_hidden) < 1:
+            raise ValueError(f"scale_head_hidden must be >= 1, got {scale_head_hidden}")
+        if int(destat_hidden) < 1:
+            raise ValueError(f"destat_hidden must be >= 1, got {destat_hidden}")
+        if int(vix_exo_idx) < 0:
+            raise ValueError(f"vix_exo_idx must be >= 0, got {vix_exo_idx}")
 
         self.seq_len = int(seq_len)
         self.horizon = int(horizon)
@@ -224,6 +394,13 @@ class TimeXerQR(nn.Module):
         self.endo_ret_idx = int(endo_ret_idx)
         self.text_gate_init = float(text_gate_init)
         self.use_exo_instance_norm = bool(use_exo_instance_norm)
+        self.use_horizon_scale_head = bool(use_horizon_scale_head)
+        self.scale_head_hidden = int(scale_head_hidden)
+        self.max_log_scale = float(max_log_scale)
+        self.vix_exo_idx = int(vix_exo_idx)
+        self.use_destat_conditioning = bool(use_destat_conditioning)
+        self.destat_hidden = int(destat_hidden)
+        self.rollout_step_clip = float(rollout_step_clip)
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
         self.d_model = int(d_model)
@@ -286,6 +463,26 @@ class TimeXerQR(nn.Module):
         # [TimeXer.pdf | p. 6 | Eq. (8)] Direct [H * Q] or 1-step recursive [1 * Q] linear quantile head
         head_horizon = self.horizon if self.decoding_mode == "direct" else 1
         self.head = nn.Linear((self.n_patches + 1) * self.d_model, head_horizon * self.n_quantiles)
+
+        self.horizon_scale_head: _HorizonScaleHead | None = (
+            _HorizonScaleHead(
+                horizon=self.horizon,
+                scale_head_hidden=self.scale_head_hidden,
+                max_log_scale=self.max_log_scale,
+                vix_exo_idx=self.vix_exo_idx,
+            )
+            if self.use_horizon_scale_head
+            else None
+        )
+        self.destat_proj: _DeStationaryRegimeProjector | None = (
+            _DeStationaryRegimeProjector(
+                n_patches=self.n_patches,
+                d_model=self.d_model,
+                destat_hidden=self.destat_hidden,
+            )
+            if self.use_destat_conditioning
+            else None
+        )
 
         h_steps = torch.arange(1, self.horizon + 1, dtype=torch.float32)
         self.register_buffer("_h_steps", h_steps.view(1, self.horizon, 1), persistent=False)
@@ -359,11 +556,41 @@ class TimeXerQR(nn.Module):
             out["mean_abs"] = sum(abs_vals) / len(abs_vals)
         return out
 
+    def _resolve_regime_stats(
+        self,
+        x_endo: torch.Tensor,
+        revin_sigma: torch.Tensor | None,
+        regime_stats: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Return ``[B, 4]`` regime statistics, deriving a causal fallback if omitted."""
+        bsz = x_endo.size(0)
+        device = x_endo.device
+        dtype = x_endo.dtype
+        if regime_stats is not None:
+            assert regime_stats.shape == (bsz, 4), (
+                f"Expected regime_stats shape {(bsz, 4)}, got {tuple(regime_stats.shape)}"
+            )
+            return regime_stats.to(device=device, dtype=dtype)
+
+        if revin_sigma is not None:
+            assert revin_sigma.shape == (bsz,), (
+                f"Expected revin_sigma shape ({bsz},), got {tuple(revin_sigma.shape)}"
+            )
+            sigma_val = revin_sigma.to(device=device, dtype=dtype).clamp_min(1e-6)
+        else:
+            sigma_val = x_endo[:, :, self.endo_ret_idx].std(dim=1, unbiased=False).clamp_min(1e-6)
+
+        ln_sigma = torch.log(sigma_val)
+        log_vol_ratio = torch.zeros_like(ln_sigma)
+        r_last = x_endo[:, -1, self.endo_ret_idx]
+        return torch.stack([ln_sigma, log_vol_ratio, r_last, r_last], dim=-1)
+
     def _encode_representation(
         self,
         x_endo: torch.Tensor,
         x_exo: torch.Tensor | None,
         x_text: torch.Tensor | None,
+        regime_stats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz = x_endo.size(0)
         if self.mode == "M2":
@@ -388,6 +615,15 @@ class TimeXerQR(nn.Module):
         patch_emb = self.embed_dropout(self.patch_proj(patches_flat) + pos_emb)  # [B, N_p, D]
         g = self.global_token.expand(bsz, 1, self.d_model).to(dtype=x_endo.dtype)  # [B, 1, D]
 
+        destat_tau: torch.Tensor | None = None
+        destat_delta: torch.Tensor | None = None
+        if self.destat_proj is not None:
+            resolved_regime = self._resolve_regime_stats(x_endo, None, regime_stats)
+            destat_tau, destat_delta, gamma_g, beta_g = self.destat_proj(resolved_regime)
+            g = (1.0 + gamma_g.to(device=g.device, dtype=g.dtype)) * g + beta_g.to(
+                device=g.device, dtype=g.dtype
+            )
+
         v_exo = self._encode_exogenous(bsz, x_exo, x_text)
         v_txt, text_has_news = self._encode_text(bsz, x_text)
         for layer in self.layers:
@@ -397,6 +633,8 @@ class TimeXerQR(nn.Module):
                 v_exo,
                 v_txt=v_txt,
                 text_has_news=text_has_news,
+                destat_tau=destat_tau,
+                destat_delta=destat_delta,
             )
 
         enc_tokens = self.final_norm(torch.cat([patch_emb, g], dim=1))  # [B, N_p + 1, D]
@@ -423,16 +661,24 @@ class TimeXerQR(nn.Module):
         x_endo: torch.Tensor,
         x_exo: torch.Tensor | None = None,
         x_text: torch.Tensor | None = None,
+        *,
+        gjr_cum_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return standardized unsorted quantile predictions ``q_tilde`` of shape ``[B, H, Q]``."""
+        del gjr_cum_sigma
         assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
         bsz, seq_len, d_endo = x_endo.shape
         assert seq_len == self.seq_len and d_endo == self.d_endo, (
             f"Expected x_endo [B, {self.seq_len}, {self.d_endo}], got {tuple(x_endo.shape)}"
         )
+        resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
 
         if self.decoding_mode == "direct":
-            flat_repr = self._encode_representation(x_endo, x_exo, x_text)
+            flat_repr = self._encode_representation(
+                x_endo, x_exo, x_text, regime_stats=resolved_regime
+            )
             raw = self.head(flat_repr).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
             return (
                 _apply_softplus_monotonicity(raw)
@@ -446,8 +692,11 @@ class TimeXerQR(nn.Module):
         cum_q: torch.Tensor | None = None
         cum_steps: list[torch.Tensor] = []
         for step in range(self.horizon):
-            flat_repr = self._encode_representation(cur_endo, cur_exo, cur_text)
+            flat_repr = self._encode_representation(
+                cur_endo, cur_exo, cur_text, regime_stats=resolved_regime
+            )
             raw_step = self.head(flat_repr).reshape(bsz, 1, self.n_quantiles)
+            raw_step = 15.0 * torch.tanh(raw_step / 15.0)
             step_q = (
                 _apply_softplus_monotonicity(raw_step)
                 if self.monotonicity_mode == "softplus"
@@ -457,7 +706,9 @@ class TimeXerQR(nn.Module):
             cum_steps.append(cum_q)
 
             if step + 1 < self.horizon:
-                pred_median = step_q[:, 0, self._median_idx]
+                pred_median = self.rollout_step_clip * torch.tanh(
+                    step_q[:, 0, self._median_idx] / self.rollout_step_clip
+                )
                 cur_endo = self._slide_endo_window(cur_endo, pred_median)
                 if cur_exo is not None:
                     cur_exo = torch.cat([cur_exo[:, 1:, :], cur_exo[:, -1:, :]], dim=1)
@@ -472,13 +723,15 @@ class TimeXerQR(nn.Module):
         x_text: torch.Tensor | None = None,
         revin_mu: torch.Tensor | None = None,
         revin_sigma: torch.Tensor | None = None,
+        *,
+        gjr_cum_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
-        q_tilde = self._forward_raw(x_endo, x_exo=x_exo, x_text=x_text)
-        bsz = q_tilde.size(0)
-
         if (revin_mu is None) != (revin_sigma is None):
             raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
+        assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
+        bsz = x_endo.size(0)
         if revin_mu is not None and revin_sigma is not None:
             assert revin_mu.shape == (bsz,), (
                 f"Expected revin_mu shape ({bsz},), got {tuple(revin_mu.shape)}"
@@ -486,12 +739,41 @@ class TimeXerQR(nn.Module):
             assert revin_sigma.shape == (bsz,), (
                 f"Expected revin_sigma shape ({bsz},), got {tuple(revin_sigma.shape)}"
             )
-            # [Драфт_отчета_v6 | Sec 3.3] Diffusion denormalization: h*mu + sqrt(h)*sigma*q_tilde
+        if gjr_cum_sigma is not None:
+            assert gjr_cum_sigma.shape == (bsz, self.horizon), (
+                f"Expected gjr_cum_sigma shape {(bsz, self.horizon)}, "
+                f"got {tuple(gjr_cum_sigma.shape)}"
+            )
+
+        resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+        q_tilde = self._forward_raw(
+            x_endo,
+            x_exo=x_exo,
+            x_text=x_text,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=resolved_regime,
+            revin_sigma=revin_sigma,
+        )
+
+        if revin_mu is not None and revin_sigma is not None:
+            # [Драфт_отчета_v6 | Sec 3.3] Diffusion denormalization: h*mu + base_scale*q_tilde
             mu = revin_mu.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
             sigma = revin_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
             h_steps = self._h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
-            sqrt_h = self._sqrt_h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
-            q_hat = h_steps * mu + sqrt_h * sigma * q_tilde  # [B, H, Q]
+            if gjr_cum_sigma is not None:
+                base_scale = gjr_cum_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(
+                    -1
+                )
+            else:
+                sqrt_h = self._sqrt_h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
+                base_scale = sqrt_h * sigma
+            if self.horizon_scale_head is not None:
+                log_mult = self.horizon_scale_head(
+                    resolved_regime.to(device=q_tilde.device, dtype=q_tilde.dtype),
+                    x_exo,
+                )
+                base_scale = base_scale * torch.exp(log_mult)
+            q_hat = h_steps * mu + base_scale * q_tilde  # [B, H, Q]
         else:
             q_hat = q_tilde
 
@@ -512,6 +794,9 @@ class TimeXerQR(nn.Module):
         x_text: torch.Tensor | None = None,
         revin_mu: torch.Tensor | None = None,
         revin_sigma: torch.Tensor | None = None,
+        *,
+        gjr_cum_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Panel wrapper for [B_dates, N, L, d_endo] -> [B_dates, N, H, Q]."""
         assert x_endo.ndim == 4, (
@@ -555,12 +840,31 @@ class TimeXerQR(nn.Module):
         else:
             sigma_flat = None
 
+        if gjr_cum_sigma is not None:
+            assert gjr_cum_sigma.shape == (b_dates, n_assets, self.horizon), (
+                f"Expected gjr_cum_sigma {(b_dates, n_assets, self.horizon)}, "
+                f"got {tuple(gjr_cum_sigma.shape)}"
+            )
+            gjr_flat: torch.Tensor | None = gjr_cum_sigma.reshape(flat_b, self.horizon)
+        else:
+            gjr_flat = None
+
+        if regime_stats is not None:
+            assert regime_stats.shape == (b_dates, n_assets, 4), (
+                f"Expected regime_stats {(b_dates, n_assets, 4)}, got {tuple(regime_stats.shape)}"
+            )
+            regime_flat: torch.Tensor | None = regime_stats.reshape(flat_b, 4)
+        else:
+            regime_flat = None
+
         out_flat = self.forward(
             x_endo_flat,
             x_exo=x_exo_flat,
             x_text=x_text_flat,
             revin_mu=mu_flat,
             revin_sigma=sigma_flat,
+            gjr_cum_sigma=gjr_flat,
+            regime_stats=regime_flat,
         )
         out = out_flat.reshape(b_dates, n_assets, self.horizon, self.n_quantiles)
         assert out.shape == (b_dates, n_assets, self.horizon, self.n_quantiles)
