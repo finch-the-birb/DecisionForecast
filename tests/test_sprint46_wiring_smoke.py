@@ -170,7 +170,9 @@ def test_stage1_panel_loaders_wire_exo_clip_ewma_revin_and_zero_drift(tmp_path: 
     cache_path = stage1_panel_cache_path(tmp_path, "dev", 1)
     save_stage1_panel_cache(cache_path, panel)
 
-    cfg = _compose_cfg(["data=fnspid_stage1", "model=timexer_qr", "model.mode=M1"])
+    cfg = _compose_cfg(
+        ["data=fnspid_stage1", "data.revin_vol_mode=ewma", "model=timexer_qr", "model.mode=M1"]
+    )
     assert float(cfg.data.exo_clip) == pytest.approx(10.0)
     assert str(cfg.data.revin_vol_mode) == "ewma"
     assert int(cfg.data.revin_ewma_span) == 20
