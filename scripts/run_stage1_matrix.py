@@ -411,6 +411,44 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Sprint 4.10 ablation: M1 LowRank-ResMoE L=60 without stationary HAR router features",
     ),
+    # Sprint 4.11 — M1.1 Direct Linear Head + TiDE+MASTER Exo + crps_norm + Proportional Sigma-CQR
+    Stage1ModelSpec(
+        name="timexer_m1_1",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_m1_1",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+            "train.val_metric=crps_norm",
+            "train.calibration.score_scale_mode=sigma",
+            "train.calibration.tail_mode=proportional",
+        ),
+        description="Sprint 4.11 ablation: M1.1 direct linear quantile head + TiDE+MASTER exo at weekly-aligned L=60 (P=10, S=5) with crps_norm & proportional sigma-CQR",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_1_har",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_m1_1",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+            "model.use_har_features=true",
+            "train.val_metric=crps_norm",
+            "train.calibration.score_scale_mode=sigma",
+            "train.calibration.tail_mode=proportional",
+        ),
+        description="Sprint 4.11 ablation: M1.1 direct linear quantile head + TiDE+MASTER exo + stationary HAR features at weekly-aligned L=60 (P=10, S=5) with crps_norm & proportional sigma-CQR",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
@@ -425,6 +463,9 @@ MODEL_ALIASES: dict[str, str] = {
     "timexer_qr_d1": "timexer_d1",
     "timexer_qr_iqf": "timexer_m1_iqf_L60",
     "timexer_qr_lowrank": "timexer_m1_lowrank_L60",
+    "timexer_m1.1": "timexer_m1_1",
+    "timexer_m1.1_har": "timexer_m1_1_har",
+    "timexer_qr_m1_1": "timexer_m1_1",
 }
 
 

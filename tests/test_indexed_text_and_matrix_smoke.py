@@ -18,7 +18,10 @@ from omegaconf import open_dict
 import scripts.run_stage1_matrix as matrix_mod
 from scripts.compare_runs import load_run_summary
 from scripts.run_stage1_matrix import (
+    MODEL_ALIASES,
+    SPECS_BY_NAME,
     STAGE1_MATRIX_SPECS,
+    _resolve_selected_specs,
     build_stage1_matrix_jobs,
     is_run_completed,
     partition_resume_jobs,
@@ -315,9 +318,42 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 23 * 3 * 5
+    assert len(abl_jobs) == 25 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
     assert len({j.run_id for j in all_jobs}) == len(all_jobs)
+
+    # 1b) Verify Sprint 4.11 M1.1 aliases and overrides
+    assert MODEL_ALIASES["timexer_m1.1"] == "timexer_m1_1"
+    assert MODEL_ALIASES["timexer_m1.1_har"] == "timexer_m1_1_har"
+    assert MODEL_ALIASES["timexer_qr_m1_1"] == "timexer_m1_1"
+    resolved_m1_1 = _resolve_selected_specs("ablations", ["timexer_m1.1", "timexer_m1.1_har", "timexer_qr_m1_1"])
+    assert [spec.name for spec in resolved_m1_1] == ["timexer_m1_1", "timexer_m1_1_har"]
+
+    assert SPECS_BY_NAME["timexer_m1_1"].overrides == (
+        "model=timexer_qr_m1_1",
+        "model.mode=M1",
+        "data.lookback_T=60",
+        "data.patch_len=10",
+        "data.patch_stride=5",
+        "model.patch_len=10",
+        "model.patch_stride=5",
+        "train.val_metric=crps_norm",
+        "train.calibration.score_scale_mode=sigma",
+        "train.calibration.tail_mode=proportional",
+    )
+    assert SPECS_BY_NAME["timexer_m1_1_har"].overrides == (
+        "model=timexer_qr_m1_1",
+        "model.mode=M1",
+        "data.lookback_T=60",
+        "data.patch_len=10",
+        "data.patch_stride=5",
+        "model.patch_len=10",
+        "model.patch_stride=5",
+        "model.use_har_features=true",
+        "train.val_metric=crps_norm",
+        "train.calibration.score_scale_mode=sigma",
+        "train.calibration.tail_mode=proportional",
+    )
 
     # 2) Verify every unique neural spec in STAGE1_MATRIX_SPECS composes cleanly in Hydra
     for spec in STAGE1_MATRIX_SPECS:
