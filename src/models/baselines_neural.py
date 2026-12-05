@@ -3,7 +3,8 @@
 Grounded in:
 - [models/TSmodels/Linear.pdf | p. 3-4 | Sec. 3] (DLinear moving-average decomposition)
 - [models/TSmodels/PatchTST.pdf | p. 4-5 | Fig. 1 & Sec. 3] (Channel-independent patching)
-- [models/TSmodels/iTransformer.pdf | p. 4-5 | Eq. (1) & Fig. 4] (Inverted variate tokenization)
+- [models/TSmodels/SOTA/iTransformer_2024.pdf | p. 3-6 | Eq. (1) & Fig. 4] (Inverted variate tokenization)
+- [models/TSmodels/SOTA/Moirai_2024.pdf | p. 4 | Sec. 3.1.2] (Variate identity disambiguation)
 - [models/multimodal/Time-MMD.pdf | p. 6-7, 26 | Sec. 3.1-3.2 & Fig. 5] (Late fusion)
 - [models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | p. 5 | Eq. (2.1)-(2.2)]
 - [Articles/text/Драфт_отчета_v6.md | Sec. 2, 3.3, 5.1]
@@ -202,6 +203,7 @@ class DLinearQR(nn.Module):
         kernel_size: int = 25,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         individual: bool = False,
+        per_horizon_channel_agg: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
@@ -216,6 +218,7 @@ class DLinearQR(nn.Module):
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
         self.individual = bool(individual)
+        self.per_horizon_channel_agg = bool(per_horizon_channel_agg)
 
         self.decomp = _SeriesDecomp(self.kernel_size)
         out_features = self.horizon * self.n_quantiles
@@ -229,7 +232,21 @@ class DLinearQR(nn.Module):
         else:
             self.linear_seasonal = _make_uniform_linear(self.seq_len, out_features)
             self.linear_trend = _make_uniform_linear(self.seq_len, out_features)
-        self.channel_agg = _make_uniform_linear(self.total_channels, 1)
+        if self.per_horizon_channel_agg:
+            self.channel_agg: nn.Linear | None = None
+            self.channel_agg_h: nn.Parameter | None = nn.Parameter(
+                torch.full(
+                    (self.horizon, self.total_channels),
+                    1.0 / float(self.total_channels),
+                )
+            )
+            self.channel_agg_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.horizon, 1)
+            )
+        else:
+            self.channel_agg = _make_uniform_linear(self.total_channels, 1)
+            self.channel_agg_h = None
+            self.channel_agg_bias = None
         _register_horizon_buffers(self, self.horizon)
 
     def _forward_raw(
@@ -256,6 +273,17 @@ class DLinearQR(nn.Module):
             assert isinstance(self.linear_seasonal, nn.Linear)
             assert isinstance(self.linear_trend, nn.Linear)
             per_ch = self.linear_seasonal(s_ch) + self.linear_trend(t_ch)  # [B, C, H * Q]
+        if self.per_horizon_channel_agg:
+            assert self.channel_agg_h is not None and self.channel_agg_bias is not None
+            per_ch_hq = per_ch.view(
+                bsz, self.total_channels, self.horizon, self.n_quantiles
+            )  # [B, C, H, Q]
+            agg_w = self.channel_agg_h.to(device=per_ch.device, dtype=per_ch.dtype)
+            agg_b = self.channel_agg_bias.to(device=per_ch.device, dtype=per_ch.dtype)
+            out_hq = torch.einsum("bchq,hc->bhq", per_ch_hq, agg_w) + agg_b
+            assert out_hq.shape == (bsz, self.horizon, self.n_quantiles)
+            return out_hq
+        assert self.channel_agg is not None
         mixed_q = self.channel_agg(per_ch.transpose(1, 2)).squeeze(-1)  # [B, H * Q]
         return mixed_q.reshape(bsz, self.horizon, self.n_quantiles)
 
@@ -321,6 +349,7 @@ class PatchTSTQR(nn.Module):
         dropout: float = 0.1,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         use_instance_norm: bool = True,
+        per_horizon_channel_agg: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < patch_len or patch_len < 1 or patch_stride < 1:
@@ -353,6 +382,7 @@ class PatchTSTQR(nn.Module):
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
         self.use_instance_norm = bool(use_instance_norm)
+        self.per_horizon_channel_agg = bool(per_horizon_channel_agg)
 
         self.patch_proj = nn.Linear(self.patch_len, self.d_model)
         self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, self.d_model) * 0.02)
@@ -377,7 +407,21 @@ class PatchTSTQR(nn.Module):
             enable_nested_tensor=False,
         )
         self.head = nn.Linear(self.n_patches * self.d_model, self.horizon * self.n_quantiles)
-        self.channel_agg = nn.Linear(self.total_channels, 1)
+        if self.per_horizon_channel_agg:
+            self.channel_agg: nn.Linear | None = None
+            self.channel_agg_h: nn.Parameter | None = nn.Parameter(
+                torch.full(
+                    (self.horizon, self.total_channels),
+                    1.0 / float(self.total_channels),
+                )
+            )
+            self.channel_agg_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.horizon, 1)
+            )
+        else:
+            self.channel_agg = nn.Linear(self.total_channels, 1)
+            self.channel_agg_h = None
+            self.channel_agg_bias = None
         _register_horizon_buffers(self, self.horizon)
 
     def _forward_raw(
@@ -407,6 +451,17 @@ class PatchTSTQR(nn.Module):
         per_channel_q = self.head(flat_z).reshape(
             bsz, self.total_channels, self.horizon * self.n_quantiles
         )  # [B, C, H * Q]
+        if self.per_horizon_channel_agg:
+            assert self.channel_agg_h is not None and self.channel_agg_bias is not None
+            per_ch_hq = per_channel_q.view(
+                bsz, self.total_channels, self.horizon, self.n_quantiles
+            )  # [B, C, H, Q]
+            agg_w = self.channel_agg_h.to(device=per_channel_q.device, dtype=per_channel_q.dtype)
+            agg_b = self.channel_agg_bias.to(device=per_channel_q.device, dtype=per_channel_q.dtype)
+            out_hq = torch.einsum("bchq,hc->bhq", per_ch_hq, agg_w) + agg_b
+            assert out_hq.shape == (bsz, self.horizon, self.n_quantiles)
+            return out_hq
+        assert self.channel_agg is not None
         mixed_q = self.channel_agg(per_channel_q.transpose(1, 2)).squeeze(-1)  # [B, H * Q]
         return mixed_q.reshape(bsz, self.horizon, self.n_quantiles)
 
@@ -469,6 +524,7 @@ class iTransformerQR(nn.Module):
         dropout: float = 0.1,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         use_instance_norm: bool = True,
+        use_variate_emb: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
@@ -485,9 +541,15 @@ class iTransformerQR(nn.Module):
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
         self.use_instance_norm = bool(use_instance_norm)
+        self.use_variate_emb = bool(use_variate_emb)
 
-        # [iTransformer.pdf | p. 4 | Eq. (1)] Variate tokenization Linear(L, D) without pos emb
+        # [iTransformer_2024.pdf | p. 4 | Eq. (1)] Variate tokenization + optional variate ID
         self.variate_embed = nn.Linear(self.seq_len, self.d_model)
+        self.variate_id_emb: nn.Parameter | None = (
+            nn.Parameter(torch.randn(1, self.total_channels, self.d_model) * 0.02)
+            if self.use_variate_emb
+            else None
+        )
         self.embed_dropout = nn.Dropout(dropout)
 
         encoder_layer = nn.TransformerEncoderLayer(
@@ -517,7 +579,12 @@ class iTransformerQR(nn.Module):
         if self.use_instance_norm:
             x_num = _channel_instance_norm(x_num)
         bsz = x_num.size(0)
-        variate_tokens = self.embed_dropout(self.variate_embed(x_num.transpose(1, 2)))  # [B, C, D]
+        raw_tokens = self.variate_embed(x_num.transpose(1, 2))  # [B, C, D]
+        if self.variate_id_emb is not None:
+            raw_tokens = raw_tokens + self.variate_id_emb.to(
+                device=raw_tokens.device, dtype=raw_tokens.dtype
+            )
+        variate_tokens = self.embed_dropout(raw_tokens)  # [B, C, D]
         encoded = self.encoder(variate_tokens)  # [B, C, D]
         target_token = encoded[:, 0, :]  # [B, D] endogenous return variate token
         q_tilde = self.head(target_token).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
