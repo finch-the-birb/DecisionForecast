@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Metric-agnostic Markdown table generator for summary.json and oos_report.json."""
 
 from __future__ import annotations
@@ -161,6 +160,18 @@ def build_markdown_table(
     return "\n".join(lines)
 
 
+def _summarize_group_shas(members: list[RunSummary], valid: list[RunSummary]) -> str:
+    source = valid if valid else members
+    unique_shas = sorted({m.git_sha for m in source if m.git_sha and m.git_sha != "—"})
+    if not unique_shas:
+        return "—"
+    if len(unique_shas) == 1:
+        if unique_shas[0].lower() == "unknown":
+            return f"UNKNOWN({unique_shas[0]})"
+        return unique_shas[0]
+    return f"MIXED({len(unique_shas)}):{','.join(unique_shas)}"
+
+
 def build_seed_aggregated_table(
     runs: list[RunSummary],
     metric_keys: list[str] | None = None,
@@ -180,36 +191,38 @@ def build_seed_aggregated_table(
         else metric_keys
     )
 
-    rows_data: list[tuple[str, int, int, dict[str, list[float]]]] = []
+    rows_data: list[tuple[str, str, int, int, dict[str, list[float]]]] = []
     for group_id, members in grouped.items():
         valid = [m for m in members if m.status_label == "OK"]
         invalid_count = len(members) - len(valid)
+        sha_label = _summarize_group_shas(members, valid)
         metric_vals: dict[str, list[float]] = {}
         for col in columns:
             vals = [float(m.metrics[col]) for m in valid if col in m.metrics and _is_finite_number(m.metrics[col])]
             if vals:
                 metric_vals[col] = vals
-        rows_data.append((group_id, len(valid), invalid_count, metric_vals))
+        rows_data.append((group_id, sha_label, len(valid), invalid_count, metric_vals))
 
     if sort_by is None:
         rows_data.sort(key=lambda item: item[0])
     else:
         rows_data.sort(
             key=lambda item: (
-                0 if sort_by in item[3] else 1,
-                statistics.mean(item[3][sort_by]) if sort_by in item[3] else 0.0,
+                0 if sort_by in item[4] else 1,
+                statistics.mean(item[4][sort_by]) if sort_by in item[4] else 0.0,
                 item[0],
             )
         )
 
-    headers = ["group_id", "n_ok", "n_invalid", *columns]
+    headers = ["group_id", "git_shas", "n_ok", "n_invalid", *columns]
     lines = [
         "| " + " | ".join(_escape_md(h) for h in headers) + " |",
         "| " + " | ".join("---" for _ in headers) + " |",
     ]
-    for group_id, n_ok, n_invalid, metric_vals in rows_data:
+    for group_id, sha_label, n_ok, n_invalid, metric_vals in rows_data:
         row = [
             _escape_md(group_id),
+            _escape_md(sha_label),
             str(n_ok),
             str(n_invalid),
             *(_format_mean_std(metric_vals.get(col, [])) for col in columns),

@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from src.utils.run_summary import resolve_git_sha
+
 log = logging.getLogger("run_stage1_matrix")
 
 DEFAULT_FOLDS: tuple[int, ...] = (1, 2, 3)
@@ -358,6 +360,57 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Sprint 4.9 ablation: M1 IQF-ResMoE L=60 without causal HAR router features",
     ),
+    # Sprint 4.10 — M1 LowRank-ResMoE + Stationary HAR + crps_norm + Proportional Sigma-CQR
+    Stage1ModelSpec(
+        name="timexer_m1_lowrank_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_lowrank",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+            "train.val_metric=crps_norm",
+            "train.calibration.score_scale_mode=sigma",
+            "train.calibration.tail_mode=proportional",
+        ),
+        description="Sprint 4.10 ablation: M1 LowRank-ResMoE + TiDE+MASTER exo at weekly-aligned L=60 (P=10, S=5) with crps_norm & proportional sigma-CQR",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_lowrank_L96",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_lowrank",
+            "model.mode=M1",
+            "train.val_metric=crps_norm",
+            "train.calibration.score_scale_mode=sigma",
+            "train.calibration.tail_mode=proportional",
+        ),
+        description="Sprint 4.10 ablation: M1 LowRank-ResMoE + TiDE+MASTER exo at default L=96 (P=16, S=8) with crps_norm & proportional sigma-CQR",
+    ),
+    Stage1ModelSpec(
+        name="timexer_m1_lowrank_L60_no_har",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_qr_lowrank",
+            "model.mode=M1",
+            "data.lookback_T=60",
+            "data.patch_len=10",
+            "data.patch_stride=5",
+            "model.patch_len=10",
+            "model.patch_stride=5",
+            "model.use_har_features=false",
+            "train.val_metric=crps_norm",
+            "train.calibration.score_scale_mode=sigma",
+            "train.calibration.tail_mode=proportional",
+        ),
+        description="Sprint 4.10 ablation: M1 LowRank-ResMoE L=60 without stationary HAR router features",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
@@ -371,11 +424,98 @@ MODEL_ALIASES: dict[str, str] = {
     "timexer_qr_m0": "timexer_m0",
     "timexer_qr_d1": "timexer_d1",
     "timexer_qr_iqf": "timexer_m1_iqf_L60",
+    "timexer_qr_lowrank": "timexer_m1_lowrank_L60",
 }
 
 
-def is_run_completed(summary_path: Path) -> bool:
-    """Return True only if ``summary.json`` exists with ``status=='ok'`` and ``nan_detected==False``."""
+def _read_git_head_pure_python(repo_root: Path) -> str | None:
+    """Resolve 12-char HEAD git SHA directly from ``.git`` without spawning subprocesses."""
+    cur = repo_root.resolve()
+    dot_git: Path | None = None
+    for candidate_dir in (cur, *cur.parents):
+        cand = candidate_dir / ".git"
+        if cand.exists():
+            dot_git = cand
+            break
+    if dot_git is None:
+        return None
+
+    try:
+        if dot_git.is_file():
+            raw_ptr = dot_git.read_text(encoding="utf-8").strip()
+            if not raw_ptr.lower().startswith("gitdir:"):
+                return None
+            git_dir = (dot_git.parent / raw_ptr.split(":", 1)[1].strip()).resolve()
+        elif dot_git.is_dir():
+            git_dir = dot_git.resolve()
+        else:
+            return None
+
+        common_dir = git_dir
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file():
+            rel_common = commondir_file.read_text(encoding="utf-8").strip()
+            if rel_common:
+                common_dir = (git_dir / rel_common).resolve()
+
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head_val = head_file.read_text(encoding="utf-8").strip()
+        if not head_val:
+            return None
+        if not head_val.startswith("ref:"):
+            return head_val[:12]
+
+        ref_rel = head_val.split(":", 1)[1].strip()
+        for base_dir in (git_dir, common_dir):
+            ref_file = base_dir / ref_rel
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                if sha:
+                    return sha[:12]
+
+        packed = common_dir / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                clean = line.strip()
+                if not clean or clean.startswith(("#", "^")):
+                    continue
+                parts = clean.split()
+                if len(parts) >= 2 and parts[1] == ref_rel:
+                    return parts[0][:12]
+    except OSError:
+        return None
+    return None
+
+
+def get_git_sha(repo_root: Path = REPO_ROOT) -> str:
+    """Return current HEAD git SHA for SHA-purity verification."""
+    pure_sha = _read_git_head_pure_python(Path(repo_root))
+    if pure_sha:
+        return pure_sha
+    return resolve_git_sha(repo_root)
+
+
+def _git_shas_match(actual_sha: str, expected_sha: str) -> bool:
+    actual = actual_sha.strip().lower()
+    expected = expected_sha.strip().lower()
+    if not actual or not expected or actual == "unknown" or expected == "unknown":
+        return False
+    return (
+        actual == expected
+        or actual.startswith(expected)
+        or expected.startswith(actual)
+    )
+
+
+def is_run_completed(
+    summary_path: Path,
+    *,
+    expected_git_sha: str | None = None,
+    allow_mixed_sha: bool = False,
+) -> bool:
+    """Return True only if ``summary.json`` exists with ``status=='ok'``, ``nan_detected==False``, and matching ``git_sha``."""
     if not summary_path.is_file():
         return False
     try:
@@ -389,6 +529,10 @@ def is_run_completed(summary_path: Path) -> bool:
         return False
     if payload.get("nan_detected") is not False:
         return False
+    if expected_git_sha is not None and not allow_mixed_sha:
+        actual_sha = str(payload.get("git_sha", "")).strip()
+        if not _git_shas_match(actual_sha, expected_git_sha):
+            return False
     metrics = payload.get("metrics")
     if isinstance(metrics, dict):
         for val in metrics.values():
@@ -543,12 +687,21 @@ def build_stage1_matrix_jobs(
     return jobs
 
 
-def partition_resume_jobs(jobs: Sequence[Stage1Job]) -> tuple[list[Stage1Job], list[Stage1Job]]:
+def partition_resume_jobs(
+    jobs: Sequence[Stage1Job],
+    *,
+    expected_git_sha: str | None = None,
+    allow_mixed_sha: bool = False,
+) -> tuple[list[Stage1Job], list[Stage1Job]]:
     """Split jobs into ``(pending, skipped)`` based on completed ``summary.json`` files."""
     pending: list[Stage1Job] = []
     skipped: list[Stage1Job] = []
     for job in jobs:
-        if is_run_completed(job.summary_path):
+        if is_run_completed(
+            job.summary_path,
+            expected_git_sha=expected_git_sha,
+            allow_mixed_sha=allow_mixed_sha,
+        ):
             skipped.append(job)
         else:
             pending.append(job)
@@ -653,6 +806,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Stop executing remaining jobs after the first non-zero exit code.",
     )
+    parser.add_argument(
+        "--allow-mixed-sha",
+        action="store_true",
+        default=False,
+        help="Allow resume-skipping completed runs whose summary.json git_sha differs from HEAD.",
+    )
     return parser
 
 
@@ -682,7 +841,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_hydra_overrides=args.extra_hydra_override,
         extra_econometric_args=args.extra_econometric_arg,
     )
-    pending, skipped = partition_resume_jobs(jobs)
+    expected_git_sha = None if args.allow_mixed_sha else get_git_sha()
+    pending, skipped = partition_resume_jobs(
+        jobs,
+        expected_git_sha=expected_git_sha,
+        allow_mixed_sha=bool(args.allow_mixed_sha),
+    )
 
     for job in skipped:
         print(f"SKIP {job.run_id} ({job.summary_path})")

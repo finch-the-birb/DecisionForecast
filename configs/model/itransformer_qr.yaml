@@ -12,6 +12,7 @@ e_layers: 2
 d_ff: 256
 dropout: 0.1
 use_instance_norm: false
+use_variate_emb: true
 
 quantiles:
   - 0.005

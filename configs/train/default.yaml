@@ -15,7 +15,7 @@ scheduler:
   min_lr_ratio: 0.05
 num_workers: 4  # CPU prefetch; Dataset stays on CPU (no CUDA in workers)
 patience: 5
-val_metric: crps  # Target metric for Val-1 early stopping / checkpointing: crps | wql | winkler | fz0 | mean_pinball | loss
+val_metric: crps  # Target metric for Val-1 early stopping / checkpointing: crps_norm | crps | wql | winkler | fz0 | mean_pinball | loss
 eval_every: 1
 grad_clip: 1.0
 
@@ -31,6 +31,7 @@ calibration:
   window_size: 250
   scale_gamma_by_horizon: true
   score_scale_mode: none
+  tail_mode: flat
 
 mlflow:
   enabled: true
