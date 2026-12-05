@@ -24,6 +24,8 @@ CALIBRATION_MODES: frozenset[str] = frozenset(
 )
 ScoreScaleMode = Literal["none", "spread", "sigma"]
 _SCORE_SCALE_MODES: frozenset[str] = frozenset({"none", "spread", "sigma"})
+TailShiftMode = Literal["flat", "proportional", "endpoint_only"]
+_TAIL_SHIFT_MODES: frozenset[str] = frozenset({"flat", "proportional", "endpoint_only"})
 
 
 @dataclass(frozen=True)
@@ -227,6 +229,13 @@ def _validate_score_scale_args(score_scale_mode: str, scale_floor: float) -> Non
         )
     if not np.isfinite(scale_floor) or float(scale_floor) <= 0.0:
         raise ValueError(f"scale_floor must be finite and > 0, got {scale_floor}")
+
+
+def _validate_tail_mode(tail_mode: str) -> None:
+    if tail_mode not in _TAIL_SHIFT_MODES:
+        raise ValueError(
+            f"Unsupported tail_mode {tail_mode!r}; expected one of {sorted(_TAIL_SHIFT_MODES)}"
+        )
 
 
 def _clip_positive_scale(arr: np.ndarray, scale_floor: float) -> np.ndarray:
@@ -685,6 +694,89 @@ def _validate_cal_panel_inputs(
     return q_cal_arr, y_cal_arr, v_cal
 
 
+def _apply_tail_calibration_shifts(
+    q_raw: np.ndarray,
+    taus: tuple[float, ...],
+    idx_low: int,
+    idx_high: int,
+    eta_left: np.ndarray,
+    eta_right: np.ndarray,
+    *,
+    alpha: float,
+    tail_mode: TailShiftMode = "flat",
+) -> np.ndarray:
+    """Apply quantile-localized conformal shifts to full quantile grid ``[..., Q]``.
+
+    - ``"flat"``: legacy uniform translation of all ``tau <= alpha/2`` by ``-eta_left``
+      and ``tau >= 1 - alpha/2`` by ``+eta_right``.
+    - ``"endpoint_only"``: shifts ``idx_low`` and ``idx_high`` directly while keeping
+      outer tail quantiles ``j < idx_low`` at ``min(q_raw[..., j], lower_target)`` and
+      ``j > idx_high`` at ``max(q_raw[..., j], upper_target)``.
+    - ``"proportional"``: scales outer tail gaps ``(q_low - q_j)`` and ``(q_j - q_high)``
+      proportionally to the calibrated half-spread ratio relative to the median
+      (grounded in [Liu_Luger_2026 | Eq. (10)] quantile scale dynamics).
+    """
+    _validate_tail_mode(tail_mode)
+    quantiles_cal = q_raw.copy()
+    if tail_mode == "flat":
+        tau_arr = np.asarray(taus, dtype=np.float64)
+        left_tail_mask = tau_arr <= (alpha / 2.0 + 1e-9)
+        right_tail_mask = tau_arr >= (1.0 - alpha / 2.0 - 1e-9)
+        quantiles_cal[..., left_tail_mask] -= eta_left[..., None]
+        quantiles_cal[..., right_tail_mask] += eta_right[..., None]
+        return quantiles_cal
+
+    lower_target = q_raw[..., idx_low] - eta_left
+    upper_target = q_raw[..., idx_high] + eta_right
+    quantiles_cal[..., idx_low] = lower_target
+    quantiles_cal[..., idx_high] = upper_target
+
+    if tail_mode == "endpoint_only":
+        if idx_low > 0:
+            quantiles_cal[..., :idx_low] = np.minimum(
+                q_raw[..., :idx_low], lower_target[..., None]
+            )
+        if idx_high + 1 < q_raw.shape[-1]:
+            quantiles_cal[..., idx_high + 1 :] = np.maximum(
+                q_raw[..., idx_high + 1 :], upper_target[..., None]
+            )
+        return quantiles_cal
+
+    # tail_mode == "proportional"
+    tau_arr = np.asarray(taus, dtype=np.float64)
+    med_matches = np.flatnonzero(np.isclose(tau_arr, 0.50, rtol=0.0, atol=1e-9))
+    if med_matches.size > 0:
+        q_med = q_raw[..., int(med_matches[0])]
+    else:
+        q_med = 0.5 * (q_raw[..., idx_low] + q_raw[..., idx_high])
+
+    if idx_low > 0:
+        gap_left = np.maximum(
+            q_raw[..., idx_low : idx_low + 1] - q_raw[..., :idx_low], 0.0
+        )
+        ratio_left = np.clip(
+            (q_med - lower_target) / np.maximum(q_med - q_raw[..., idx_low], 1e-6),
+            0.25,
+            4.0,
+        )
+        quantiles_cal[..., :idx_low] = (
+            lower_target[..., None] - ratio_left[..., None] * gap_left
+        )
+    if idx_high + 1 < q_raw.shape[-1]:
+        gap_right = np.maximum(
+            q_raw[..., idx_high + 1 :] - q_raw[..., idx_high : idx_high + 1], 0.0
+        )
+        ratio_right = np.clip(
+            (upper_target - q_med) / np.maximum(q_raw[..., idx_high] - q_med, 1e-6),
+            0.25,
+            4.0,
+        )
+        quantiles_cal[..., idx_high + 1 :] = (
+            upper_target[..., None] + ratio_right[..., None] * gap_right
+        )
+    return quantiles_cal
+
+
 def _finalize_panel_result(
     *,
     q_test_arr: np.ndarray,
@@ -708,6 +800,7 @@ def _finalize_panel_result(
     rearrange_quantiles: bool = True,
     pre_fix_inversion_mask: np.ndarray | None = None,
     pre_guard_neg_es_mask: np.ndarray | None = None,
+    tail_mode: TailShiftMode = "flat",
 ) -> AsymmetricCQRACIResult:
     t_test, n_tickers, n_horizons, _ = q_test_arr.shape
     valid_3d = np.broadcast_to(v_test[:, :, None], (t_test, n_tickers, n_horizons))
@@ -745,12 +838,16 @@ def _finalize_panel_result(
         neg_es_rate = 0.0
         frac_alpha_at_floor = 0.0
 
-    quantiles_cal = q_test_arr.copy()  # [T_test, N, H, Q]
-    tau_arr = np.asarray(taus, dtype=np.float64)
-    left_tail_mask = tau_arr <= (alpha / 2.0 + 1e-9)
-    right_tail_mask = tau_arr >= (1.0 - alpha / 2.0 - 1e-9)
-    quantiles_cal[..., left_tail_mask] -= eta_left[..., None]
-    quantiles_cal[..., right_tail_mask] += eta_right[..., None]
+    quantiles_cal = _apply_tail_calibration_shifts(
+        q_test_arr,
+        taus,
+        idx_low,
+        idx_high,
+        eta_left,
+        eta_right,
+        alpha=alpha,
+        tail_mode=tail_mode,
+    )
 
     if rearrange_quantiles:
         quantiles_cal = np.sort(quantiles_cal, axis=-1)
@@ -854,6 +951,7 @@ def calibrate_panel_raw_passthrough(
         alpha_right_traj=alpha_right_traj,
         es_raw_panel=es_raw_panel,
         es_cal=es_cal,
+        tail_mode="flat",
     )
 
 
@@ -871,6 +969,7 @@ def calibrate_panel_static_split_cqr(
     scale_cal: np.ndarray | None = None,
     scale_test: np.ndarray | None = None,
     scale_floor: float = 1e-4,
+    tail_mode: TailShiftMode = "flat",
 ) -> AsymmetricCQRACIResult:
     """Axis 4 C1 (Cal-1 Static Split-CQR, Romano et al. 2019 Eq. 9-11).
 
@@ -879,6 +978,7 @@ def calibrate_panel_static_split_cqr(
     applies them across Test dates with Patton Eq. (6) domain guards and quantile rearrangement.
     """
     _validate_score_scale_args(score_scale_mode, scale_floor)
+    _validate_tail_mode(tail_mode)
     taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
         test_preds,
         test_targets,
@@ -1016,6 +1116,7 @@ def calibrate_panel_static_split_cqr(
         alpha_right_traj=alpha_right_traj,
         es_raw_panel=es_raw_panel,
         es_cal=es_cal,
+        tail_mode=tail_mode,
     )
 
 
@@ -1037,6 +1138,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     scale_cal: np.ndarray | None = None,
     scale_test: np.ndarray | None = None,
     scale_floor: float = 1e-4,
+    tail_mode: TailShiftMode = "flat",
 ) -> AsymmetricCQRACIResult:
     """Calibrate a panel ``[T, N, H, Q]`` independently per ticker ``k`` and horizon ``h``.
 
@@ -1045,6 +1147,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     calibrated Expected Shortfall via composite trapezoidal rule + ``eta_left``.
     """
     _validate_score_scale_args(score_scale_mode, scale_floor)
+    _validate_tail_mode(tail_mode)
     taus, idx_low, idx_high, q_test_arr, y_test_arr, v_test = _validate_test_panel_inputs(
         q_test,
         y_test,
@@ -1150,4 +1253,5 @@ def calibrate_panel_asymmetric_cqr_aci(
         alpha_right_traj=alpha_right_traj,
         es_raw_panel=es_raw_panel,
         es_cal=es_cal,
+        tail_mode=tail_mode,
     )
