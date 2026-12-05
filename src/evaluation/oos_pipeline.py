@@ -23,8 +23,10 @@ from typing import Any, Literal
 import numpy as np
 
 from src.evaluation.asymmetric_cqr_aci import (
+    _TAIL_SHIFT_MODES,
     CALIBRATION_MODES,
     ScoreScaleMode,
+    TailShiftMode,
     calibrate_panel_asymmetric_cqr_aci,
     calibrate_panel_raw_passthrough,
     calibrate_panel_static_split_cqr,
@@ -51,6 +53,72 @@ _COMPARISON_METRICS: tuple[str, ...] = ("fz0", "wql", "winkler", "crps")
 _PASS_RATE_ALPHA: float = 0.05
 
 
+def _validate_fold_sigma_shape(
+    sigma: np.ndarray,
+    *,
+    t_len: int,
+    n_assets: int,
+    n_horizons: int,
+    name: str,
+) -> None:
+    sg = np.asarray(sigma)
+    allowed = (
+        (t_len,),
+        (t_len, n_assets),
+        (t_len, n_assets, n_horizons),
+    )
+    if sg.shape not in allowed:
+        raise ValueError(
+            f"{name} must have shape {(t_len,)}, {(t_len, n_assets)}, or {(t_len, n_assets, n_horizons)}, got {sg.shape}"
+        )
+
+
+def _reduce_sigma_to_1d(
+    sigma: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    name: str = "sigma",
+) -> np.ndarray:
+    """Reduce 1D ``[T]``, 2D ``[T, N]``, or 3D ``[T, N, H]`` volatility to 1D ``[T]`` GW instrument."""
+    arr = np.asarray(sigma, dtype=np.float64)
+    vm = np.asarray(valid_mask, dtype=bool)
+    t_len, n_tickers = vm.shape
+    if arr.ndim == 1:
+        if arr.shape != (t_len,):
+            raise ValueError(f"{name} must have shape ({t_len},), got {arr.shape}")
+        return arr
+    if arr.ndim == 2:
+        if arr.shape != (t_len, n_tickers):
+            raise ValueError(
+                f"{name} must have shape {(t_len, n_tickers)}, got {arr.shape}"
+            )
+        panel_2d = arr
+    elif arr.ndim == 3:
+        if arr.shape[:2] != (t_len, n_tickers) or arr.shape[2] < 1:
+            raise ValueError(
+                f"{name} must have leading shape {(t_len, n_tickers)} and H>=1, got {arr.shape}"
+            )
+        panel_2d = arr[:, :, 0]
+    else:
+        raise ValueError(f"{name} must be 1D, 2D, or 3D, got shape {arr.shape}")
+
+    finite_valid = vm & np.isfinite(panel_2d)
+    counts = np.sum(finite_valid, axis=1)
+    sums = np.sum(np.where(finite_valid, panel_2d, 0.0), axis=1)
+
+    finite_any = np.isfinite(panel_2d)
+    any_counts = np.sum(finite_any, axis=1)
+    fallback = np.where(
+        any_counts > 0,
+        np.sum(np.where(finite_any, panel_2d, 0.0), axis=1) / np.maximum(any_counts, 1),
+        0.0,
+    )
+    return np.asarray(
+        np.where(counts > 0, sums / np.maximum(counts, 1), fallback),
+        dtype=np.float64,
+    )
+
+
 @dataclass(frozen=True)
 class FoldPredictions:
     """Validation-2 and Test predictions for one walk-forward fold."""
@@ -63,7 +131,8 @@ class FoldPredictions:
     test_targets: np.ndarray  # [T_test, N, H]
     test_valid: np.ndarray  # [T_test, N]
     msg_vol_test: np.ndarray | None = None  # [T_test]
-    sigma_test: np.ndarray | None = None  # [T_test]
+    sigma_test: np.ndarray | None = None  # [T_test] | [T_test, N] | [T_test, N, H]
+    sigma_cal: np.ndarray | None = None  # [T_val2] | [T_val2, N] | [T_val2, N, H]
 
     def __post_init__(self) -> None:
         if int(self.fold_id) < 1:
@@ -109,11 +178,21 @@ class FoldPredictions:
                     f"msg_vol_test must have shape ({t_test},), got {mv.shape}"
                 )
         if self.sigma_test is not None:
-            sg = np.asarray(self.sigma_test)
-            if sg.shape != (t_test,):
-                raise ValueError(
-                    f"sigma_test must have shape ({t_test},), got {sg.shape}"
-                )
+            _validate_fold_sigma_shape(
+                self.sigma_test,
+                t_len=t_test,
+                n_assets=n_assets,
+                n_horizons=n_horizons,
+                name="sigma_test",
+            )
+        if self.sigma_cal is not None:
+            _validate_fold_sigma_shape(
+                self.sigma_cal,
+                t_len=t_val2,
+                n_assets=n_assets,
+                n_horizons=n_horizons,
+                name="sigma_cal",
+            )
 
 
 def _validate_quantiles(quantiles: Sequence[float]) -> np.ndarray:
@@ -146,6 +225,7 @@ def stitch_calibrated_oos_folds(
         "raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"
     ] = "asymmetric_cqr_aci",
     score_scale_mode: ScoreScaleMode = "none",
+    tail_mode: TailShiftMode = "flat",
 ) -> dict[str, np.ndarray]:
     """Calibrate each fold isolated on its own Val-2 split and stitch Test trajectories chronologically."""
     if not folds:
@@ -158,6 +238,10 @@ def stitch_calibrated_oos_folds(
         raise ValueError(
             f"Unsupported score_scale_mode {score_scale_mode!r}; expected one of ['none', 'sigma', 'spread']"
         )
+    if tail_mode not in _TAIL_SHIFT_MODES:
+        raise ValueError(
+            f"Unsupported tail_mode {tail_mode!r}; expected one of {sorted(_TAIL_SHIFT_MODES)}"
+        )
 
     taus = _validate_quantiles(quantiles)
     ordered_folds = sorted(folds, key=lambda f: int(f.fold_id))
@@ -166,6 +250,8 @@ def stitch_calibrated_oos_folds(
     ref_shape: tuple[int, int, int] | None = None
     has_msg_vol: list[bool] = []
     has_sigma: list[bool] = []
+    has_sigma_cal: list[bool] = []
+    fold_eff_modes: list[ScoreScaleMode] = []
 
     raw_preds_parts: list[np.ndarray] = []
     cal_preds_parts: list[np.ndarray] = []
@@ -207,8 +293,10 @@ def stitch_calibrated_oos_folds(
                 f"Fold {fid} dims (N, H, Q)={panel_dims} do not match fold 1 dims {ref_shape}"
             )
 
+        has_sigma_cal.append(fold.sigma_cal is not None)
         # Strictly fold-isolated Val-2 -> Test Axis 4 calibration (zero cross-fold leakage).
         if calibration_mode == "raw":
+            fold_eff_modes.append("none")
             cal_res = calibrate_panel_raw_passthrough(
                 test_preds,
                 test_targets,
@@ -217,9 +305,25 @@ def stitch_calibrated_oos_folds(
                 test_valid_mask=test_valid,
             )
         elif calibration_mode == "static_split_cqr":
+            can_use_sigma = (
+                score_scale_mode == "sigma"
+                and fold.sigma_cal is not None
+                and fold.sigma_test is not None
+            )
+            effective_scale_mode: ScoreScaleMode = (
+                "spread"
+                if (score_scale_mode == "sigma" and not can_use_sigma)
+                else score_scale_mode
+            )
+            fold_eff_modes.append(effective_scale_mode)
+            scale_cal_fold = (
+                fold.sigma_cal
+                if (effective_scale_mode == "sigma" and fold.sigma_cal is not None)
+                else None
+            )
             scale_test_fold = (
                 fold.sigma_test
-                if (score_scale_mode == "sigma" and fold.sigma_test is not None)
+                if (effective_scale_mode == "sigma" and fold.sigma_test is not None)
                 else None
             )
             cal_res = calibrate_panel_static_split_cqr(
@@ -231,14 +335,32 @@ def stitch_calibrated_oos_folds(
                 alpha=alpha,
                 val_valid_mask=val2_valid,
                 test_valid_mask=test_valid,
-                score_scale_mode=score_scale_mode,
+                score_scale_mode=effective_scale_mode,
+                scale_cal=scale_cal_fold,
                 scale_test=scale_test_fold,
+                tail_mode=tail_mode,
             )
         else:
-            effective_scale_mode: ScoreScaleMode = (
+            requested_scale_mode: ScoreScaleMode = (
                 "spread"
                 if (calibration_mode == "vol_scaled_cqr_aci" and score_scale_mode == "none")
                 else score_scale_mode
+            )
+            can_use_sigma = (
+                requested_scale_mode == "sigma"
+                and fold.sigma_cal is not None
+                and fold.sigma_test is not None
+            )
+            effective_scale_mode = (
+                "spread"
+                if (requested_scale_mode == "sigma" and not can_use_sigma)
+                else requested_scale_mode
+            )
+            fold_eff_modes.append(effective_scale_mode)
+            scale_cal_fold = (
+                fold.sigma_cal
+                if (effective_scale_mode == "sigma" and fold.sigma_cal is not None)
+                else None
             )
             scale_test_fold = (
                 fold.sigma_test
@@ -257,7 +379,9 @@ def stitch_calibrated_oos_folds(
                 valid_cal=val2_valid,
                 valid_test=test_valid,
                 score_scale_mode=effective_scale_mode,
+                scale_cal=scale_cal_fold,
                 scale_test=scale_test_fold,
+                tail_mode=tail_mode,
             )
         assert cal_res.quantiles_cal is not None
         assert cal_res.es_cal is not None
@@ -282,13 +406,20 @@ def stitch_calibrated_oos_folds(
 
         has_sigma.append(fold.sigma_test is not None)
         if fold.sigma_test is not None:
-            sigma_parts.append(np.asarray(fold.sigma_test, dtype=np.float64))
+            sigma_parts.append(
+                _reduce_sigma_to_1d(fold.sigma_test, test_valid, name="sigma_test")
+            )
 
     if any(has_msg_vol) and not all(has_msg_vol):
         raise ValueError("msg_vol_test must be provided for either all folds or none")
     if any(has_sigma) and not all(has_sigma):
         raise ValueError("sigma_test must be provided for either all folds or none")
 
+    resolved_eff_mode = (
+        fold_eff_modes[0]
+        if fold_eff_modes and len(set(fold_eff_modes)) == 1
+        else ("spread" if "spread" in fold_eff_modes else score_scale_mode)
+    )
     stitched: dict[str, np.ndarray] = {
         "raw_preds": np.concatenate(raw_preds_parts, axis=0),
         "cal_preds": np.concatenate(cal_preds_parts, axis=0),
@@ -302,6 +433,9 @@ def stitch_calibrated_oos_folds(
         "alpha_left_traj": np.concatenate(alpha_left_parts, axis=0),
         "alpha_right_traj": np.concatenate(alpha_right_parts, axis=0),
         "fold_ids": np.concatenate(fold_id_parts, axis=0),
+        "effective_score_scale_mode": np.asarray(resolved_eff_mode),
+        "sigma_cal_present": np.asarray(bool(all(has_sigma_cal)), dtype=bool),
+        "tail_mode": np.asarray(str(tail_mode)),
     }
     if msg_vol_parts:
         stitched["msg_vol"] = np.concatenate(msg_vol_parts, axis=0)
@@ -653,7 +787,11 @@ def _resolve_gw_instruments(
 
     for key in ("msg_vol", "sigma"):
         if key in stitched_ref and stitched_ref[key] is not None:
-            arr = np.asarray(stitched_ref[key], dtype=np.float64)
+            raw_arr = np.asarray(stitched_ref[key], dtype=np.float64)
+            if key == "sigma" and raw_arr.ndim in (2, 3):
+                arr = _reduce_sigma_to_1d(raw_arr, valid_mask, name="sigma")
+            else:
+                arr = raw_arr
             if arr.shape != (t_oos,):
                 raise ValueError(f"{key} must have shape ({t_oos},), got {arr.shape}")
             cols.append(arr[keep_days])
@@ -802,6 +940,7 @@ def compare_stitched_oos_models(
     mc_samples: int = 500,
     n_boot: int = 1000,
     seed: int = 0,
+    tail_mode: TailShiftMode = "flat",
 ) -> dict[str, Any]:
     """Audit each model and run raw + calibrated pairwise DM/GW (NW-HAC), Holm, and Hansen MCS."""
     if not stitched_by_model:
@@ -809,6 +948,10 @@ def compare_stitched_oos_models(
     if reference_model not in stitched_by_model:
         raise KeyError(
             f"reference_model {reference_model!r} not in stitched_by_model {list(stitched_by_model)}"
+        )
+    if tail_mode not in _TAIL_SHIFT_MODES:
+        raise ValueError(
+            f"Unsupported tail_mode {tail_mode!r}; expected one of {sorted(_TAIL_SHIFT_MODES)}"
         )
 
     taus = _validate_quantiles(quantiles)
@@ -884,6 +1027,23 @@ def compare_stitched_oos_models(
         seed=seed,
     )
 
+    ref_stitched = stitched_by_model[reference_model]
+    eff_scale_mode = (
+        str(np.asarray(ref_stitched["effective_score_scale_mode"]).item())
+        if "effective_score_scale_mode" in ref_stitched
+        else "none"
+    )
+    sigma_cal_present = (
+        bool(np.all(np.asarray(ref_stitched["sigma_cal_present"], dtype=bool)))
+        if "sigma_cal_present" in ref_stitched
+        else False
+    )
+    eff_tail_mode = (
+        str(np.asarray(ref_stitched["tail_mode"]).item())
+        if "tail_mode" in ref_stitched and str(tail_mode) == "flat"
+        else str(tail_mode)
+    )
+
     return {
         "reference_model": reference_model,
         "models": audits,
@@ -901,8 +1061,14 @@ def compare_stitched_oos_models(
             "seed": int(seed),
             "n_oos_days": int(t_oos),
             "gw_has_instruments": bool(instruments is not None),
+            "effective_score_scale_mode": eff_scale_mode,
+            "sigma_cal_present": sigma_cal_present,
+            "tail_mode": eff_tail_mode,
         },
     }
+
+
+run_oos_evaluation = compare_stitched_oos_models
 
 
 def _sanitize_json_tree(obj: Any) -> tuple[Any, bool]:
@@ -970,6 +1136,7 @@ def _build_flat_summary_metrics(
 
     config_dict: Mapping[str, Any] = report.get("config", {})
     flat["gw_has_instruments"] = bool(config_dict.get("gw_has_instruments", False))
+    flat["sigma_cal_present"] = bool(config_dict.get("sigma_cal_present", False))
 
     for prefix, mcs_key, emit_legacy in (
         ("cal", "mcs", True),
@@ -1021,6 +1188,7 @@ def run_oos_evaluation_and_emit_summary(
     mc_samples: int = 500,
     n_boot: int = 1000,
     seed: int = 0,
+    tail_mode: TailShiftMode = "flat",
 ) -> tuple[dict[str, Any], Path]:
     """Run OOS evaluation, write oos_report.json, and emit deterministic summary.json."""
     try:
@@ -1033,6 +1201,7 @@ def run_oos_evaluation_and_emit_summary(
             mc_samples=mc_samples,
             n_boot=n_boot,
             seed=seed,
+            tail_mode=tail_mode,
         )
         clean_report, report_has_nan = _sanitize_json_tree(report)
         flat_metrics = _build_flat_summary_metrics(
