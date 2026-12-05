@@ -1521,7 +1521,7 @@ class TimeXerQR(nn.Module):
         htqf_max_delta_mu: float = 0.5,
         htqf_max_log_scale: float = 0.5,
         htqf_max_delta_tail: float = 0.5,
-        use_har_features: bool = True,
+        use_har_features: bool | None = None,
         d_har: int = 16,
         use_cross_sectional_attn: bool = False,
         cs_max_attn_k: float = 0.1,
@@ -1607,8 +1607,11 @@ class TimeXerQR(nn.Module):
         ):
             if not math.isfinite(float(val)) or float(val) < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
-        if int(d_har) < 0 or (bool(use_har_features) and int(d_har) < 1):
-            raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
+        resolved_use_har = (
+            (head_type != "linear") if use_har_features is None else bool(use_har_features)
+        )
+        if int(d_har) < 0 or (resolved_use_har and int(d_har) < 1):
+            raise ValueError(f"Invalid d_har={d_har} with use_har_features={resolved_use_har}")
         if not math.isfinite(float(cs_max_attn_k)) or not (0.0 <= float(cs_max_attn_k) <= 1.0):
             raise ValueError(f"cs_max_attn_k must be in [0, 1], got {cs_max_attn_k}")
         if int(cs_max_assets) < 1:
@@ -1668,7 +1671,7 @@ class TimeXerQR(nn.Module):
         self.htqf_max_delta_mu = float(htqf_max_delta_mu)
         self.htqf_max_log_scale = float(htqf_max_log_scale)
         self.htqf_max_delta_tail = float(htqf_max_delta_tail)
-        self.use_har_features = bool(use_har_features)
+        self.use_har_features = resolved_use_har
         self.d_har = int(d_har)
         self.use_cross_sectional_attn = bool(use_cross_sectional_attn)
         self.cs_max_attn_k = float(cs_max_attn_k)
@@ -1776,11 +1779,24 @@ class TimeXerQR(nn.Module):
             self.head: nn.Linear | None = nn.Linear(
                 (self.n_patches + 1) * self.d_model, head_horizon * self.n_quantiles
             )
+            if self.use_har_features:
+                har_proj = nn.Sequential(
+                    nn.Linear(self.d_har, 32, bias=False),
+                    nn.GELU(),
+                    nn.Linear(32, head_horizon * self.n_quantiles, bias=False),
+                )
+                last_linear = har_proj[-1]
+                assert isinstance(last_linear, nn.Linear)
+                nn.init.normal_(last_linear.weight, mean=0.0, std=1e-3)
+                self.linear_har_proj: nn.Sequential | None = har_proj
+            else:
+                self.linear_har_proj = None
             self.htqf_head: HTQFResidualHead | None = None
             self.iqf_head: IQFResidualMoEHead | None = None
             self.lowrank_head: LowRankResidualMoEHead | None = None
         elif self.head_type == "htqf_residual":
             self.head = None
+            self.linear_har_proj = None
             self.htqf_head = HTQFResidualHead(
                 d_model=self.d_model,
                 horizon=self.horizon,
@@ -1798,6 +1814,7 @@ class TimeXerQR(nn.Module):
             self.lowrank_head = None
         elif self.head_type == "iqf_resmoe":
             self.head = None
+            self.linear_har_proj = None
             self.htqf_head = None
             self.iqf_head = IQFResidualMoEHead(
                 d_model=self.d_model,
@@ -1817,6 +1834,7 @@ class TimeXerQR(nn.Module):
             self.lowrank_head = None
         else:
             self.head = None
+            self.linear_har_proj = None
             self.htqf_head = None
             self.iqf_head = None
             self.lowrank_head = LowRankResidualMoEHead(
@@ -2327,6 +2345,27 @@ class TimeXerQR(nn.Module):
             next_bar = torch.cat(parts, dim=-1)
         return torch.cat([cur_endo[:, 1:, :], next_bar], dim=1)
 
+    def _prepare_linear_har_input(
+        self,
+        har_features: torch.Tensor | None,
+        *,
+        bsz: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Sanitize and clamp optional HAR features to ``[-10, 10]`` for linear-head projection."""
+        if har_features is None:
+            return torch.zeros(bsz, self.d_har, device=device, dtype=dtype)
+        assert har_features.shape == (bsz, self.d_har), (
+            f"Expected har_features shape {(bsz, self.d_har)}, got {tuple(har_features.shape)}"
+        )
+        return torch.nan_to_num(
+            har_features.to(device=device, dtype=dtype),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).clamp(-10.0, 10.0)
+
     def _forward_raw(
         self,
         x_endo: torch.Tensor,
@@ -2335,6 +2374,7 @@ class TimeXerQR(nn.Module):
         *,
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
+        har_features: torch.Tensor | None = None,
         revin_sigma: torch.Tensor | None = None,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
@@ -2417,11 +2457,25 @@ class TimeXerQR(nn.Module):
             enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
             flat_repr = enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
             raw = self.head(flat_repr).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
+            if self.linear_har_proj is not None:
+                har_in = self._prepare_linear_har_input(
+                    har_features, bsz=bsz, device=flat_repr.device, dtype=flat_repr.dtype
+                )
+                raw = raw + self.linear_har_proj(har_in).reshape(
+                    bsz, self.horizon, self.n_quantiles
+                )
             return (
                 _apply_softplus_monotonicity(raw)
                 if self.monotonicity_mode == "softplus"
                 else raw
             )
+
+        har_delta: torch.Tensor | None = None
+        if self.linear_har_proj is not None:
+            har_in = self._prepare_linear_har_input(
+                har_features, bsz=bsz, device=x_endo.device, dtype=x_endo.dtype
+            )
+            har_delta = self.linear_har_proj(har_in).reshape(bsz, 1, self.n_quantiles)
 
         cur_endo = x_endo
         cur_exo = x_exo
@@ -2435,6 +2489,8 @@ class TimeXerQR(nn.Module):
             enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
             flat_repr = enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
             raw_step = self.head(flat_repr).reshape(bsz, 1, self.n_quantiles)
+            if har_delta is not None:
+                raw_step = raw_step + har_delta.to(device=raw_step.device, dtype=raw_step.dtype)
             raw_step = 15.0 * torch.tanh(raw_step / 15.0)
             step_q = (
                 _apply_softplus_monotonicity(raw_step)
@@ -2588,6 +2644,7 @@ class TimeXerQR(nn.Module):
             x_text=x_text,
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=resolved_regime,
+            har_features=har_features,
             revin_sigma=revin_sigma,
             panel_shape=panel_shape,
             is_tradable=is_tradable,
