@@ -343,12 +343,27 @@ def test_frozen_cli_sigma_export_and_oos_loader(
     val2_bundle = torch.load(out_dir / "val2_predictions.pt", map_location="cpu", weights_only=True)
     test_bundle = torch.load(out_dir / "test_predictions.pt", map_location="cpu", weights_only=True)
 
-    assert set(val2_bundle.keys()) == {"preds", "targets", "valid_mask", "quantiles", "sigma"}
-    assert set(test_bundle.keys()) == {"preds", "targets", "valid_mask", "quantiles", "sigma"}
+    assert set(val2_bundle.keys()) == {
+        "preds",
+        "targets",
+        "valid_mask",
+        "quantiles",
+        "sigma",
+        "sigma_panel",
+    }
+    assert set(test_bundle.keys()) == {
+        "preds",
+        "targets",
+        "valid_mask",
+        "quantiles",
+        "sigma",
+        "sigma_panel",
+    }
 
     for bundle in (val2_bundle, test_bundle):
         preds = bundle["preds"]
         sigma = bundle["sigma"]
+        sigma_panel = bundle["sigma_panel"]
         assert preds.shape == (6, 3, 10, 15)
         assert torch.isfinite(preds).all()
         assert torch.all(preds[..., :-1] <= preds[..., 1:])
@@ -356,6 +371,10 @@ def test_frozen_cli_sigma_export_and_oos_loader(
         assert sigma.dtype == torch.float32
         assert torch.isfinite(sigma).all()
         assert bool((sigma > 0.0).all())
+        assert sigma_panel.shape == (6, 3, 10)
+        assert sigma_panel.dtype == torch.float32
+        assert torch.isfinite(sigma_panel).all()
+        assert bool((sigma_panel > 0.0).all())
 
     metrics_payload = json.loads(
         (out_dir / "metrics.json").read_text(encoding="utf-8"),
@@ -374,8 +393,10 @@ def test_frozen_cli_sigma_export_and_oos_loader(
     )
 
     loaded_folds = _load_model_folds([out_dir])
+    assert loaded_folds[0].sigma_cal is not None
+    assert loaded_folds[0].sigma_cal.shape == (6, 3, 10)
     assert loaded_folds[0].sigma_test is not None
-    assert loaded_folds[0].sigma_test.shape == (6,)
+    assert loaded_folds[0].sigma_test.shape == (6, 3, 10)
     stitched = stitch_calibrated_oos_folds(
         loaded_folds,
         quantiles=STAGE1_QUANTILES,

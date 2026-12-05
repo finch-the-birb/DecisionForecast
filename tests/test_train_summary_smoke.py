@@ -223,14 +223,23 @@ def test_stage1_cache_loaders_to_summary_end_to_end_smoke(tmp_path: Path) -> Non
     assert (out_dir / "calibrated_predictions.pt").is_file()
 
     val2_saved = torch.load(val2_ckpt, weights_only=True)
-    assert set(val2_saved.keys()) == {"preds", "targets", "valid_mask", "sigma", "msg_vol"}
+    assert set(val2_saved.keys()) == {
+        "preds",
+        "targets",
+        "valid_mask",
+        "sigma",
+        "sigma_panel",
+        "msg_vol",
+    }
     assert val2_saved["preds"].shape == (2, 4, 10, 15)
     assert val2_saved["targets"].shape == (2, 4, 10)
     assert val2_saved["valid_mask"].shape == (2, 4)
     assert val2_saved["sigma"].shape == (2,)
+    assert val2_saved["sigma_panel"].shape == (2, 4, 10)
     assert val2_saved["msg_vol"].shape == (2,)
     assert torch.isfinite(val2_saved["preds"]).all()
     assert torch.isfinite(val2_saved["sigma"]).all()
+    assert torch.isfinite(val2_saved["sigma_panel"]).all()
     assert torch.isfinite(val2_saved["msg_vol"]).all()
 
     summary_path = tmp_path / "runs" / "smoke_timexer_m3_fold1" / "summary.json"
