@@ -115,6 +115,7 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
         "timexer_qr_htqf",
         "timexer_qr_iqf",
         "timexer_qr_lowrank",
+        "timexer_qr_m1_1",
     ) or raw_variant in (
         "timexer_qr",
         "m0",
@@ -209,7 +210,8 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
     htqf_max_log_scale = float(cfg.model.get("htqf_max_log_scale", 0.5))
     htqf_max_delta_tail = float(cfg.model.get("htqf_max_delta_tail", 0.5))
-    use_har_features = bool(cfg.model.get("use_har_features", True))
+    raw_use_har = cfg.model.get("use_har_features", None)
+    use_har_features: bool | None = None if raw_use_har is None else bool(raw_use_har)
     d_har = int(cfg.model.get("d_har", 16))
     use_cross_sectional_attn = bool(cfg.model.get("use_cross_sectional_attn", False))
     cs_max_attn_k = float(cfg.model.get("cs_max_attn_k", 0.1))
@@ -1797,7 +1799,15 @@ def run_stage1_training(
         patience = int(cfg.train.get("patience", 5))
         eval_every = max(1, int(cfg.train.get("eval_every", 1)))
         grad_clip = float(cfg.train.get("grad_clip", 1.0))
-        allow_epoch0_checkpoint = bool(cfg.train.get("allow_epoch0_checkpoint", True))
+        is_anchor_residual_head = isinstance(model, TimeXerQR) and model.head_type in (
+            "htqf_residual",
+            "iqf_resmoe",
+            "lowrank_resmoe",
+        )
+        raw_allow_ep0 = cfg.train.get("allow_epoch0_checkpoint", None)
+        allow_epoch0_checkpoint = (
+            is_anchor_residual_head if raw_allow_ep0 is None else bool(raw_allow_ep0)
+        )
         best_val = float("inf")
         best_epoch = 0
         epochs_trained = 0
