@@ -166,6 +166,8 @@ class RobustExoScaler:
     Bounded oscillators (``rsi_*``, ``bb_pctb_*``) use fixed affine bounds;
     stationary channels and ``vix_log_level`` use train-split ``median`` and
     ``IQR = Q75 - Q25`` (clamped to ``1.0`` when ``IQR < IQR_FLOOR``).
+    When ``sqrt_semivar=True``, ``downside_semivar*`` channels are mapped from
+    variance units to volatility units via ``sign(x) * sqrt(|x|)`` before scaling.
     """
 
     def __init__(
@@ -173,6 +175,7 @@ class RobustExoScaler:
         *,
         iqr_floor: float = IQR_FLOOR,
         clip_value: float | None = 10.0,
+        sqrt_semivar: bool = True,
     ) -> None:
         if iqr_floor <= 0.0:
             raise ValueError("iqr_floor must be positive")
@@ -180,9 +183,11 @@ class RobustExoScaler:
             raise ValueError("clip_value must be positive or None")
         self.iqr_floor = float(iqr_floor)
         self.clip_value: float | None = float(clip_value) if clip_value is not None else None
+        self.sqrt_semivar: bool = bool(sqrt_semivar)
         self.names_: tuple[str, ...] = ()
         self.roles_: tuple[str, ...] = ()
         self.stat_idx_: list[int] = []
+        self.semivar_idx_: list[int] = []
         self.median_: np.ndarray | None = None
         self.iqr_: np.ndarray | None = None
         self._fitted = False
@@ -192,8 +197,10 @@ class RobustExoScaler:
         values: np.ndarray,
         names: Sequence[str],
         train_mask: np.ndarray,
+        *,
+        is_tradable: np.ndarray | None = None,
     ) -> RobustExoScaler:
-        """Fit robust median/IQR statistics strictly on ``train_mask`` rows."""
+        """Fit robust median/IQR statistics strictly on ``train_mask`` (and ``is_tradable``) rows."""
         arr = np.asarray(values, dtype=np.float64)
         if arr.ndim not in (2, 3):
             raise ValueError(f"Expected values [T, C] or [T, N, C], got {arr.shape}")
@@ -206,19 +213,50 @@ class RobustExoScaler:
         if arr.ndim == 2:
             if mask.shape != (arr.shape[0],):
                 raise ValueError(f"Expected train_mask ({arr.shape[0]},), got {mask.shape}")
-            train_rows = arr[mask]
+            if is_tradable is not None:
+                trad_mask = np.asarray(is_tradable, dtype=bool)
+                if trad_mask.shape != (arr.shape[0],):
+                    raise ValueError(
+                        f"Expected is_tradable ({arr.shape[0]},), got {trad_mask.shape}"
+                    )
+                train_rows = arr[mask & trad_mask]
+            else:
+                train_rows = arr[mask]
         else:
             if mask.shape == (arr.shape[0],):
-                train_rows = arr[mask].reshape(-1, n_cols)
+                mask_2d = np.broadcast_to(mask[:, None], arr.shape[:2])
             elif mask.shape == arr.shape[:2]:
-                train_rows = arr[mask]
+                mask_2d = mask
             else:
                 raise ValueError(
                     f"Expected train_mask {arr.shape[:1]} or {arr.shape[:2]}, got {mask.shape}"
                 )
+            if is_tradable is not None:
+                trad_mask = np.asarray(is_tradable, dtype=bool)
+                if trad_mask.shape != arr.shape[:2]:
+                    raise ValueError(
+                        f"Expected is_tradable {arr.shape[:2]}, got {trad_mask.shape}"
+                    )
+                eff_mask = mask_2d & trad_mask
+                train_rows = arr[eff_mask]
+            elif mask.shape == (arr.shape[0],):
+                train_rows = arr[mask].reshape(-1, n_cols)
+            else:
+                train_rows = arr[mask_2d]
 
         if train_rows.shape[0] < 1:
             raise ValueError("RobustExoScaler.fit requires at least one train sample")
+
+        semivar_idx = (
+            [i for i, name in enumerate(name_tuple) if name.startswith("downside_semivar")]
+            if self.sqrt_semivar
+            else []
+        )
+        if semivar_idx:
+            train_rows = train_rows.copy()
+            with np.errstate(invalid="ignore"):
+                sem_vals = train_rows[:, semivar_idx]
+                train_rows[:, semivar_idx] = np.sign(sem_vals) * np.sqrt(np.abs(sem_vals))
 
         roles = tuple(feature_role(name) for name in name_tuple)
         stat_idx = [i for i, r in enumerate(roles) if r not in ("rsi", "pctb", "bounded", "calendar")]
@@ -226,6 +264,7 @@ class RobustExoScaler:
         self.names_ = name_tuple
         self.roles_ = roles
         self.stat_idx_ = stat_idx
+        self.semivar_idx_ = semivar_idx
         if stat_idx:
             ref = train_rows[:, stat_idx]
             median = np.nanmedian(ref, axis=0)
@@ -255,6 +294,11 @@ class RobustExoScaler:
             raise ValueError(
                 f"Feature count mismatch: expected {len(self.roles_)}, got {arr.shape[-1]}"
             )
+
+        if self.sqrt_semivar and self.semivar_idx_:
+            with np.errstate(invalid="ignore"):
+                sem_vals = arr[..., self.semivar_idx_]
+                arr[..., self.semivar_idx_] = np.sign(sem_vals) * np.sqrt(np.abs(sem_vals))
 
         if self.stat_idx_:
             assert self.median_ is not None and self.iqr_ is not None
@@ -1088,4 +1132,116 @@ def compute_har_range_vol_panel(
         blocks.append(normed)
 
     out = np.concatenate(blocks, axis=-1)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def compute_stationary_har_features_panel(
+    endo_panel: np.ndarray,
+    is_tradable_panel: np.ndarray,
+    *,
+    clip_val: float = 6.0,
+    std_floor: float = 1e-6,
+    endo_ret_idx: int = 0,
+) -> np.ndarray:
+    """Compute strictly causal, scale-invariant 16D multi-scale HAR log-ratio features.
+
+    Grounded in Reisenhofer et al. (2022) HARNet Eqs. (15)-(20) and Ye et al. (2026)
+    RG-ResMoE cross-sectional volatility regime ratios. Returns ``[T_dates, N, 16]``
+    ``float32`` clipped to ``[-clip_val, clip_val]``.
+    """
+    endo_arr = np.asarray(endo_panel)
+    if endo_arr.ndim != 3:
+        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
+    t_len, n_tickers, d_endo = endo_arr.shape
+    if t_len < 1 or n_tickers < 1 or d_endo < 1:
+        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
+    ret_idx = int(endo_ret_idx)
+    if not 0 <= ret_idx < d_endo:
+        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
+
+    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
+    if tradable_arr.shape != (t_len, n_tickers):
+        raise ValueError(
+            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
+        )
+    if not np.isfinite(clip_val) or float(clip_val) <= 0.0:
+        raise ValueError(f"clip_val must be finite and positive, got {clip_val}")
+    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
+        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
+
+    floor = float(std_floor)
+    clip_hi = float(clip_val)
+
+    endo_f64 = np.asarray(endo_arr, dtype=np.float64)
+    log_ret = endo_f64[:, :, ret_idx]
+    park_raw = endo_f64[:, :, 1] if d_endo > 1 else np.abs(log_ret)
+    gk_raw = endo_f64[:, :, 2] if d_endo > 2 else park_raw
+
+    valid_bar = (
+        tradable_arr
+        & np.isfinite(log_ret)
+        & np.isfinite(park_raw)
+        & np.isfinite(gk_raw)
+    )
+    safe_ret = np.where(valid_bar, log_ret, 0.0)
+    safe_park = np.where(valid_bar, park_raw, 0.0)
+    safe_gk = np.where(valid_bar, gk_raw, 0.0)
+
+    clean = np.stack(
+        [
+            np.maximum(safe_gk, 0.0),
+            np.maximum(safe_park, 0.0),
+            np.abs(safe_ret),
+            np.maximum(-safe_ret, 0.0),
+            np.maximum(safe_ret, 0.0),
+        ],
+        axis=-1,
+    )  # [T, N, 5]
+    denom = valid_bar.astype(np.float64)[:, :, None]  # [T, N, 1]
+
+    gk_win: dict[int, np.ndarray] = {}
+    park_win: dict[int, np.ndarray] = {}
+    abs_win: dict[int, np.ndarray] = {}
+    neg_win: dict[int, np.ndarray] = {}
+    pos_win: dict[int, np.ndarray] = {}
+
+    for w in HAR_WINDOWS:
+        if w == 1:
+            roll_mean = clean
+        else:
+            pad_num = np.pad(clean, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
+            pad_den = np.pad(denom, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
+            win_num = np.lib.stride_tricks.sliding_window_view(pad_num, w, axis=0).sum(axis=-1)
+            win_den = np.lib.stride_tricks.sliding_window_view(pad_den, w, axis=0).sum(axis=-1)
+            roll_mean = np.where(win_den > 0.0, win_num / np.maximum(win_den, 1.0), 0.0)
+
+        gk_win[w] = np.maximum(roll_mean[:, :, 0], floor)
+        park_win[w] = np.maximum(roll_mean[:, :, 1], floor)
+        abs_win[w] = np.maximum(roll_mean[:, :, 2], 0.0)
+        neg_win[w] = np.maximum(roll_mean[:, :, 3], 0.0)
+        pos_win[w] = np.maximum(roll_mean[:, :, 4], 0.0)
+
+    feats = np.stack(
+        [
+            np.log(gk_win[1] / gk_win[22]),
+            np.log(gk_win[2] / gk_win[22]),
+            np.log(gk_win[5] / gk_win[22]),
+            np.log(gk_win[1] / gk_win[5]),
+            np.log(park_win[1] / park_win[22]),
+            np.log(park_win[2] / park_win[22]),
+            np.log(park_win[5] / park_win[22]),
+            np.log(park_win[1] / park_win[5]),
+            np.log((abs_win[1] + floor) / gk_win[22]),
+            np.log((abs_win[5] + floor) / gk_win[22]),
+            np.log((abs_win[22] + floor) / gk_win[22]),
+            np.log(gk_win[1] / park_win[1]),
+            np.log(gk_win[5] / park_win[5]),
+            (neg_win[1] - pos_win[1]) / gk_win[22],
+            (neg_win[5] - pos_win[5]) / gk_win[22],
+            (neg_win[22] - pos_win[22]) / gk_win[22],
+        ],
+        axis=-1,
+    )
+    assert feats.shape == (t_len, n_tickers, HAR_FEATURE_DIM)
+    out = np.clip(feats, -clip_hi, clip_hi)
     return np.ascontiguousarray(out, dtype=np.float32)

@@ -21,6 +21,7 @@ from src.data.selective_norm import (
     build_regime_stats,
     compute_gjr_ewma_window_stats,
     compute_har_range_vol_panel,
+    compute_stationary_har_features_panel,
     normalize_endo_with_sigma,
     selective_revin_stage1,
 )
@@ -61,6 +62,7 @@ class SynchronizedPanelDataset(Dataset):
         gjr_params: GJRParams | None = None,
         anchor_panel: FrozenGJRAnchorPanel | None = None,
         har_features_panel: np.ndarray | None = None,
+        har_mode: Literal["raw_scaled", "stationary_log_ratio"] = "raw_scaled",
         bag_embs_panel: np.ndarray | None = None,
         bag_mask_panel: np.ndarray | None = None,
         msg_count_panel: np.ndarray | None = None,
@@ -226,6 +228,12 @@ class SynchronizedPanelDataset(Dataset):
                 )
         self.anchor_panel: FrozenGJRAnchorPanel | None = anchor_panel
 
+        if har_mode not in ("raw_scaled", "stationary_log_ratio"):
+            raise ValueError(
+                f"har_mode must be 'raw_scaled' or 'stationary_log_ratio', got {har_mode!r}"
+            )
+        self.har_mode: Literal["raw_scaled", "stationary_log_ratio"] = har_mode
+
         if har_features_panel is not None:
             har_arr = np.ascontiguousarray(har_features_panel, dtype=np.float32)
             if har_arr.shape != (n_dates, n_tickers, HAR_FEATURE_DIM):
@@ -236,6 +244,13 @@ class SynchronizedPanelDataset(Dataset):
             if not np.isfinite(har_arr).all():
                 har_arr = np.nan_to_num(har_arr, nan=0.0, posinf=0.0, neginf=0.0)
             self.har_features_panel = har_arr
+        elif self.har_mode == "stationary_log_ratio":
+            self.har_features_panel = compute_stationary_har_features_panel(
+                self.endo_panel,
+                self.is_tradable_panel,
+                std_floor=self.std_floor,
+                endo_ret_idx=self.endo_ret_idx,
+            )
         else:
             if self.sigma_train_per_ticker is not None:
                 sigma_for_har = self.sigma_train_per_ticker
@@ -468,8 +483,14 @@ class SynchronizedPanelDataset(Dataset):
 
             p0 = self.close_panel[t_origin, k]
             p_fut = self.close_panel[end_idx : end_idx + self.horizon, k]
-            if np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all():
+            valid_future = bool(
+                np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all()
+            )
+            if valid_future:
                 y_out[k] = np.log(p_fut / p0).astype(np.float32)
+            else:
+                y_out[k] = 0.0
+                tradable[k] = False
 
         assert x_endo_out.shape == (n_tickers, self.lookback, d_endo)
         assert x_exo_out.shape == (n_tickers, self.lookback, c_exo)
