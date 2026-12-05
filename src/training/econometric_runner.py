@@ -22,7 +22,11 @@ import pandas as pd
 import torch
 from scipy import optimize
 
-from src.data.selective_norm import RobustExoScaler, selective_revin_stage1
+from src.data.selective_norm import (
+    RobustExoScaler,
+    precompute_frozen_gjr_anchor_panel,
+    selective_revin_stage1,
+)
 from src.data.stage1_cache import load_stage1_panel_cache, stage1_panel_cache_path
 from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 from src.evaluation.asymmetric_cqr_aci import calibrate_panel_asymmetric_cqr_aci
@@ -1186,6 +1190,31 @@ def run_stage1_econometric_fold(
         test_sigma = _compute_cross_sectional_sigma(
             endo_panel, test_valid, test_idx, int(lookback)
         )
+        train_idx_for_anchor = _validate_train_indices(
+            train_idx,
+            lookback=int(lookback),
+            n_dates=int(endo_panel.shape[0]),
+            horizon=int(horizon),
+            max_train_windows=max_train_windows,
+            context=resolved_model,
+        )
+        train_mask = np.zeros(int(endo_panel.shape[0]), dtype=bool)
+        train_mask[: int(train_idx_for_anchor.max())] = True
+        anchor_panel = precompute_frozen_gjr_anchor_panel(
+            endo_panel,
+            is_tradable_panel,
+            train_mask,
+            horizon=int(horizon),
+            quantiles=taus,
+        )
+        val2_sigma_panel = np.ascontiguousarray(
+            np.maximum(anchor_panel.anchor_gjr_sigma[val2_idx - 1], np.float32(1e-6)),
+            dtype=np.float32,
+        )
+        test_sigma_panel = np.ascontiguousarray(
+            np.maximum(anchor_panel.anchor_gjr_sigma[test_idx - 1], np.float32(1e-6)),
+            dtype=np.float32,
+        )
 
         torch.save(
             {
@@ -1194,6 +1223,7 @@ def run_stage1_econometric_fold(
                 "valid_mask": torch.from_numpy(val2_valid),
                 "quantiles": quantiles_t.clone(),
                 "sigma": torch.from_numpy(val2_sigma),
+                "sigma_panel": torch.from_numpy(val2_sigma_panel),
             },
             out_dir / "val2_predictions.pt",
         )
@@ -1204,6 +1234,7 @@ def run_stage1_econometric_fold(
                 "valid_mask": torch.from_numpy(test_valid),
                 "quantiles": quantiles_t.clone(),
                 "sigma": torch.from_numpy(test_sigma),
+                "sigma_panel": torch.from_numpy(test_sigma_panel),
             },
             out_dir / "test_predictions.pt",
         )

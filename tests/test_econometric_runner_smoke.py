@@ -271,14 +271,34 @@ def test_econometric_cli_fold_and_oos_loader_compatibility(
         out_dir / "calibrated_predictions.pt", map_location="cpu", weights_only=True
     )
 
-    assert set(val2_bundle.keys()) == {"preds", "targets", "valid_mask", "quantiles", "sigma"}
-    assert set(test_bundle.keys()) == {"preds", "targets", "valid_mask", "quantiles", "sigma"}
+    assert set(val2_bundle.keys()) == {
+        "preds",
+        "targets",
+        "valid_mask",
+        "quantiles",
+        "sigma",
+        "sigma_panel",
+    }
+    assert set(test_bundle.keys()) == {
+        "preds",
+        "targets",
+        "valid_mask",
+        "quantiles",
+        "sigma",
+        "sigma_panel",
+    }
     assert set(cal_bundle.keys()) == {"quantiles_cal", "lower_cal", "upper_cal", "es_cal"}
 
     assert val2_bundle["preds"].shape == (6, 3, 10, 15)
     assert test_bundle["preds"].shape == (6, 3, 10, 15)
     assert val2_bundle["sigma"].shape == (6,)
     assert test_bundle["sigma"].shape == (6,)
+    assert val2_bundle["sigma_panel"].shape == (6, 3, 10)
+    assert test_bundle["sigma_panel"].shape == (6, 3, 10)
+    assert val2_bundle["sigma_panel"].dtype == torch.float32
+    assert test_bundle["sigma_panel"].dtype == torch.float32
+    assert torch.isfinite(val2_bundle["sigma_panel"]).all()
+    assert torch.isfinite(test_bundle["sigma_panel"]).all()
     assert cal_bundle["quantiles_cal"].shape == (6, 3, 10, 15)
 
     # Compatibility with scripts/run_stage1_oos_eval.py::_load_model_folds

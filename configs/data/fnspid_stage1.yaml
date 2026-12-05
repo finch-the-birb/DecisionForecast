@@ -30,6 +30,7 @@ gjr_beta: 0.90
 zero_drift_denorm: true
 use_frozen_gjr_anchor: true
 anchor_htqf_a: 4.0
+har_mode: stationary_log_ratio
 
 tickers:
   dev:

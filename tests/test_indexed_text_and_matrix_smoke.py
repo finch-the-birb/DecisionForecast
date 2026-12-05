@@ -315,7 +315,7 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 20 * 3 * 5
+    assert len(abl_jobs) == 23 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
     assert len({j.run_id for j in all_jobs}) == len(all_jobs)
 
@@ -368,21 +368,22 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
         else:
             p.write_text(json.dumps(payload), encoding="utf-8")
 
+    current_sha = matrix_mod.get_git_sha()
     _write_summary(
         "timexer_m2_dev_fold1_s42",
-        {"run_id": "timexer_m2_dev_fold1_s42", "git_sha": "abc", "status": "ok", "nan_detected": False, "metrics": {"val1_wql": 0.1}},
+        {"run_id": "timexer_m2_dev_fold1_s42", "git_sha": current_sha, "status": "ok", "nan_detected": False, "metrics": {"val1_wql": 0.1}},
     )
     _write_summary(
         "timexer_m2_dev_fold1_s123",
-        {"run_id": "timexer_m2_dev_fold1_s123", "git_sha": "abc", "status": "failed", "nan_detected": False, "metrics": {}},
+        {"run_id": "timexer_m2_dev_fold1_s123", "git_sha": current_sha, "status": "failed", "nan_detected": False, "metrics": {}},
     )
     _write_summary(
         "timexer_t1_dev_fold1_s42",
-        {"run_id": "timexer_t1_dev_fold1_s42", "git_sha": "abc", "status": "oom", "nan_detected": False, "metrics": {}},
+        {"run_id": "timexer_t1_dev_fold1_s42", "git_sha": current_sha, "status": "oom", "nan_detected": False, "metrics": {}},
     )
     _write_summary(
         "timexer_t1_dev_fold1_s123",
-        {"run_id": "timexer_t1_dev_fold1_s123", "git_sha": "abc", "status": "ok", "nan_detected": True, "metrics": {"val1_wql": None}},
+        {"run_id": "timexer_t1_dev_fold1_s123", "git_sha": current_sha, "status": "ok", "nan_detected": True, "metrics": {"val1_wql": None}},
     )
     _write_summary("qr_ridge_dev_fold1", "{corrupt json")
     # gjr_garch_dev_fold1 intentionally missing
@@ -413,7 +414,7 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
             rid = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("+experiment.run_id="))
         _write_summary(
             rid,
-            {"run_id": rid, "git_sha": "abc", "status": "ok", "nan_detected": False, "metrics": {"val1_wql": 0.1}},
+            {"run_id": rid, "git_sha": current_sha, "status": "ok", "nan_detected": False, "metrics": {"val1_wql": 0.1}},
         )
         return subprocess.CompletedProcess(cmd, 0)
 
