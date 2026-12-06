@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -12,8 +13,13 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.data.dataset import deduplicate_session_texts, is_valid_english_financial_text
 from src.data.embeddings import resolve_article_text
-from src.data.news_binding import bind_news_to_sessions, pack_daily_news_bags
+from src.data.news_binding import (
+    bind_news_to_sessions_with_timing,
+    pack_daily_news_bags,
+)
+from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 from src.features.orthogonal_basis import (
     ENDO_COLUMNS,
     EXO_MACRO_COLUMNS,
@@ -163,6 +169,261 @@ def _extract_spy_calendar(
             f"SPY calendar is empty after filtering [{start_date}, {end_date}]"
         )
     return cal
+
+
+def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> Path:
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.stem}.tmp.{os.getpid()}.json")
+    try:
+        serialized = json.dumps(payload, indent=2, sort_keys=False)
+        tmp_path.write_text(serialized + "\n", encoding="utf-8")
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return target
+
+
+def save_clean_universe_manifest(manifest_path: Path, manifest: Mapping[str, Any]) -> Path:
+    """Persist ``select_clean_liquid_universe`` manifest JSON atomically."""
+    if "tickers" not in manifest:
+        raise KeyError("manifest missing required key 'tickers'")
+    return _atomic_write_json(manifest_path, manifest)
+
+
+def load_clean_universe_manifest(manifest_path: Path) -> dict[str, Any]:
+    """Load clean universe manifest JSON from ``manifest_path``."""
+    raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or "tickers" not in raw:
+        raise ValueError(f"Invalid clean universe manifest at {manifest_path}")
+    return raw
+
+
+def select_clean_liquid_universe(
+    prices_dir: Path,
+    spy_df: pd.DataFrame,
+    *,
+    start_date: str = "2015-01-01",
+    end_date: str = "2023-12-31",
+    target_size: int = 100,
+    min_valid_ratio: float = 0.98,
+    folds: Sequence[int] = (1, 2, 3),
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 120,
+    exclude_tickers: Sequence[str] = ("SPY", "^VIX", "VIX"),
+    train_liquidity_cutoff: str = "2019-12-31",
+) -> dict[str, Any]:
+    """Select clean, liquid tickers on SPY calendar without lookahead or dead Test stocks.
+
+    Filters every candidate CSV in ``prices_dir`` by:
+      1. Raw valid positive finite OHLCV bar ratio on ``[start_date, end_date]`` SPY
+         calendar ``>= min_valid_ratio``.
+      2. ``>= 2`` tradable ``Val-2`` origins and ``>= 2`` tradable ``Test`` origins on
+         every fold in ``folds``, plus tradable at the final bar ``calendar[-1]``.
+      3. Deterministic ranking strictly by causal Fold-1 Train (``<= train_liquidity_cutoff``)
+         median daily dollar volume ``median(Close * Volume)`` descending, breaking ties
+         alphabetically by uppercase ticker symbol.
+    """
+    if int(target_size) < 1:
+        raise ValueError(f"target_size must be >= 1, got {target_size!r}")
+    if not np.isfinite(min_valid_ratio) or not (0.0 < float(min_valid_ratio) <= 1.0):
+        raise ValueError(f"min_valid_ratio must be in (0.0, 1.0], got {min_valid_ratio!r}")
+    fold_ids = [int(f) for f in folds]
+    if not fold_ids:
+        raise ValueError("folds must be non-empty")
+    for fid in fold_ids:
+        if fid < 1 or fid > len(DEFAULT_FOLDS):
+            raise ValueError(f"Unsupported fold_id {fid}; expected 1..{len(DEFAULT_FOLDS)}")
+
+    prices_root = Path(prices_dir)
+    if not prices_root.is_dir():
+        raise FileNotFoundError(f"prices_dir directory not found: {prices_root}")
+
+    calendar = _extract_spy_calendar(spy_df, start_date, end_date)
+    cal_end = calendar[-1]
+    cutoff_ts = pd.Timestamp(train_liquidity_cutoff).tz_localize(None).normalize()
+    train_cal_mask = np.asarray(calendar <= cutoff_ts, dtype=bool)
+    if not np.any(train_cal_mask):
+        raise ValueError(
+            f"No SPY calendar dates <= train_liquidity_cutoff={train_liquidity_cutoff!r} "
+            f"in [{start_date}, {end_date}]"
+        )
+
+    fold_origins: list[tuple[int, np.ndarray, np.ndarray]] = []
+    for fid in fold_ids:
+        fw = stage1_walk_forward_splits(
+            calendar,
+            horizon=int(horizon),
+            embargo=int(embargo_bars),
+            lookback=int(lookback),
+            folds=(DEFAULT_FOLDS[fid - 1],),
+        )[0]
+        fold_origins.append((fid, fw.val2_end_idx - 1, fw.test_end_idx - 1))
+
+    excluded_upper = {
+        str(sym).strip().upper() for sym in exclude_tickers if str(sym).strip()
+    }
+    seen_upper: set[str] = set()
+    per_ticker_stats: dict[str, dict[str, Any]] = {}
+    passed_candidates: list[tuple[str, float]] = []
+    n_candidates_scanned = 0
+
+    for csv_path in sorted(prices_root.glob("*.csv")):
+        raw_stem = csv_path.stem.strip()
+        if not raw_stem:
+            continue
+        ticker = raw_stem.upper()
+        if ticker in excluded_upper or ticker in seen_upper:
+            continue
+        seen_upper.add(ticker)
+        n_candidates_scanned += 1
+
+        try:
+            raw_df = load_ticker_ohlcv(prices_root, raw_stem)
+        except (
+            FileNotFoundError,
+            KeyError,
+            ValueError,
+            pd.errors.EmptyDataError,
+            pd.errors.ParserError,
+        ):
+            per_ticker_stats[ticker] = {
+                "passed": False,
+                "selected": False,
+                "reject_reason": "invalid_or_unreadable_csv",
+                "valid_ratio": 0.0,
+                "tradable_bars": 0,
+                "tradable_at_end": False,
+                "median_train_dollar_volume": 0.0,
+                "fold_val2_counts": {},
+                "fold_test_counts": {},
+            }
+            continue
+
+        if len(raw_df) == 0:
+            per_ticker_stats[ticker] = {
+                "passed": False,
+                "selected": False,
+                "reject_reason": "empty_valid_ohlcv",
+                "valid_ratio": 0.0,
+                "tradable_bars": 0,
+                "tradable_at_end": False,
+                "median_train_dollar_volume": 0.0,
+                "fold_val2_counts": {},
+                "fold_test_counts": {},
+            }
+            continue
+
+        norm_df = _normalize_ohlcv_index(raw_df)
+        norm_df = norm_df.loc[norm_df.index <= cal_end]
+        if len(norm_df) == 0:
+            per_ticker_stats[ticker] = {
+                "passed": False,
+                "selected": False,
+                "reject_reason": "no_bars_on_or_before_end_date",
+                "valid_ratio": 0.0,
+                "tradable_bars": 0,
+                "tradable_at_end": False,
+                "median_train_dollar_volume": 0.0,
+                "fold_val2_counts": {},
+                "fold_test_counts": {},
+            }
+            continue
+
+        aligned_ohlcv = norm_df.reindex(calendar)
+        ohlcv_arr = aligned_ohlcv.loc[:, list(_OHLCV_CANONICAL)].to_numpy(dtype=np.float64)
+        valid_ohlcv_bar = (
+            np.isfinite(ohlcv_arr).all(axis=1)
+            & (ohlcv_arr[:, 0] > 0.0)
+            & (ohlcv_arr[:, 1] > 0.0)
+            & (ohlcv_arr[:, 2] > 0.0)
+            & (ohlcv_arr[:, 3] > 0.0)
+            & (ohlcv_arr[:, 4] > 0.0)
+        )
+        valid_ratio = float(np.mean(valid_ohlcv_bar))
+
+        endo_df, tech_df = compute_orthogonal_basis(norm_df)
+        endo_aligned = endo_df.reindex(calendar)
+        tech_aligned = tech_df.reindex(calendar)
+        close_aligned = ohlcv_arr[:, 3]
+        vol_aligned = ohlcv_arr[:, 4]
+
+        tradable_k = (
+            np.isfinite(close_aligned)
+            & (close_aligned > 0.0)
+            & np.isfinite(endo_aligned.to_numpy(dtype=np.float64)).all(axis=1)
+            & np.isfinite(tech_aligned.to_numpy(dtype=np.float64)).all(axis=1)
+        )
+        tradable_bars = int(np.sum(tradable_k))
+        tradable_at_end = bool(tradable_k[-1])
+
+        fold_val2_counts: dict[str, int] = {}
+        fold_test_counts: dict[str, int] = {}
+        folds_ok = True
+        for fid, val2_origins, test_origins in fold_origins:
+            v2_cnt = int(np.sum(tradable_k[val2_origins]))
+            te_cnt = int(np.sum(tradable_k[test_origins]))
+            fold_val2_counts[str(fid)] = v2_cnt
+            fold_test_counts[str(fid)] = te_cnt
+            if v2_cnt < 2 or te_cnt < 2:
+                folds_ok = False
+
+        train_liq_mask = train_cal_mask & valid_ohlcv_bar
+        if np.any(train_liq_mask):
+            train_dollar_vol = close_aligned[train_liq_mask] * vol_aligned[train_liq_mask]
+            median_train_dvol = float(np.median(train_dollar_vol))
+        else:
+            median_train_dvol = 0.0
+
+        reject_reason: str | None = None
+        if not tradable_at_end:
+            reject_reason = "not_tradable_at_end_date"
+        elif not folds_ok:
+            reject_reason = "insufficient_fold_eval_origins"
+        elif valid_ratio < float(min_valid_ratio):
+            reject_reason = "below_min_valid_ratio"
+        elif not np.isfinite(median_train_dvol) or median_train_dvol <= 0.0:
+            reject_reason = "non_positive_train_dollar_volume"
+
+        passed = reject_reason is None
+        per_ticker_stats[ticker] = {
+            "passed": passed,
+            "selected": False,
+            "reject_reason": reject_reason,
+            "valid_ratio": valid_ratio,
+            "tradable_bars": tradable_bars,
+            "tradable_at_end": tradable_at_end,
+            "median_train_dollar_volume": median_train_dvol,
+            "fold_val2_counts": fold_val2_counts,
+            "fold_test_counts": fold_test_counts,
+        }
+        if passed:
+            passed_candidates.append((ticker, median_train_dvol))
+
+    passed_candidates.sort(key=lambda item: (-item[1], item[0]))
+    selected_tickers = [t for t, _ in passed_candidates[: int(target_size)]]
+    for rank_idx, ticker in enumerate(selected_tickers, start=1):
+        per_ticker_stats[ticker]["selected"] = True
+        per_ticker_stats[ticker]["liquidity_rank"] = rank_idx
+
+    return {
+        "tickers": selected_tickers,
+        "n_selected": len(selected_tickers),
+        "n_candidates_scanned": n_candidates_scanned,
+        "n_passed_filters": len(passed_candidates),
+        "target_size": int(target_size),
+        "min_valid_ratio": float(min_valid_ratio),
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "train_liquidity_cutoff": str(train_liquidity_cutoff),
+        "folds": fold_ids,
+        "horizon": int(horizon),
+        "embargo_bars": int(embargo_bars),
+        "lookback": int(lookback),
+        "per_ticker_stats": per_ticker_stats,
+    }
 
 
 def build_stage1_panel_arrays(
@@ -444,13 +705,24 @@ def build_fold_text_bag_cache(
     article_field: str = "Lsa_summary",
     article_fallback: str = "title",
     market_tz: str = "America/New_York",
+    open_hour: int = 9,
+    open_minute: int = 30,
     close_hour: int = 16,
     close_minute: int = 0,
+    max_age_hours: float = 168.0,
+    clean_english_only: bool = False,
+    min_chars: int = 20,
+    dedup_jaccard_threshold: float = 0.85,
+    stratified_recency_pack: bool = True,
 ) -> dict[str, Any]:
-    """Bind news per ticker via 16:00 ET Next-Session Binding and pack fold-isolated bags."""
+    """Bind news per ticker via 16:00 ET Next-Session Binding and pack Hawkes/hygiene bags."""
     fid = _validate_fold_id(fold_id)
     if int(max_articles_per_day) < 1:
         raise ValueError(f"max_articles_per_day must be >= 1, got {max_articles_per_day}")
+    if not np.isfinite(dedup_jaccard_threshold) or float(dedup_jaccard_threshold) <= 0.0:
+        raise ValueError(
+            f"dedup_jaccard_threshold must be finite and > 0.0, got {dedup_jaccard_threshold!r}"
+        )
 
     ticker_list = [str(t) for t in tickers]
     if len(ticker_list) == 0:
@@ -463,15 +735,21 @@ def build_fold_text_bag_cache(
 
     m_max = int(max_articles_per_day)
     n_tickers = len(ticker_list)
+    dedup_thresh = float(dedup_jaccard_threshold)
 
+    raw_msg_count = np.zeros((n_sessions, n_tickers), dtype=np.int64)
     per_ticker_bound: list[np.ndarray] = []
+    per_ticker_age: list[np.ndarray] = []
+    per_ticker_offhours: list[np.ndarray] = []
     all_texts: list[str] = []
     per_ticker_slices: list[tuple[int, int]] = []
 
-    for ticker in ticker_list:
+    for k, ticker in enumerate(ticker_list):
         news_df = news_by_ticker.get(ticker)
         if news_df is None or news_df.empty:
             per_ticker_bound.append(np.zeros((0,), dtype=np.int64))
+            per_ticker_age.append(np.zeros((0,), dtype=np.float32))
+            per_ticker_offhours.append(np.zeros((0,), dtype=np.float32))
             per_ticker_slices.append((len(all_texts), len(all_texts)))
             continue
 
@@ -479,16 +757,18 @@ def build_fold_text_bag_cache(
         if "date" not in col_map:
             raise KeyError(f"News DataFrame for {ticker!r} missing 'Date' column")
 
-        bound_raw = bind_news_to_sessions(
+        bound_raw, age_raw, offhours_raw = bind_news_to_sessions_with_timing(
             news_df[col_map["date"]],
             cal,
             market_tz=market_tz,
+            open_hour=open_hour,
+            open_minute=open_minute,
             close_hour=close_hour,
             close_minute=close_minute,
+            max_age_hours=max_age_hours,
         )
 
-        start_pos = len(all_texts)
-        kept_bound: list[int] = []
+        by_sess: dict[int, list[tuple[str, float, float]]] = {}
         for row_idx, (_, row) in enumerate(news_df.iterrows()):
             sess = int(bound_raw[row_idx])
             if sess < 0:
@@ -496,10 +776,43 @@ def build_fold_text_bag_cache(
             text = _extract_row_text(row, article_field, article_fallback, col_map)
             if not text:
                 continue
-            all_texts.append(text)
-            kept_bound.append(sess)
+            if clean_english_only and not is_valid_english_financial_text(
+                text, min_chars=min_chars
+            ):
+                continue
+            by_sess.setdefault(sess, []).append(
+                (text, float(age_raw[row_idx]), float(offhours_raw[row_idx]))
+            )
+
+        start_pos = len(all_texts)
+        kept_bound: list[int] = []
+        kept_age: list[float] = []
+        kept_offhours: list[float] = []
+
+        for sess in sorted(by_sess.keys()):
+            items = by_sess[sess]
+            if len(items) > 1:
+                items.sort(key=lambda item: -item[1])
+            raw_msg_count[sess, k] = len(items)
+            if dedup_thresh < 1.0 and len(items) > 1:
+                kept_rel, _, _ = deduplicate_session_texts(
+                    [it[0] for it in items],
+                    jaccard_threshold=dedup_thresh,
+                )
+                selected_items = [items[idx] for idx in kept_rel]
+            else:
+                selected_items = items
+
+            for text, age_val, off_val in selected_items:
+                all_texts.append(text)
+                kept_bound.append(sess)
+                kept_age.append(age_val)
+                kept_offhours.append(off_val)
+
         end_pos = len(all_texts)
         per_ticker_bound.append(np.asarray(kept_bound, dtype=np.int64))
+        per_ticker_age.append(np.asarray(kept_age, dtype=np.float32))
+        per_ticker_offhours.append(np.asarray(kept_offhours, dtype=np.float32))
         per_ticker_slices.append((start_pos, end_pos))
 
     if len(all_texts) > 0:
@@ -516,25 +829,38 @@ def build_fold_text_bag_cache(
     bag_embs = np.zeros((n_sessions, n_tickers, m_max, *feat_shape), dtype=np.float32)
     bag_mask = np.zeros((n_sessions, n_tickers, m_max), dtype=bool)
     msg_count = np.zeros((n_sessions, n_tickers), dtype=np.int64)
+    bag_age_hours = np.zeros((n_sessions, n_tickers, m_max), dtype=np.float32)
+    bag_is_offhours = np.zeros((n_sessions, n_tickers, m_max), dtype=np.float32)
 
     for k in range(n_tickers):
         s_lo, s_hi = per_ticker_slices[k]
         embs_k = encoded_all[s_lo:s_hi]
         bound_k = per_ticker_bound[k]
-        bags_k, mask_k, count_k = pack_daily_news_bags(
+        age_k_in = per_ticker_age[k]
+        off_k_in = per_ticker_offhours[k]
+        bags_k, mask_k, count_k, age_k, off_k = pack_daily_news_bags(
             embs_k,
             bound_k,
             n_sessions=n_sessions,
             max_articles_per_day=m_max,
+            article_age_hours=age_k_in,
+            article_is_offhours=off_k_in,
+            stratified_recency=bool(stratified_recency_pack),
+            return_metadata=True,
         )
         bag_embs[:, k] = bags_k
         bag_mask[:, k] = mask_k
         msg_count[:, k] = count_k
+        bag_age_hours[:, k] = age_k
+        bag_is_offhours[:, k] = off_k
 
     layer_mode = "scalar_mix" if len(feat_shape) == 2 else "layer11"
     assert bag_embs.shape == (n_sessions, n_tickers, m_max, *feat_shape)
     assert bag_mask.shape == (n_sessions, n_tickers, m_max)
     assert msg_count.shape == (n_sessions, n_tickers)
+    assert raw_msg_count.shape == (n_sessions, n_tickers)
+    assert bag_age_hours.shape == (n_sessions, n_tickers, m_max)
+    assert bag_is_offhours.shape == (n_sessions, n_tickers, m_max)
 
     return {
         "calendar": cal.to_numpy(dtype="datetime64[ns]"),
@@ -544,6 +870,9 @@ def build_fold_text_bag_cache(
         "bag_embs": bag_embs,
         "bag_mask": bag_mask,
         "msg_count": msg_count,
+        "raw_msg_count": raw_msg_count,
+        "bag_age_hours": bag_age_hours,
+        "bag_is_offhours": bag_is_offhours,
     }
 
 
@@ -555,6 +884,44 @@ def save_stage1_text_bag_cache(cache_path: Path, text_cache: Mapping[str, Any]) 
         raise KeyError(f"text_cache missing required keys: {missing}")
 
     bag_embs = np.asarray(text_cache["bag_embs"], dtype=np.float32)
+    bag_mask = np.asarray(text_cache["bag_mask"], dtype=bool)
+    msg_count = np.asarray(text_cache["msg_count"], dtype=np.int64)
+    if (
+        "raw_msg_count" in text_cache
+        and text_cache["raw_msg_count"] is not None
+    ):
+        raw_msg_count = np.asarray(text_cache["raw_msg_count"], dtype=np.int64)
+        if raw_msg_count.shape != msg_count.shape:
+            raise ValueError(
+                f"raw_msg_count shape {raw_msg_count.shape} != msg_count shape {msg_count.shape}"
+            )
+    else:
+        raw_msg_count = msg_count.copy()
+
+    if (
+        "bag_age_hours" in text_cache
+        and text_cache["bag_age_hours"] is not None
+    ):
+        bag_age_hours = np.asarray(text_cache["bag_age_hours"], dtype=np.float32)
+        if bag_age_hours.shape != bag_mask.shape:
+            raise ValueError(
+                f"bag_age_hours shape {bag_age_hours.shape} != bag_mask shape {bag_mask.shape}"
+            )
+    else:
+        bag_age_hours = np.zeros(bag_mask.shape, dtype=np.float32)
+
+    if (
+        "bag_is_offhours" in text_cache
+        and text_cache["bag_is_offhours"] is not None
+    ):
+        bag_is_offhours = np.asarray(text_cache["bag_is_offhours"], dtype=np.float32)
+        if bag_is_offhours.shape != bag_mask.shape:
+            raise ValueError(
+                f"bag_is_offhours shape {bag_is_offhours.shape} != bag_mask shape {bag_mask.shape}"
+            )
+    else:
+        bag_is_offhours = np.zeros(bag_mask.shape, dtype=np.float32)
+
     layer_mode = str(
         text_cache.get("layer_mode", "scalar_mix" if bag_embs.ndim == 5 else "layer11")
     )
@@ -564,24 +931,44 @@ def save_stage1_text_bag_cache(cache_path: Path, text_cache: Mapping[str, Any]) 
         "fold_id": np.asarray(_validate_fold_id(int(text_cache["fold_id"])), dtype=np.int64),
         "layer_mode": np.asarray(_validate_layer_mode(layer_mode), dtype=str),
         "bag_embs": bag_embs,
-        "bag_mask": np.asarray(text_cache["bag_mask"], dtype=bool),
-        "msg_count": np.asarray(text_cache["msg_count"], dtype=np.int64),
+        "bag_mask": bag_mask,
+        "msg_count": msg_count,
+        "raw_msg_count": raw_msg_count,
+        "bag_age_hours": bag_age_hours,
+        "bag_is_offhours": bag_is_offhours,
     }
     return _atomic_savez(cache_path, payload)
 
 
 def load_stage1_text_bag_cache(cache_path: Path) -> dict[str, Any]:
-    """Load fold-isolated Stage 1 FinBERT text-bag cache."""
+    """Load fold-isolated Stage 1 FinBERT text-bag cache (backward-compatible with legacy .npz)."""
     path = Path(cache_path)
     with np.load(path, allow_pickle=False) as npz:
         calendar = pd.DatetimeIndex(pd.to_datetime(npz["calendar"])).normalize().to_numpy(
             dtype="datetime64[ns]"
         )
         bag_embs = np.asarray(npz["bag_embs"], dtype=np.float32)
+        bag_mask = np.asarray(npz["bag_mask"], dtype=bool)
+        msg_count = np.asarray(npz["msg_count"], dtype=np.int64)
         layer_mode = (
             str(npz["layer_mode"].item())
             if "layer_mode" in npz.files
             else ("scalar_mix" if bag_embs.ndim == 5 else "layer11")
+        )
+        raw_msg_count = (
+            np.asarray(npz["raw_msg_count"], dtype=np.int64)
+            if "raw_msg_count" in npz.files
+            else msg_count.copy()
+        )
+        bag_age_hours = (
+            np.asarray(npz["bag_age_hours"], dtype=np.float32)
+            if "bag_age_hours" in npz.files
+            else np.zeros(bag_mask.shape, dtype=np.float32)
+        )
+        bag_is_offhours = (
+            np.asarray(npz["bag_is_offhours"], dtype=np.float32)
+            if "bag_is_offhours" in npz.files
+            else np.zeros(bag_mask.shape, dtype=np.float32)
         )
         return {
             "calendar": calendar,
@@ -589,6 +976,9 @@ def load_stage1_text_bag_cache(cache_path: Path) -> dict[str, Any]:
             "fold_id": int(npz["fold_id"].item()),
             "layer_mode": layer_mode,
             "bag_embs": bag_embs,
-            "bag_mask": np.asarray(npz["bag_mask"], dtype=bool),
-            "msg_count": np.asarray(npz["msg_count"], dtype=np.int64),
+            "bag_mask": bag_mask,
+            "msg_count": msg_count,
+            "raw_msg_count": raw_msg_count,
+            "bag_age_hours": bag_age_hours,
+            "bag_is_offhours": bag_is_offhours,
         }
