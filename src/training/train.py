@@ -446,6 +446,7 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
         Literal["layer11", "scalar_mix"],
         str(text_cfg.get("layer_mode", "layer11")),
     )
+    use_temporal_decay = bool(text_cfg.get("use_temporal_decay", True))
 
     if aggregation == "gated_mil":
         return GatedAttentionMILTextEncoder(
@@ -455,6 +456,7 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
             d_out=d_out,
             dropout=dropout,
             layer_mode=layer_mode,
+            use_temporal_decay=use_temporal_decay,
         )
     if aggregation == "naive_mean":
         return NaiveMeanTextEncoder(
@@ -553,14 +555,39 @@ def _resolve_panel_text(
             )
             flat_b = b_dates * n_assets
             max_items = bag_mask.size(3)
-            x_text_flat = cast(
-                torch.Tensor,
-                text_encoder(
-                    bag_embs.reshape(flat_b, seq_len, max_items, *bag_embs.shape[4:]),
-                    bag_mask.reshape(flat_b, seq_len, max_items),
-                    msg_count.reshape(flat_b, seq_len),
-                ),
-            )
+            flat_embs = bag_embs.reshape(flat_b, seq_len, max_items, *bag_embs.shape[4:])
+            flat_mask = bag_mask.reshape(flat_b, seq_len, max_items)
+            flat_msg = msg_count.reshape(flat_b, seq_len)
+            if bool(getattr(text_encoder, "accepts_temporal_metadata", False)) and (
+                "bag_age_hours" in batch or "bag_is_offhours" in batch
+            ):
+                raw_age = batch.get("bag_age_hours")
+                raw_off = batch.get("bag_is_offhours")
+                flat_age = (
+                    raw_age.to(device=device, dtype=torch.float32).reshape(flat_b, seq_len, max_items)
+                    if isinstance(raw_age, torch.Tensor)
+                    else None
+                )
+                flat_off = (
+                    raw_off.to(device=device, dtype=torch.float32).reshape(flat_b, seq_len, max_items)
+                    if isinstance(raw_off, torch.Tensor)
+                    else None
+                )
+                x_text_flat = cast(
+                    torch.Tensor,
+                    text_encoder(
+                        flat_embs,
+                        flat_mask,
+                        flat_msg,
+                        bag_age_hours=flat_age,
+                        bag_is_offhours=flat_off,
+                    ),
+                )
+            else:
+                x_text_flat = cast(
+                    torch.Tensor,
+                    text_encoder(flat_embs, flat_mask, flat_msg),
+                )
             return x_text_flat.reshape(b_dates, n_assets, seq_len, -1)
 
         if text_bag_store is not None and "date_idx" in batch:
@@ -808,6 +835,53 @@ def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
     return math.sqrt(sq_sum)
 
 
+def _resolve_loader_sample_indices(loader: DataLoader) -> torch.Tensor:
+    """Resolve 1D int64 forecast-origin ``date_idx`` array across all items in ``loader.dataset``."""
+    ds: Any = getattr(loader, "dataset", None)
+    if isinstance(ds, torch.utils.data.Subset):
+        base_indices = getattr(ds.dataset, "sample_indices", None)
+        if base_indices is not None:
+            sub_idx = np.asarray(ds.indices, dtype=np.int64)
+            return torch.as_tensor(np.asarray(base_indices, dtype=np.int64)[sub_idx], dtype=torch.int64)
+    cur: Any = ds
+    while cur is not None:
+        raw_indices = getattr(cur, "sample_indices", None)
+        if raw_indices is not None:
+            return torch.as_tensor(np.asarray(raw_indices, dtype=np.int64), dtype=torch.int64)
+        cur = getattr(cur, "dataset", getattr(cur, "base", None))
+    if ds is not None and hasattr(ds, "__len__"):
+        collected = [int(ds[idx]["date_idx"]) for idx in range(len(ds))]
+        return torch.tensor(collected, dtype=torch.int64)
+    raise ValueError("Cannot resolve train sample_indices from train_loader.dataset")
+
+
+def compute_causal_train_recency_weights(
+    date_idx: torch.Tensor | np.ndarray | Sequence[int],
+    train_end_indices: torch.Tensor | np.ndarray | Sequence[int],
+    halflife_days: float,
+) -> torch.Tensor:
+    """Compute zero-leakage Train-only exponential recency weights with ``E_train[w] == 1.0``."""
+    halflife = float(halflife_days)
+    if not math.isfinite(halflife) or halflife <= 0.0:
+        raise ValueError(f"recency_halflife_days must be finite and > 0, got {halflife_days!r}")
+
+    all_train_idx = torch.as_tensor(train_end_indices, dtype=torch.int64).reshape(-1)
+    if all_train_idx.numel() == 0:
+        raise ValueError("train_end_indices must be non-empty")
+
+    max_train_date_idx = int(all_train_idx.max().item())
+    decay_rate = math.log(2.0) / halflife
+
+    all_age_days = (max_train_date_idx - all_train_idx).clamp_min(0).to(dtype=torch.float32)
+    all_raw_w = torch.exp(-decay_rate * all_age_days)
+    mean_raw_w = float(all_raw_w.mean().clamp_min(1e-12).item())
+
+    batch_idx = torch.as_tensor(date_idx, dtype=torch.int64)
+    age_days = (max_train_date_idx - batch_idx).clamp_min(0).to(dtype=torch.float32)
+    raw_w = torch.exp(-decay_rate * age_days)
+    return raw_w / mean_raw_w
+
+
 def train_stage1_epoch(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
@@ -818,6 +892,8 @@ def train_stage1_epoch(
     *,
     grad_clip: float = 1.0,
     text_bag_store: IndexedTextBagStore | None = None,
+    recency_halflife_days: float | None = None,
+    train_end_indices: Sequence[int] | np.ndarray | torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
     model.train()
@@ -827,6 +903,20 @@ def train_stage1_epoch(
     resolved_store = (
         text_bag_store if text_bag_store is not None else _resolve_loader_text_store(loader)
     )
+    use_recency = recency_halflife_days is not None and float(recency_halflife_days) > 0.0
+    if recency_halflife_days is not None and (
+        not math.isfinite(float(recency_halflife_days)) or float(recency_halflife_days) < 0.0
+    ):
+        raise ValueError(
+            f"recency_halflife_days must be None or >= 0, got {recency_halflife_days!r}"
+        )
+    resolved_train_indices: torch.Tensor | None = None
+    if use_recency:
+        resolved_train_indices = (
+            torch.as_tensor(train_end_indices, dtype=torch.int64).reshape(-1)
+            if train_end_indices is not None
+            else _resolve_loader_sample_indices(loader)
+        )
 
     sum_total = 0.0
     sum_huber = 0.0
@@ -860,12 +950,72 @@ def train_stage1_epoch(
             if unpacked.anchor_gjr_sigma is not None
             else unpacked.gjr_cum_sigma
         )
-        loss, step_metrics = criterion(
-            preds,
-            unpacked.y,
-            valid_mask=unpacked.is_tradable,
-            scale_sigma=scale_sigma,
-        )
+        if use_recency:
+            assert resolved_train_indices is not None
+            assert recency_halflife_days is not None
+            if "date_idx" not in batch:
+                raise KeyError(
+                    "recency_halflife_days > 0 requires 'date_idx' in training DataLoader batches"
+                )
+            date_weights = compute_causal_train_recency_weights(
+                batch["date_idx"],
+                resolved_train_indices,
+                float(recency_halflife_days),
+            ).to(device=preds.device, dtype=preds.dtype)
+            b_dates = int(preds.size(0))
+            assert date_weights.shape == (b_dates,), (
+                f"Expected date_weights shape ({b_dates},), got {tuple(date_weights.shape)}"
+            )
+            acc_loss: torch.Tensor | None = None
+            acc_huber = 0.0
+            acc_cross = 0.0
+            acc_cross_rate = 0.0
+            total_valid = 0
+            for b_idx in range(b_dates):
+                mask_b = unpacked.is_tradable[b_idx : b_idx + 1]
+                n_valid_b = int(mask_b.sum().item())
+                if n_valid_b == 0:
+                    continue
+                sigma_b = scale_sigma[b_idx : b_idx + 1] if scale_sigma is not None else None
+                loss_b, metrics_b = criterion(
+                    preds[b_idx : b_idx + 1],
+                    unpacked.y[b_idx : b_idx + 1],
+                    valid_mask=mask_b,
+                    scale_sigma=sigma_b,
+                )
+                w_b = date_weights[b_idx]
+                w_b_f = float(w_b.detach().item())
+                scaled_b = loss_b * (w_b * float(n_valid_b))
+                acc_loss = scaled_b if acc_loss is None else (acc_loss + scaled_b)
+                acc_huber += w_b_f * float(n_valid_b) * float(metrics_b["l_huber"])
+                acc_cross += w_b_f * float(n_valid_b) * float(metrics_b["l_cross"])
+                acc_cross_rate += float(n_valid_b) * float(metrics_b["crossing_rate"])
+                total_valid += n_valid_b
+
+            if acc_loss is not None and total_valid > 0:
+                inv_valid = 1.0 / float(total_valid)
+                loss = acc_loss * inv_valid
+                step_metrics = {
+                    "l_total": float(loss.detach().item()),
+                    "l_huber": acc_huber * inv_valid,
+                    "l_cross": acc_cross * inv_valid,
+                    "crossing_rate": acc_cross_rate * inv_valid,
+                }
+            else:
+                loss = preds.sum() * 0.0
+                step_metrics = {
+                    "l_total": 0.0,
+                    "l_huber": 0.0,
+                    "l_cross": 0.0,
+                    "crossing_rate": 0.0,
+                }
+        else:
+            loss, step_metrics = criterion(
+                preds,
+                unpacked.y,
+                valid_mask=unpacked.is_tradable,
+                scale_sigma=scale_sigma,
+            )
         if isinstance(model, TimeXerQR):
             aux_loss, aux_metrics = model.compute_aux_loss(valid_mask=unpacked.is_tradable)
             total_loss = loss + aux_loss
@@ -1293,10 +1443,16 @@ def _load_optional_text_bags(
     fold_id: int,
     calendar: pd.DatetimeIndex,
     tickers: list[str],
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
     text_cfg = cfg.data.get("text", {})
     if not bool(text_cfg.get("enabled", True)) or not _model_uses_text(cfg):
-        return None, None, None
+        return None, None, None, None, None
 
     layer_mode = str(text_cfg.get("layer_mode", "layer11"))
     text_cache_path = stage1_text_bag_cache_path(
@@ -1309,7 +1465,7 @@ def _load_optional_text_bags(
                 f"for multimodal model {cfg.model.name!r} (fold={fold_id}, layer_mode={layer_mode!r}). "
                 "Run scripts/prepare_stage1_cache.py or set data.text.enabled=false."
             )
-        return None, None, None
+        return None, None, None, None, None
 
     text_cache = load_stage1_text_bag_cache(text_cache_path)
     text_calendar = pd.DatetimeIndex(pd.to_datetime(text_cache["calendar"])).normalize()
@@ -1332,10 +1488,21 @@ def _load_optional_text_bags(
             f"Text-bag cache layer_mode={cached_layer_mode!r} does not match config {layer_mode!r}"
         )
 
+    bag_age_hours = text_cache.get("bag_age_hours")
+    bag_is_offhours = text_cache.get("bag_is_offhours")
+    if bag_age_hours is None or bag_is_offhours is None:
+        with np.load(text_cache_path, allow_pickle=False) as npz:
+            if bag_age_hours is None and "bag_age_hours" in npz.files:
+                bag_age_hours = np.asarray(npz["bag_age_hours"], dtype=np.float32)
+            if bag_is_offhours is None and "bag_is_offhours" in npz.files:
+                bag_is_offhours = np.asarray(npz["bag_is_offhours"], dtype=np.float32)
+
     return (
         text_cache["bag_embs"],
         text_cache["bag_mask"],
         text_cache["msg_count"],
+        bag_age_hours,
+        bag_is_offhours,
     )
 
 
@@ -1368,7 +1535,13 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     close_panel = panel["close_panel"].astype(np.float64)
     is_tradable_panel = panel["is_tradable_panel"].astype(bool)
 
-    bag_embs_panel, bag_mask_panel, msg_count_panel = _load_optional_text_bags(
+    (
+        bag_embs_panel,
+        bag_mask_panel,
+        msg_count_panel,
+        bag_age_hours_panel,
+        bag_is_offhours_panel,
+    ) = _load_optional_text_bags(
         cfg,
         root=root,
         ticker_set=ticker_set,
@@ -1395,11 +1568,15 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             bag_embs_panel,
             bag_mask_panel,
             msg_count_panel,
+            bag_age_hours=bag_age_hours_panel,
+            bag_is_offhours=bag_is_offhours_panel,
             storage_dtype=storage_dtype,
         )
         bag_embs_panel = None
         bag_mask_panel = None
         msg_count_panel = None
+        bag_age_hours_panel = None
+        bag_is_offhours_panel = None
 
     fw = stage1_walk_forward_splits(
         calendar,
@@ -1595,22 +1772,37 @@ def _build_stage1_optimizer(
     text_lr_mult = float(cfg.train.get("text_lr_mult", 0.5))
     text_wd = float(cfg.train.get("text_weight_decay", 0.01))
 
+    loss_cfg = cfg.model.get("loss", {}) if cfg.get("model") is not None else {}
+    loss_kind = str(loss_cfg.get("kind", "quantile_huber")).strip().lower()
+
     head_param_ids: set[int] = set()
-    if isinstance(model, TimeXerQR) and model.head_type in (
-        "lowrank_resmoe",
-        "iqf_resmoe",
-        "htqf_residual",
-    ):
-        for submod in (
-            model.lowrank_head,
-            model.iqf_head,
-            model.htqf_head,
-            model.enc_pool_proj,
+    if isinstance(model, TimeXerQR):
+        if model.head_type in (
+            "lowrank_resmoe",
+            "iqf_resmoe",
+            "htqf_residual",
         ):
-            if submod is not None:
-                for p in submod.parameters():
-                    if p.requires_grad:
-                        head_param_ids.add(id(p))
+            for submod in (
+                model.lowrank_head,
+                model.iqf_head,
+                model.htqf_head,
+                model.enc_pool_proj,
+            ):
+                if submod is not None:
+                    for p in submod.parameters():
+                        if p.requires_grad:
+                            head_param_ids.add(id(p))
+        elif model.head_type == "linear" and loss_kind == "crps_norm":
+            lin_submods: tuple[torch.nn.Module | None, ...] = (
+                model.head,
+                model.linear_har_proj,
+                model.horizon_scale_head,
+            )
+            for lin_mod in lin_submods:
+                if lin_mod is not None:
+                    for p in lin_mod.parameters():
+                        if p.requires_grad:
+                            head_param_ids.add(id(p))
 
     model_trainable = [p for p in model.parameters() if p.requires_grad]
     param_groups: list[dict[str, Any]] = []
@@ -1730,6 +1922,47 @@ def _resolve_loader_tickers(loader: DataLoader, cfg: DictConfig, n_tickers: int)
     return None
 
 
+def _clone_cpu_state_dict(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+
+
+def _average_state_dicts(
+    state_dicts: Sequence[Mapping[str, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
+    """Compute arithmetic mean across floating-point tensors while preserving #1 non-float buffers."""
+    if len(state_dicts) < 1:
+        raise ValueError("state_dicts must contain at least 1 state dict")
+    best_sd = state_dicts[0]
+    if len(state_dicts) == 1:
+        return {k: v.clone() for k, v in best_sd.items()}
+    averaged: dict[str, torch.Tensor] = {}
+    inv_k = 1.0 / float(len(state_dicts))
+    for key, ref_tensor in best_sd.items():
+        if torch.is_floating_point(ref_tensor):
+            acc = torch.zeros_like(ref_tensor, dtype=torch.float64)
+            for sd in state_dicts:
+                acc.add_(sd[key].to(dtype=torch.float64))
+            averaged[key] = (acc * inv_k).to(dtype=ref_tensor.dtype)
+        else:
+            averaged[key] = ref_tensor.clone()
+    return averaged
+
+
+def _extract_hawkes_text_diagnostics(text_encoder: TextEncoder | None) -> dict[str, float]:
+    if text_encoder is None:
+        return {}
+    out: dict[str, float] = {}
+    alpha_age = getattr(text_encoder, "alpha_age", None)
+    if isinstance(alpha_age, torch.Tensor):
+        out["text_hawkes_alpha"] = float(
+            torch.nn.functional.softplus(alpha_age.detach()).item()
+        )
+    beta_offhours = getattr(text_encoder, "beta_offhours", None)
+    if isinstance(beta_offhours, torch.Tensor):
+        out["text_hawkes_beta_offhours"] = float(beta_offhours.detach().item())
+    return out
+
+
 def run_stage1_training(
     cfg: DictConfig,
     train_loader: DataLoader,
@@ -1799,6 +2032,21 @@ def run_stage1_training(
         patience = int(cfg.train.get("patience", 5))
         eval_every = max(1, int(cfg.train.get("eval_every", 1)))
         grad_clip = float(cfg.train.get("grad_clip", 1.0))
+        raw_recency = cfg.train.get("recency_halflife_days", None)
+        recency_halflife_days: float | None = (
+            None if raw_recency is None else float(raw_recency)
+        )
+        if recency_halflife_days is not None and (
+            not math.isfinite(recency_halflife_days) or recency_halflife_days < 0.0
+        ):
+            raise ValueError(
+                f"train.recency_halflife_days must be null or >= 0, got {raw_recency!r}"
+            )
+        raw_swa_k = cfg.train.get("swa_last_k", 0)
+        swa_last_k = 0 if raw_swa_k is None else int(raw_swa_k)
+        if swa_last_k < 0:
+            raise ValueError(f"train.swa_last_k must be >= 0, got {raw_swa_k!r}")
+
         is_anchor_residual_head = isinstance(model, TimeXerQR) and model.head_type in (
             "htqf_residual",
             "iqf_resmoe",
@@ -1813,6 +2061,19 @@ def run_stage1_training(
         epochs_trained = 0
         step0_backbone_grad_norm = 0.0
         patience_left = patience
+        top_k_states: list[
+            tuple[float, int, dict[str, torch.Tensor], dict[str, torch.Tensor] | None]
+        ] = []
+
+        def _record_swa_candidate(score: float, ep_num: int) -> None:
+            if swa_last_k < 2 or not math.isfinite(score):
+                return
+            model_sd = _clone_cpu_state_dict(model)
+            text_sd = _clone_cpu_state_dict(text_encoder) if text_encoder is not None else None
+            top_k_states.append((float(score), int(ep_num), model_sd, text_sd))
+            top_k_states.sort(key=lambda item: (item[0], item[1]))
+            if len(top_k_states) > swa_last_k:
+                del top_k_states[swa_last_k:]
 
         mlflow_cfg = cfg.train.get("mlflow", {})
         mlflow_enabled = bool(mlflow_cfg.get("enabled", False))
@@ -1856,6 +2117,9 @@ def run_stage1_training(
                 best_val = float(val1_epoch0[val_metric_name])
                 best_epoch = 0
                 _save_stage1_checkpoint(best_path, model, text_encoder)
+                if not _has_non_finite_metric(val1_epoch0):
+                    _record_swa_candidate(best_val, 0)
+            last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
             log.info(
                 "Epoch 0 — val1_%s=%.5f val1_crps=%.5f val1_crps_norm=%.5f (allow_epoch0_checkpoint=%s)",
                 val_metric_name,
@@ -1880,6 +2144,7 @@ def run_stage1_training(
                     resolved_device,
                     grad_clip=grad_clip,
                     text_bag_store=text_bag_store,
+                    recency_halflife_days=recency_halflife_days,
                 )
                 epochs_trained = epoch
                 if epoch == 1:
@@ -1892,6 +2157,7 @@ def run_stage1_training(
                     nan_detected = True
                 last_metrics["epoch"] = float(epoch)
                 last_metrics.update({f"train_{k}": float(v) for k, v in train_stats.items()})
+                last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
                 if epoch % eval_every != 0:
                     continue
 
@@ -1914,6 +2180,8 @@ def run_stage1_training(
                         f"val_metric={val_metric_name!r} missing from Val-1 metrics {sorted(val1_metrics)}"
                     )
                 current_val = float(val1_metrics[val_metric_name])
+                if not _has_non_finite_metric(val1_metrics):
+                    _record_swa_candidate(current_val, epoch)
                 log.info(
                     "Epoch %d — train_loss=%.5f val1_%s=%.5f val1_crps=%.5f val1_winkler=%.5f val1_fz0=%.5f",
                     epoch,
@@ -1943,17 +2211,64 @@ def run_stage1_training(
             if best_path.exists():
                 _load_stage1_checkpoint(best_path, model, text_encoder, resolved_device)
 
-            val1_final = evaluate_stage1_panel(
-                model,
-                text_encoder,
-                val1_loader,
-                criterion,
-                resolved_device,
-                quantiles=quantiles,
-                alpha=alpha,
-                return_tensors=False,
-                text_bag_store=text_bag_store,
-            )
+            swa_n_averaged = 0
+            val1_final: dict[str, float] | None = None
+            if swa_last_k >= 2 and len(top_k_states) >= 2:
+                top_k_states.sort(key=lambda item: (item[0], item[1]))
+                avg_model_sd = _average_state_dicts([entry[2] for entry in top_k_states])
+                model.load_state_dict(
+                    {k: v.to(resolved_device) for k, v in avg_model_sd.items()}
+                )
+                if text_encoder is not None:
+                    text_sds = [entry[3] for entry in top_k_states if entry[3] is not None]
+                    if len(text_sds) == len(top_k_states):
+                        avg_text_sd = _average_state_dicts(text_sds)
+                        text_encoder.load_state_dict(
+                            {k: v.to(resolved_device) for k, v in avg_text_sd.items()}
+                        )
+                val1_swa = evaluate_stage1_panel(
+                    model,
+                    text_encoder,
+                    val1_loader,
+                    criterion,
+                    resolved_device,
+                    quantiles=quantiles,
+                    alpha=alpha,
+                    return_tensors=False,
+                    text_bag_store=text_bag_store,
+                )
+                if not _has_non_finite_metric(val1_swa):
+                    _save_stage1_checkpoint(best_path, model, text_encoder)
+                    val1_final = val1_swa
+                    swa_n_averaged = len(top_k_states)
+                    last_metrics.update({f"val1_{k}": float(v) for k, v in val1_final.items()})
+                    last_metrics["swa_n_averaged"] = float(swa_n_averaged)
+                    log.info(
+                        "Applied top-%d checkpoint SWA across epochs %s -> val1_%s=%.5f",
+                        swa_n_averaged,
+                        [entry[1] for entry in top_k_states],
+                        val_metric_name,
+                        float(val1_final[val_metric_name]),
+                    )
+                else:
+                    log.warning(
+                        "SWA Val-1 metrics contained non-finite values; reverting to single best checkpoint"
+                    )
+                    if best_path.exists():
+                        _load_stage1_checkpoint(best_path, model, text_encoder, resolved_device)
+
+            if val1_final is None:
+                val1_final = evaluate_stage1_panel(
+                    model,
+                    text_encoder,
+                    val1_loader,
+                    criterion,
+                    resolved_device,
+                    quantiles=quantiles,
+                    alpha=alpha,
+                    return_tensors=False,
+                    text_bag_store=text_bag_store,
+                )
             _, val2_tensors = evaluate_stage1_panel(
                 model,
                 text_encoder,
@@ -2026,6 +2341,11 @@ def run_stage1_training(
                 combined["timemmd_weight_text_mean"] = float(
                     model.weight_text.detach().float().mean().item()
                 )
+
+            if swa_n_averaged >= 2:
+                combined["swa_n_averaged"] = float(swa_n_averaged)
+
+            combined.update(_extract_hawkes_text_diagnostics(text_encoder))
 
             gate_fn = getattr(model, "get_text_gate_values", None)
             if callable(gate_fn):

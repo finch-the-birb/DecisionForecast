@@ -18,6 +18,8 @@ patience: 5
 val_metric: crps  # Target metric for Val-1 early stopping / checkpointing: crps_norm | crps | wql | winkler | fz0 | mean_pinball | loss
 eval_every: 1
 grad_clip: 1.0
+recency_halflife_days: null
+swa_last_k: 0
 
 # Use dev tickers by default; override with data.tickers.paper for main runs.
 ticker_set: dev
