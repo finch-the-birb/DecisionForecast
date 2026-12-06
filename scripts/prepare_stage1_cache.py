@@ -20,10 +20,13 @@ from src.data.stage1_cache import (
     build_fold_text_bag_cache,
     build_stage1_panel_arrays,
     extract_finbert_hidden_states,
+    load_clean_universe_manifest,
     load_stage1_panel_cache,
     load_ticker_ohlcv,
+    save_clean_universe_manifest,
     save_stage1_panel_cache,
     save_stage1_text_bag_cache,
+    select_clean_liquid_universe,
     stage1_panel_cache_path,
     stage1_text_bag_cache_path,
 )
@@ -61,11 +64,153 @@ def _load_macro_df(path: Path) -> pd.DataFrame:
     return df.set_index(date_col)
 
 
-def _parse_close_time(close_time: str) -> tuple[int, int]:
-    parts = str(close_time).strip().split(":")
+def _parse_hhmm_time(raw_time: str, label: str = "time") -> tuple[int, int]:
+    parts = str(raw_time).strip().split(":")
     if len(parts) != 2:
-        raise ValueError(f"close_time must be HH:MM, got {close_time!r}")
-    return int(parts[0]), int(parts[1])
+        raise ValueError(f"{label} must be HH:MM, got {raw_time!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{label} hour/minute out of range, got {raw_time!r}")
+    return hour, minute
+
+
+def _parse_close_time(close_time: str) -> tuple[int, int]:
+    return _parse_hhmm_time(close_time, label="close_time")
+
+
+def _resolve_clean_universe_manifest_path(
+    cfg: DictConfig,
+    root: Path,
+    cli_manifest: Path | None = None,
+) -> Path:
+    if cli_manifest is not None:
+        return Path(cli_manifest)
+    raw_container = OmegaConf.to_container(cfg, resolve=False)
+    if isinstance(raw_container, Mapping):
+        raw_val = raw_container.get("clean_universe_manifest")
+        if isinstance(raw_val, str) and raw_val.strip():
+            expanded = (
+                raw_val.strip()
+                .replace("${data.root}", str(root))
+                .replace("${root}", str(root))
+            )
+            return Path(expanded)
+    return Path(root) / "cache" / "paper_clean_universe.json"
+
+
+def _load_spy_df_for_root(root: Path, spy_path: Path | None = None) -> pd.DataFrame:
+    prices_dir = local_prices_dir(root)
+    spy_csv = _resolve_macro_csv(
+        spy_path,
+        (
+            prices_dir / "SPY.csv",
+            prices_dir / "spy.csv",
+            root / "SPY.csv",
+            root / "macro" / "SPY.csv",
+            root / "Stock_price" / "SPY.csv",
+        ),
+        "SPY",
+    )
+    return _load_macro_df(spy_csv)
+
+
+def resolve_ticker_universe(
+    cfg: DictConfig,
+    *,
+    root: Path,
+    ticker_set: str,
+    folds: Sequence[int],
+    start_date: str = "2015-01-01",
+    end_date: str = "2023-12-31",
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    lookback: int = 120,
+    spy_path: Path | None = None,
+    scan_clean_universe: bool = False,
+    clean_universe_size: int | None = None,
+    min_valid_ratio: float | None = None,
+    clean_universe_manifest: Path | None = None,
+) -> tuple[list[str], Path | None]:
+    """Resolve ticker list for ``dev``, ``paper``, or ``paper_clean`` (scanning/saving manifest if needed)."""
+    target_size = int(
+        clean_universe_size
+        if clean_universe_size is not None
+        else cfg.get("clean_universe_size", 100)
+    )
+    valid_ratio = float(
+        min_valid_ratio
+        if min_valid_ratio is not None
+        else cfg.get("clean_min_valid_ratio", 0.98)
+    )
+    manifest_path = _resolve_clean_universe_manifest_path(cfg, root, clean_universe_manifest)
+    written_manifest: Path | None = None
+
+    if scan_clean_universe:
+        spy_df = _load_spy_df_for_root(root, spy_path=spy_path)
+        manifest = select_clean_liquid_universe(
+            local_prices_dir(root),
+            spy_df,
+            start_date=start_date,
+            end_date=end_date,
+            target_size=target_size,
+            min_valid_ratio=valid_ratio,
+            folds=folds,
+            horizon=horizon,
+            embargo_bars=embargo_bars,
+            lookback=max(int(lookback), 120),
+        )
+        written_manifest = save_clean_universe_manifest(manifest_path, manifest)
+        log.info(
+            "Saved clean universe manifest (%d/%d passed -> %d selected): %s",
+            int(manifest["n_passed_filters"]),
+            int(manifest["n_candidates_scanned"]),
+            int(manifest["n_selected"]),
+            written_manifest,
+        )
+
+    if ticker_set in ("dev", "paper"):
+        return [str(t) for t in cfg.tickers[ticker_set]], written_manifest
+
+    if ticker_set != "paper_clean":
+        raise ValueError(f"Unsupported ticker_set {ticker_set!r}")
+
+    cfg_tickers_map = cfg.get("tickers", {})
+    cfg_clean = [str(t) for t in cfg_tickers_map.get("paper_clean", [])]
+    if cfg_clean:
+        return cfg_clean, written_manifest
+
+    if manifest_path.is_file():
+        loaded_manifest = load_clean_universe_manifest(manifest_path)
+        tickers = [str(t) for t in loaded_manifest.get("tickers", [])]
+        if not tickers:
+            raise ValueError(f"Clean universe manifest at {manifest_path} contains 0 tickers")
+        return tickers, written_manifest
+
+    spy_df = _load_spy_df_for_root(root, spy_path=spy_path)
+    manifest = select_clean_liquid_universe(
+        local_prices_dir(root),
+        spy_df,
+        start_date=start_date,
+        end_date=end_date,
+        target_size=target_size,
+        min_valid_ratio=valid_ratio,
+        folds=folds,
+        horizon=horizon,
+        embargo_bars=embargo_bars,
+        lookback=max(int(lookback), 120),
+    )
+    written_manifest = save_clean_universe_manifest(manifest_path, manifest)
+    tickers = [str(t) for t in manifest["tickers"]]
+    if not tickers:
+        raise ValueError(
+            f"select_clean_liquid_universe selected 0 tickers from {local_prices_dir(root)}"
+        )
+    log.info(
+        "Auto-generated clean universe manifest (%d tickers): %s",
+        len(tickers),
+        written_manifest,
+    )
+    return tickers, written_manifest
 
 
 def diagnose_panel_tradable_coverage(
@@ -240,10 +385,14 @@ def _summarize_news_slice(
     non_empty_slice: np.ndarray,
     counts_slice: np.ndarray,
     n_sessions: int,
+    *,
+    raw_counts_slice: np.ndarray | None = None,
+    bag_mask_slice: np.ndarray | None = None,
+    offhours_slice: np.ndarray | None = None,
 ) -> dict[str, Any]:
     n_tickers = int(non_empty_slice.shape[1]) if non_empty_slice.ndim == 2 else 0
     if n_sessions == 0 or n_tickers == 0:
-        return {
+        out: dict[str, Any] = {
             "n_sessions": n_sessions,
             "n_tickers": n_tickers,
             "non_empty_rate_overall": 0.0,
@@ -252,8 +401,15 @@ def _summarize_news_slice(
             "non_empty_rate_ticker_max": 0.0,
             "mean_articles_per_day": 0.0,
         }
+        if raw_counts_slice is not None:
+            out["mean_raw_articles_per_day"] = 0.0
+            out["dedup_reduction_ratio"] = 0.0
+        if offhours_slice is not None:
+            out["offhours_slot_share"] = 0.0
+        return out
+
     per_ticker = np.mean(non_empty_slice, axis=0)
-    return {
+    out = {
         "n_sessions": n_sessions,
         "n_tickers": n_tickers,
         "non_empty_rate_overall": float(np.mean(non_empty_slice)),
@@ -262,6 +418,26 @@ def _summarize_news_slice(
         "non_empty_rate_ticker_max": float(np.max(per_ticker)),
         "mean_articles_per_day": float(np.mean(counts_slice)),
     }
+    if raw_counts_slice is not None:
+        raw_total = float(np.sum(raw_counts_slice))
+        dedup_total = float(np.sum(counts_slice))
+        out["mean_raw_articles_per_day"] = float(np.mean(raw_counts_slice))
+        out["dedup_reduction_ratio"] = (
+            float(np.clip((raw_total - dedup_total) / raw_total, 0.0, 1.0))
+            if raw_total > 0.0
+            else 0.0
+        )
+    if offhours_slice is not None:
+        if bag_mask_slice is not None:
+            active_slots = int(np.sum(bag_mask_slice))
+            out["offhours_slot_share"] = (
+                float(np.sum((offhours_slice >= 0.5) & bag_mask_slice) / active_slots)
+                if active_slots > 0
+                else 0.0
+            )
+        else:
+            out["offhours_slot_share"] = float(np.mean(offhours_slice >= 0.5))
+    return out
 
 
 def diagnose_text_bag_coverage(
@@ -284,6 +460,7 @@ def diagnose_text_bag_coverage(
     if not has_bag_mask and not has_msg_count:
         raise KeyError("text_cache must contain 'bag_mask' and/or 'msg_count'")
 
+    bag_mask: np.ndarray | None = None
     if has_msg_count:
         msg_count = np.asarray(text_cache["msg_count"], dtype=np.int64)
         if msg_count.shape != (n_dates, n_tickers):
@@ -302,6 +479,22 @@ def diagnose_text_bag_coverage(
 
     if not has_msg_count:
         msg_count = bag_non_empty.astype(np.int64)
+
+    raw_msg_count: np.ndarray | None = None
+    if "raw_msg_count" in text_cache and text_cache["raw_msg_count"] is not None:
+        raw_msg_count = np.asarray(text_cache["raw_msg_count"], dtype=np.int64)
+        if raw_msg_count.shape != (n_dates, n_tickers):
+            raise ValueError(
+                f"raw_msg_count shape {raw_msg_count.shape} does not match ({n_dates}, {n_tickers})"
+            )
+
+    bag_is_offhours: np.ndarray | None = None
+    if "bag_is_offhours" in text_cache and text_cache["bag_is_offhours"] is not None:
+        bag_is_offhours = np.asarray(text_cache["bag_is_offhours"], dtype=np.float32)
+        if bag_is_offhours.ndim != 3 or bag_is_offhours.shape[:2] != (n_dates, n_tickers):
+            raise ValueError(
+                f"bag_is_offhours shape {bag_is_offhours.shape} does not match ({n_dates}, {n_tickers}, M)"
+            )
 
     non_empty = (msg_count > 0) | bag_non_empty
 
@@ -351,19 +544,57 @@ def diagnose_text_bag_coverage(
         split_reports: dict[str, dict[str, Any]] = {}
         for split_name, origins in splits_map.items():
             n_sessions = int(origins.size)
-            summary = _summarize_news_slice(non_empty[origins], msg_count[origins], n_sessions)
+            summary = _summarize_news_slice(
+                non_empty[origins],
+                msg_count[origins],
+                n_sessions,
+                raw_counts_slice=raw_msg_count[origins] if raw_msg_count is not None else None,
+                bag_mask_slice=bag_mask[origins] if bag_mask is not None else None,
+                offhours_slice=bag_is_offhours[origins] if bag_is_offhours is not None else None,
+            )
             if active_col_indices is not None:
                 if active_col_indices:
                     summary["active_tickers"] = _summarize_news_slice(
                         non_empty[origins][:, active_col_indices],
                         msg_count[origins][:, active_col_indices],
                         n_sessions,
+                        raw_counts_slice=(
+                            raw_msg_count[origins][:, active_col_indices]
+                            if raw_msg_count is not None
+                            else None
+                        ),
+                        bag_mask_slice=(
+                            bag_mask[origins][:, active_col_indices]
+                            if bag_mask is not None
+                            else None
+                        ),
+                        offhours_slice=(
+                            bag_is_offhours[origins][:, active_col_indices]
+                            if bag_is_offhours is not None
+                            else None
+                        ),
                     )
                 else:
+                    m_cap = int(bag_mask.shape[2]) if bag_mask is not None else 0
                     summary["active_tickers"] = _summarize_news_slice(
                         np.empty((n_sessions, 0), dtype=bool),
                         np.empty((n_sessions, 0), dtype=np.int64),
                         n_sessions,
+                        raw_counts_slice=(
+                            np.empty((n_sessions, 0), dtype=np.int64)
+                            if raw_msg_count is not None
+                            else None
+                        ),
+                        bag_mask_slice=(
+                            np.empty((n_sessions, 0, m_cap), dtype=bool)
+                            if bag_mask is not None
+                            else None
+                        ),
+                        offhours_slice=(
+                            np.empty((n_sessions, 0, m_cap), dtype=np.float32)
+                            if bag_is_offhours is not None
+                            else None
+                        ),
                     )
             split_reports[split_name] = summary
 
@@ -390,6 +621,10 @@ def _load_text_bag_diag_fields(cache_path: Path) -> dict[str, Any]:
         }
         if "layer_mode" in npz.files:
             out["layer_mode"] = str(npz["layer_mode"].item())
+        if "raw_msg_count" in npz.files:
+            out["raw_msg_count"] = np.asarray(npz["raw_msg_count"], dtype=np.int64)
+        if "bag_is_offhours" in npz.files:
+            out["bag_is_offhours"] = np.asarray(npz["bag_is_offhours"], dtype=np.float32)
         return out
 
 
@@ -553,8 +788,17 @@ def prepare_stage1_caches(
     article_field: str = "Lsa_summary",
     article_fallback: str = "title",
     market_tz: str = "America/New_York",
+    open_hour: int = 9,
+    open_minute: int = 30,
     close_hour: int = 16,
     close_minute: int = 0,
+    max_age_hours: float = 168.0,
+    clean_english_only: bool = False,
+    min_chars: int = 20,
+    dedup_jaccard_threshold: float = 0.85,
+    recover_missing_symbols: bool = False,
+    use_ticker_aliases: bool = False,
+    stratified_recency_pack: bool = True,
     batch_size: int = 32,
     max_length: int = 256,
     device: str | None = None,
@@ -565,6 +809,10 @@ def prepare_stage1_caches(
     lookback: int = 96,
 ) -> list[Path]:
     """Build fold-isolated Stage 1 panel and/or FinBERT text-bag caches."""
+    written_paths: list[Path] = []
+    if not build_panel and not build_text:
+        return written_paths
+
     prices_dir = local_prices_dir(root)
     spy_csv = _resolve_macro_csv(
         spy_path,
@@ -577,27 +825,26 @@ def prepare_stage1_caches(
         ),
         "SPY",
     )
-    vix_csv = _resolve_macro_csv(
-        vix_path,
-        (
-            prices_dir / "VIX.csv",
-            prices_dir / "^VIX.csv",
-            prices_dir / "vix.csv",
-            root / "VIX.csv",
-            root / "macro" / "VIX.csv",
-            root / "Stock_price" / "VIX.csv",
-        ),
-        "VIX",
-    )
     spy_df = _load_macro_df(spy_csv)
-    vix_df = _load_macro_df(vix_csv)
 
     ticker_list = [str(t) for t in tickers]
-    written_paths: list[Path] = []
     panel: dict[str, Any] | None = None
     calendar: pd.DatetimeIndex | None = None
 
     if build_panel:
+        vix_csv = _resolve_macro_csv(
+            vix_path,
+            (
+                prices_dir / "VIX.csv",
+                prices_dir / "^VIX.csv",
+                prices_dir / "vix.csv",
+                root / "VIX.csv",
+                root / "macro" / "VIX.csv",
+                root / "Stock_price" / "VIX.csv",
+            ),
+            "VIX",
+        )
+        vix_df = _load_macro_df(vix_csv)
         ticker_frames = {t: load_ticker_ohlcv(prices_dir, t) for t in ticker_list}
         panel = build_stage1_panel_arrays(
             ticker_frames,
@@ -638,8 +885,27 @@ def prepare_stage1_caches(
     if build_text:
         assert calendar is not None
         if local_news_path(root, news_source).is_file():
-            precache_news_for_tickers(root, news_source, ticker_list)
-        news_by_ticker = {t: _load_news_for_ticker(root, t, news_source) for t in ticker_list}
+            precache_news_for_tickers(
+                root,
+                news_source,
+                ticker_list,
+                recover_missing_symbols=recover_missing_symbols,
+                clean_english_only=clean_english_only,
+                min_chars=min_chars,
+                use_ticker_aliases=use_ticker_aliases,
+            )
+        news_by_ticker = {
+            t: _load_news_for_ticker(
+                root,
+                t,
+                news_source,
+                recover_missing_symbols=recover_missing_symbols,
+                clean_english_only=clean_english_only,
+                min_chars=min_chars,
+                use_ticker_aliases=use_ticker_aliases,
+            )
+            for t in ticker_list
+        }
         resolved_encoder: Callable[[Sequence[str]], np.ndarray]
         if encoder_fn is not None:
             resolved_encoder = encoder_fn
@@ -673,8 +939,15 @@ def prepare_stage1_caches(
                     article_field=article_field,
                     article_fallback=article_fallback,
                     market_tz=market_tz,
+                    open_hour=open_hour,
+                    open_minute=open_minute,
                     close_hour=close_hour,
                     close_minute=close_minute,
+                    max_age_hours=max_age_hours,
+                    clean_english_only=clean_english_only,
+                    min_chars=min_chars,
+                    dedup_jaccard_threshold=dedup_jaccard_threshold,
+                    stratified_recency_pack=stratified_recency_pack,
                 )
                 save_stage1_text_bag_cache(out_path, text_cache)
                 log.info("Saved Stage 1 text-bag cache: %s", out_path)
@@ -689,7 +962,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", default="configs/data/fnspid_stage1.yaml")
     parser.add_argument("--root", default=None, help="Override FNSPID data root directory.")
-    parser.add_argument("--ticker-set", default="paper", choices=["dev", "paper"])
+    parser.add_argument(
+        "--ticker-set",
+        default="paper",
+        choices=["dev", "paper", "paper_clean"],
+    )
     parser.add_argument("--folds", nargs="+", type=int, default=None)
     parser.add_argument("--spy-path", type=Path, default=None)
     parser.add_argument("--vix-path", type=Path, default=None)
@@ -698,11 +975,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-panel", action="store_true")
     parser.add_argument("--skip-text", action="store_true")
     parser.add_argument(
+        "--scan-clean-universe",
+        action="store_true",
+        help="Scan prices_dir to build and save the causal paper_clean universe manifest.",
+    )
+    parser.add_argument("--clean-universe-size", type=int, default=None)
+    parser.add_argument("--min-valid-ratio", type=float, default=None)
+    parser.add_argument("--clean-universe-manifest", type=Path, default=None)
+    parser.add_argument(
         "--layer-mode",
         default=None,
         choices=["layer11", "scalar_mix"],
     )
-    parser.add_argument("--max-articles-per-day", type=int, default=8)
+    parser.add_argument("--max-articles-per-day", type=int, default=None)
+    parser.add_argument("--open-time", default=None)
+    parser.add_argument("--close-time", default=None)
+    parser.add_argument("--max-age-hours", type=float, default=None)
+    parser.add_argument(
+        "--clean-english-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--min-chars", type=int, default=None)
+    parser.add_argument("--dedup-jaccard-threshold", type=float, default=None)
+    parser.add_argument(
+        "--recover-missing-symbols",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument(
+        "--use-ticker-aliases",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument(
+        "--stratified-recency-pack",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
     parser.add_argument("--article-field", default="Lsa_summary")
     parser.add_argument("--article-fallback", default="title")
     parser.add_argument("--model-name", default=None)
@@ -726,7 +1036,6 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         raise TypeError(f"Expected DictConfig from {args.config}, got {type(cfg)!r}")
 
     root = Path(args.root).resolve() if args.root else resolve_data_root(str(cfg.root))
-    tickers = [str(t) for t in cfg.tickers[args.ticker_set]]
     folds = [int(f) for f in (args.folds if args.folds is not None else cfg.folds)]
     horizon = int(cfg.get("horizon", 10))
     embargo_bars = int(cfg.get("embargo_bars", 14))
@@ -750,9 +1059,78 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         )
         return checked_paths
 
+    tickers, written_manifest = resolve_ticker_universe(
+        cfg,
+        root=root,
+        ticker_set=args.ticker_set,
+        folds=folds,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        horizon=horizon,
+        embargo_bars=embargo_bars,
+        lookback=lookback,
+        spy_path=args.spy_path,
+        scan_clean_universe=bool(args.scan_clean_universe),
+        clean_universe_size=args.clean_universe_size,
+        min_valid_ratio=args.min_valid_ratio,
+        clean_universe_manifest=args.clean_universe_manifest,
+    )
+
+    build_panel = not args.skip_panel
+    build_text = (not args.skip_text) and text_enabled
+    if not build_panel and not build_text:
+        return [written_manifest] if written_manifest is not None else []
+
     model_name = str(args.model_name or text_cfg.get("encoder", "ProsusAI/finbert"))
     market_tz = str(text_cfg.get("market_tz", "America/New_York"))
-    close_hour, close_minute = _parse_close_time(str(text_cfg.get("close_time", "16:00")))
+    open_hour, open_minute = _parse_hhmm_time(
+        str(args.open_time or text_cfg.get("open_time", "09:30")),
+        label="open_time",
+    )
+    close_hour, close_minute = _parse_hhmm_time(
+        str(args.close_time or text_cfg.get("close_time", "16:00")),
+        label="close_time",
+    )
+    max_articles_per_day = int(
+        args.max_articles_per_day
+        if args.max_articles_per_day is not None
+        else text_cfg.get("max_articles_per_day", 8)
+    )
+    max_age_hours = float(
+        args.max_age_hours
+        if args.max_age_hours is not None
+        else text_cfg.get("max_age_hours", 168.0)
+    )
+    clean_english_only = bool(
+        args.clean_english_only
+        if args.clean_english_only is not None
+        else text_cfg.get("clean_english_only", True)
+    )
+    min_chars = int(
+        args.min_chars
+        if args.min_chars is not None
+        else text_cfg.get("min_chars", 20)
+    )
+    dedup_jaccard_threshold = float(
+        args.dedup_jaccard_threshold
+        if args.dedup_jaccard_threshold is not None
+        else text_cfg.get("dedup_jaccard_threshold", 0.85)
+    )
+    recover_missing_symbols = bool(
+        args.recover_missing_symbols
+        if args.recover_missing_symbols is not None
+        else text_cfg.get("recover_missing_symbols", False)
+    )
+    use_ticker_aliases = bool(
+        args.use_ticker_aliases
+        if args.use_ticker_aliases is not None
+        else text_cfg.get("use_ticker_aliases", True)
+    )
+    stratified_recency_pack = bool(
+        args.stratified_recency_pack
+        if args.stratified_recency_pack is not None
+        else text_cfg.get("stratified_recency_pack", True)
+    )
     news_source = str(cfg.get("news_source", "nasdaq_exteral_data"))
 
     return prepare_stage1_caches(
@@ -764,17 +1142,26 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         vix_path=args.vix_path,
         start_date=args.start_date,
         end_date=args.end_date,
-        build_panel=not args.skip_panel,
-        build_text=(not args.skip_text) and text_enabled,
+        build_panel=build_panel,
+        build_text=build_text,
         news_source=news_source,
         model_name=model_name,
         layer_mode=layer_mode,
-        max_articles_per_day=args.max_articles_per_day,
+        max_articles_per_day=max_articles_per_day,
         article_field=args.article_field,
         article_fallback=args.article_fallback,
         market_tz=market_tz,
+        open_hour=open_hour,
+        open_minute=open_minute,
         close_hour=close_hour,
         close_minute=close_minute,
+        max_age_hours=max_age_hours,
+        clean_english_only=clean_english_only,
+        min_chars=min_chars,
+        dedup_jaccard_threshold=dedup_jaccard_threshold,
+        recover_missing_symbols=recover_missing_symbols,
+        use_ticker_aliases=use_ticker_aliases,
+        stratified_recency_pack=stratified_recency_pack,
         batch_size=args.batch_size,
         max_length=args.max_length,
         device=args.device,
