@@ -9,6 +9,7 @@ Grounded in:
 
 from __future__ import annotations
 
+import logging
 import warnings
 from collections.abc import Sequence
 
@@ -209,6 +210,7 @@ class GJRGARCHSkewTBaseline:
         if not np.isfinite(std_r) or std_r < 1e-8:
             return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
+        logger = logging.getLogger(__name__)
         try:
             from arch import arch_model
 
@@ -220,28 +222,149 @@ class GJRGARCHSkewTBaseline:
                 warnings.simplefilter("ignore")
                 res = am.fit(disp="off", show_warning=False)
 
-            fc = res.forecast(horizon=self.horizon, reindex=False)
-            mean_proj = fc.mean.values[-1].astype(np.float64) / 100.0  # [H]
-            var_proj = fc.variance.values[-1].astype(np.float64) / 10000.0  # [H]
-            var_proj = np.maximum(var_proj, 1e-12)
-
+            omega = float(res.params["omega"]) / 10000.0
+            alpha = float(res.params["alpha[1]"])
+            gamma = float(res.params["gamma[1]"])
+            beta = float(res.params["beta[1]"])
             eta = float(res.params["eta"])
             lam = float(res.params["lambda"])
+            persistence = alpha + 0.5 * gamma + beta
+
+            scalars = (omega, alpha, gamma, beta, eta, lam)
+            if not np.isfinite(scalars).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite fitted parameters "
+                    "(omega=%s, alpha=%s, gamma=%s, beta=%s, eta=%s, lambda=%s); using fallback.",
+                    omega,
+                    alpha,
+                    gamma,
+                    beta,
+                    eta,
+                    lam,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (omega >= -1e-8):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: omega=%.3e < -1e-8; using fallback.",
+                    omega,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (alpha >= -1e-6):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: alpha=%.3e < -1e-6; using fallback.",
+                    alpha,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (beta >= -1e-6):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: beta=%.3e < -1e-6; using fallback.",
+                    beta,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            asym_shock = alpha + min(gamma, 0.0)
+            if not (asym_shock >= -1e-5):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: alpha + min(gamma, 0)=%.3e < -1e-5; "
+                    "using fallback.",
+                    asym_shock,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (0.0 <= persistence < 0.999):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: persistence=%.6f outside [0.0, 0.999); "
+                    "using fallback.",
+                    persistence,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (eta > 2.1):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: skew-t eta=%.4f <= 2.1; using fallback.",
+                    eta,
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            if not (abs(lam) < 0.99):
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: skew-t |lambda|=%.4f >= 0.99; "
+                    "using fallback.",
+                    abs(lam),
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            fc = res.forecast(horizon=self.horizon, reindex=False)
+            mean_proj = np.asarray(fc.mean.values[-1], dtype=np.float64) / 100.0  # [H]
+            raw_var_proj = np.asarray(fc.variance.values[-1], dtype=np.float64) / 10000.0  # [H]
+            if not np.isfinite(mean_proj).all() or not np.isfinite(raw_var_proj).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite forecast mean_proj/var_proj; "
+                    "using fallback."
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            var_proj = np.maximum(raw_var_proj, 1e-12)
+            if not np.isfinite(var_proj).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite var_proj; using fallback."
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
             z_q = np.asarray(
                 am.distribution.ppf(list(self.quantiles), [eta, lam]), dtype=np.float64
             )  # [Q]
+            if not np.isfinite(z_q).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite skew-t quantiles z_q; "
+                    "using fallback."
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
             mu_cum = np.cumsum(mean_proj)  # [H]
             sigma_cum = np.sqrt(np.cumsum(var_proj))  # [H]
-            q_hat = mu_cum[:, None] + sigma_cum[:, None] * z_q[None, :]  # [H, Q]
+            if not np.isfinite(sigma_cum).all() or not (sigma_cum > 0.0).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite or non-positive sigma_cum; "
+                    "using fallback."
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
+            sigma_cap = (
+                10.0
+                * np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))
+                * max(std_r, 1e-4)
+            )
+            if not (sigma_cum <= sigma_cap).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: sigma_cum exceeds 10x sqrt(h) cap "
+                    "(max sigma_cum=%.4e, cap=%.4e); using fallback.",
+                    float(np.max(sigma_cum)),
+                    float(np.max(sigma_cap)),
+                )
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
+
+            q_hat = mu_cum[:, None] + sigma_cum[:, None] * z_q[None, :]  # [H, Q]
             if not np.isfinite(q_hat).all():
+                logger.warning(
+                    "GJRGARCHSkewTBaseline guard tripped: non-finite q_hat; using fallback."
+                )
                 return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
             sorted_q = np.sort(q_hat, axis=-1)
             assert sorted_q.shape == (self.horizon, self.n_quantiles)
             return sorted_q
-        except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
+        except Exception as exc:
+            if isinstance(exc, MemoryError):
+                raise
+            logger.warning(
+                "GJRGARCHSkewTBaseline guard tripped on exception (%s: %s); using fallback.",
+                type(exc).__name__,
+                exc,
+            )
             return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
 
