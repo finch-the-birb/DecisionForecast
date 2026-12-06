@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -50,9 +51,12 @@ class FinBERTLayerMixer(nn.Module):
 class GatedAttentionMILTextEncoder(nn.Module):
     """Bottleneck + Gated Attention MIL encoder producing 16D text + ln(1 + MsgVol).
 
-    Architecture follows [Ilse_2018_Attention_MIL.pdf | p. 4 | Eq. (9)] and
+    Architecture follows [Ilse_2018_Attention_MIL.pdf | p. 4 | Eq. (9)],
+    [Sawhney_2022_HYPHEN_Hawkes.pdf | pp. 3-4 | Eq. (9)], and
     [Драфт_отчета_v6.md | §3.3].
     """
+
+    accepts_temporal_metadata: bool = True
 
     def __init__(
         self,
@@ -63,6 +67,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         dropout: float = 0.4,
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
         msg_vol_scale: float = 1.0,
+        use_temporal_decay: bool = True,
     ) -> None:
         super().__init__()
         if raw_dim < 1:
@@ -83,6 +88,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.dropout_p = float(dropout)
         self.layer_mode = layer_mode
         self.msg_vol_scale = float(msg_vol_scale)
+        self.use_temporal_decay = bool(use_temporal_decay)
 
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(
@@ -98,12 +104,23 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
         self.out_norm = nn.LayerNorm(self.d_out)
 
+        self.alpha_age: nn.Parameter | None
+        self.beta_offhours: nn.Parameter | None
+        if self.use_temporal_decay:
+            self.alpha_age = nn.Parameter(torch.tensor(-6.0))
+            self.beta_offhours = nn.Parameter(torch.zeros(1))
+        else:
+            self.register_parameter("alpha_age", None)
+            self.register_parameter("beta_offhours", None)
+
     def forward(
         self,
         bag_embs: torch.Tensor,
         bag_mask: torch.Tensor,
         msg_count: torch.Tensor,
         *,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
         return_weights: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.layer_mode == "layer11":
@@ -126,6 +143,14 @@ class GatedAttentionMILTextEncoder(nn.Module):
         assert msg_count.shape == (bsz, seq_len), (
             f"Expected msg_count {(bsz, seq_len)}, got {msg_count.shape}"
         )
+        if bag_age_hours is not None and bag_age_hours.shape != (bsz, seq_len, max_items):
+            raise ValueError(
+                f"Expected bag_age_hours {(bsz, seq_len, max_items)}, got {tuple(bag_age_hours.shape)}"
+            )
+        if bag_is_offhours is not None and bag_is_offhours.shape != (bsz, seq_len, max_items):
+            raise ValueError(
+                f"Expected bag_is_offhours {(bsz, seq_len, max_items)}, got {tuple(bag_is_offhours.shape)}"
+            )
 
         bag_mask_bool = bag_mask.to(dtype=torch.bool)
         has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)  # [B, L]
@@ -145,6 +170,31 @@ class GatedAttentionMILTextEncoder(nn.Module):
         gated = torch.tanh(self.attn_v(h_tilde)) * torch.sigmoid(self.attn_u(h_tilde))
         attn_logits = self.attn_w(gated).squeeze(-1)  # [B, L, M]
 
+        if self.use_temporal_decay and self.alpha_age is not None and self.beta_offhours is not None:
+            if bag_age_hours is not None:
+                age_safe = torch.nan_to_num(
+                    bag_age_hours.to(device=attn_logits.device, dtype=attn_logits.dtype),
+                    nan=0.0,
+                    posinf=168.0,
+                    neginf=0.0,
+                ).clamp(0.0, 168.0)
+                attn_logits = (
+                    attn_logits
+                    - F.softplus(self.alpha_age).to(dtype=attn_logits.dtype)
+                    * torch.log1p(age_safe)
+                )
+            if bag_is_offhours is not None:
+                off_safe = torch.nan_to_num(
+                    bag_is_offhours.to(device=attn_logits.device, dtype=attn_logits.dtype),
+                    nan=0.0,
+                    posinf=1.0,
+                    neginf=0.0,
+                ).clamp(0.0, 1.0)
+                attn_logits = (
+                    attn_logits
+                    + self.beta_offhours.to(dtype=attn_logits.dtype) * off_safe
+                )
+
         # Keep >= 1 finite entry per bag so softmax never produces 0/0 NaN in fwd or bwd.
         safe_mask = bag_mask_bool.clone()
         safe_mask[..., 0] = safe_mask[..., 0] | (~has_news)
@@ -155,6 +205,14 @@ class GatedAttentionMILTextEncoder(nn.Module):
         bag_repr = torch.einsum("blm,blmd->bld", attn_weights, h_tilde)  # [B, L, d_bot]
         s_text = self.out_norm(self.proj(bag_repr))  # [B, L, d_out]
         s_text = s_text * has_news.unsqueeze(-1).to(s_text.dtype)  # s_empty = 0 in R^16
+
+        if self.use_temporal_decay and self.alpha_age is not None and self.beta_offhours is not None:
+            if bag_age_hours is None:
+                s_text = s_text + (0.0 * F.softplus(self.alpha_age).sum()).to(dtype=s_text.dtype)
+            if bag_is_offhours is None:
+                s_text = s_text + (0.0 * F.softplus(self.beta_offhours).sum()).to(
+                    dtype=s_text.dtype
+                )
 
         effective_count = torch.where(
             has_news,
@@ -178,6 +236,8 @@ class NaiveMeanTextEncoder(nn.Module):
     Gated Attention MIL, grounded in [Articles/text/Драфт_отчета_v6.md | Sec 5.2]
     and [Articles/text/Диплом_v2.md | Sec 5.2.2 Table 5.2].
     """
+
+    accepts_temporal_metadata: bool = True
 
     def __init__(
         self,
@@ -221,6 +281,8 @@ class NaiveMeanTextEncoder(nn.Module):
         bag_mask: torch.Tensor,
         msg_count: torch.Tensor,
         *,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
         return_weights: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.layer_mode == "layer11":
@@ -243,6 +305,14 @@ class NaiveMeanTextEncoder(nn.Module):
         assert msg_count.shape == (bsz, seq_len), (
             f"Expected msg_count {(bsz, seq_len)}, got {msg_count.shape}"
         )
+        if bag_age_hours is not None and bag_age_hours.shape != (bsz, seq_len, max_items):
+            raise ValueError(
+                f"Expected bag_age_hours {(bsz, seq_len, max_items)}, got {tuple(bag_age_hours.shape)}"
+            )
+        if bag_is_offhours is not None and bag_is_offhours.shape != (bsz, seq_len, max_items):
+            raise ValueError(
+                f"Expected bag_is_offhours {(bsz, seq_len, max_items)}, got {tuple(bag_is_offhours.shape)}"
+            )
 
         bag_mask_bool = bag_mask.to(dtype=torch.bool)
         has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)  # [B, L]

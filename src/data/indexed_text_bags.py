@@ -31,6 +31,8 @@ class IndexedTextBagStore:
         slot_embs: np.ndarray | torch.Tensor,
         slot_mask: np.ndarray | torch.Tensor,
         slot_msg_count: np.ndarray | torch.Tensor,
+        slot_age_hours: np.ndarray | torch.Tensor | None = None,
+        slot_is_offhours: np.ndarray | torch.Tensor | None = None,
         storage_dtype: StorageDType = "float16",
     ) -> None:
         if storage_dtype not in ("float16", "float32"):
@@ -62,6 +64,24 @@ class IndexedTextBagStore:
                 f"slot_msg_count must have shape ({n_slots},), got {tuple(msg_t.shape)}"
             )
 
+        if slot_age_hours is None:
+            age_t = torch.zeros((n_slots, max_items), dtype=torch.float32)
+        else:
+            age_t = torch.as_tensor(slot_age_hours, dtype=torch.float32).cpu().contiguous()
+            if age_t.shape != (n_slots, max_items):
+                raise ValueError(
+                    f"slot_age_hours must have shape {(n_slots, max_items)}, got {tuple(age_t.shape)}"
+                )
+
+        if slot_is_offhours is None:
+            off_t = torch.zeros((n_slots, max_items), dtype=torch.float32)
+        else:
+            off_t = torch.as_tensor(slot_is_offhours, dtype=torch.float32).cpu().contiguous()
+            if off_t.shape != (n_slots, max_items):
+                raise ValueError(
+                    f"slot_is_offhours must have shape {(n_slots, max_items)}, got {tuple(off_t.shape)}"
+                )
+
         if n_slots > 0:
             valid_slots = cell_t[cell_t >= 0]
             if valid_slots.numel() > 0 and int(valid_slots.max().item()) >= n_slots:
@@ -71,6 +91,8 @@ class IndexedTextBagStore:
         self.slot_embs: torch.Tensor = embs_t
         self.slot_mask: torch.Tensor = mask_t
         self.slot_msg_count: torch.Tensor = msg_t
+        self.slot_age_hours: torch.Tensor = age_t
+        self.slot_is_offhours: torch.Tensor = off_t
 
         self.n_dates: int = int(cell_t.size(0))
         self.n_tickers: int = int(cell_t.size(1))
@@ -85,6 +107,8 @@ class IndexedTextBagStore:
         bag_mask: np.ndarray,
         msg_count: np.ndarray,
         *,
+        bag_age_hours: np.ndarray | None = None,
+        bag_is_offhours: np.ndarray | None = None,
         storage_dtype: StorageDType = "float16",
     ) -> IndexedTextBagStore:
         """Compact ``[T, N, M, ...]`` dense FinBERT bag arrays into non-empty slots."""
@@ -111,6 +135,22 @@ class IndexedTextBagStore:
                 f"msg_count must have shape {(n_dates, n_tickers)}, got {msg_arr.shape}"
             )
 
+        age_arr: np.ndarray | None = None
+        if bag_age_hours is not None:
+            age_arr = np.asarray(bag_age_hours, dtype=np.float32)
+            if age_arr.shape != (n_dates, n_tickers, max_items):
+                raise ValueError(
+                    f"bag_age_hours must have shape {(n_dates, n_tickers, max_items)}, got {age_arr.shape}"
+                )
+
+        off_arr: np.ndarray | None = None
+        if bag_is_offhours is not None:
+            off_arr = np.asarray(bag_is_offhours, dtype=np.float32)
+            if off_arr.shape != (n_dates, n_tickers, max_items):
+                raise ValueError(
+                    f"bag_is_offhours must have shape {(n_dates, n_tickers, max_items)}, got {off_arr.shape}"
+                )
+
         non_empty = mask_arr.any(axis=-1) & (msg_arr > 0)
         t_idx, k_idx = np.nonzero(non_empty)
         n_slots = int(t_idx.shape[0])
@@ -127,16 +167,44 @@ class IndexedTextBagStore:
             slot_embs_np = np.ascontiguousarray(slot_embs_f32, dtype=np_dtype)
             slot_mask_np = np.ascontiguousarray(mask_arr[t_idx, k_idx], dtype=bool)
             slot_msg_np = np.ascontiguousarray(msg_arr[t_idx, k_idx], dtype=np.int64)
+
+            if age_arr is not None:
+                slot_age_f32 = np.asarray(age_arr[t_idx, k_idx], dtype=np.float32)
+                if not np.isfinite(slot_age_f32).all():
+                    slot_age_f32 = np.nan_to_num(
+                        slot_age_f32, nan=0.0, posinf=168.0, neginf=0.0
+                    )
+                slot_age_np = np.ascontiguousarray(
+                    np.where(slot_mask_np, slot_age_f32, np.float32(0.0)),
+                    dtype=np.float32,
+                )
+            else:
+                slot_age_np = np.zeros((n_slots, max_items), dtype=np.float32)
+
+            if off_arr is not None:
+                slot_off_f32 = np.asarray(off_arr[t_idx, k_idx], dtype=np.float32)
+                if not np.isfinite(slot_off_f32).all():
+                    slot_off_f32 = np.nan_to_num(slot_off_f32, nan=0.0, posinf=1.0, neginf=0.0)
+                slot_off_np = np.ascontiguousarray(
+                    np.where(slot_mask_np, slot_off_f32, np.float32(0.0)),
+                    dtype=np.float32,
+                )
+            else:
+                slot_off_np = np.zeros((n_slots, max_items), dtype=np.float32)
         else:
             slot_embs_np = np.zeros((0, max_items, *tail_shape), dtype=np_dtype)
             slot_mask_np = np.zeros((0, max_items), dtype=bool)
             slot_msg_np = np.zeros((0,), dtype=np.int64)
+            slot_age_np = np.zeros((0, max_items), dtype=np.float32)
+            slot_off_np = np.zeros((0, max_items), dtype=np.float32)
 
         return cls(
             cell_to_slot=cell_to_slot,
             slot_embs=slot_embs_np,
             slot_mask=slot_mask_np,
             slot_msg_count=slot_msg_np,
+            slot_age_hours=slot_age_np,
+            slot_is_offhours=slot_off_np,
             storage_dtype=storage_dtype,
         )
 
@@ -148,6 +216,8 @@ class IndexedTextBagStore:
             + self.slot_embs.numel() * self.slot_embs.element_size()
             + self.slot_mask.numel() * self.slot_mask.element_size()
             + self.slot_msg_count.numel() * self.slot_msg_count.element_size()
+            + self.slot_age_hours.numel() * self.slot_age_hours.element_size()
+            + self.slot_is_offhours.numel() * self.slot_is_offhours.element_size()
         )
 
     def _infer_out_dim(self, text_encoder: nn.Module, device: torch.device) -> int:
@@ -162,7 +232,17 @@ class IndexedTextBagStore:
         dummy_mask = torch.zeros((1, 1, self.max_items), dtype=torch.bool, device=device)
         dummy_msg = torch.zeros((1, 1), dtype=torch.int64, device=device)
         with torch.no_grad():
-            dummy_out = text_encoder(dummy_embs, dummy_mask, dummy_msg)
+            if bool(getattr(text_encoder, "accepts_temporal_metadata", False)):
+                dummy_meta = torch.zeros((1, 1, self.max_items), dtype=torch.float32, device=device)
+                dummy_out = text_encoder(
+                    dummy_embs,
+                    dummy_mask,
+                    dummy_msg,
+                    bag_age_hours=dummy_meta,
+                    bag_is_offhours=dummy_meta,
+                )
+            else:
+                dummy_out = text_encoder(dummy_embs, dummy_mask, dummy_msg)
         if isinstance(dummy_out, tuple):
             dummy_out = dummy_out[0]
         return int(dummy_out.size(-1))
@@ -237,7 +317,22 @@ class IndexedTextBagStore:
         batch_mask = self.slot_mask[active_slots].unsqueeze(1).to(device=device)
         batch_msg = self.slot_msg_count[active_slots].unsqueeze(1).to(device=device)
 
-        encoded_slots = text_encoder(batch_embs, batch_mask, batch_msg)
+        if bool(getattr(text_encoder, "accepts_temporal_metadata", False)):
+            batch_age = self.slot_age_hours[active_slots].unsqueeze(1).to(
+                device=device, dtype=torch.float32
+            )
+            batch_off = self.slot_is_offhours[active_slots].unsqueeze(1).to(
+                device=device, dtype=torch.float32
+            )
+            encoded_slots = text_encoder(
+                batch_embs,
+                batch_mask,
+                batch_msg,
+                bag_age_hours=batch_age,
+                bag_is_offhours=batch_off,
+            )
+        else:
+            encoded_slots = text_encoder(batch_embs, batch_mask, batch_msg)
         if isinstance(encoded_slots, tuple):
             encoded_slots = encoded_slots[0]
         encoded_flat = encoded_slots.squeeze(1).to(dtype=torch.float32)  # [K_active, d_out + 1]
