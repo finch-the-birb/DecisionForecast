@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ticker-set",
-        choices=("dev", "paper"),
+        choices=("dev", "paper", "paper_clean"),
         default="paper",
         help="Ticker universe cache key (default: paper).",
     )
