@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -11,8 +14,12 @@ from omegaconf import DictConfig, open_dict
 from torch.utils.data import Dataset
 
 from src.data.embeddings import TextEmbeddingCache
-from src.data.selective_norm import apply_static_and_robust, feature_roles, selective_window
 from src.data.paths import local_news_path, local_prices_dir, resolve_data_root
+from src.data.selective_norm import (
+    apply_static_and_robust,
+    feature_roles,
+    selective_window,
+)
 from src.data.text_series import (
     compute_train_mu,
     load_or_build_daily_series,
@@ -209,6 +216,260 @@ def _news_cache_path(root: Path, source: str, ticker: str) -> Path:
     return root / "cache" / source / f"{ticker}.parquet"
 
 
+TICKER_SYMBOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "FB": ("FB", "META"),
+    "META": ("META", "FB"),
+    "GOOGL": ("GOOGL", "GOOG"),
+    "GOOG": ("GOOG", "GOOGL"),
+    "BKNG": ("BKNG", "PCLN"),
+    "PCLN": ("PCLN", "BKNG"),
+    "FOXA": ("FOXA", "FOX"),
+    "FOX": ("FOX", "FOXA"),
+}
+
+_NULL_TEXT_TOKENS = frozenset({"", "nan", "none", "null", "nat"})
+_URL_RE = re.compile(r"(?:https?|ftp)://\S+|www\.\S+", re.IGNORECASE)
+_MULTI_ALPHA_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_BOILERPLATE_PHRASES: tuple[str, ...] = (
+    "click here",
+    "read more",
+    "subscribe now",
+)
+_BOILERPLATE_EXACT = frozenset(
+    {
+        "click here",
+        "read more",
+        "subscribe now",
+        "continue reading",
+        "sign up now",
+        "all rights reserved",
+        "advertisement",
+        "loading",
+    }
+)
+_PAREN_EXCHANGE_TICKER_RE = re.compile(
+    r"\(\s*(?:NASDAQ|NYSE|AMEX)\s*:\s*([A-Z]{1,5})\s*\)"
+)
+_INLINE_EXCHANGE_TICKER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:NASDAQ|NYSE|AMEX):([A-Z]{1,5})(?![A-Za-z0-9])"
+)
+_CASHTAG_TICKER_RE = re.compile(
+    r"(?<![A-Za-z0-9$])\$([A-Z]{1,5})(?![A-Za-z0-9])"
+)
+_FAST_EXPLICIT_TAG_RE = re.compile(r"(?:NASDAQ|NYSE|AMEX)\s*:|\$[A-Z]")
+_DEDUP_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_TITLE_CANDIDATE_COLS: tuple[str, ...] = ("article_title", "title", "headline")
+_TEXT_CANDIDATE_COLS: tuple[str, ...] = (
+    "lsa_summary",
+    "text",
+    "article",
+    "summary",
+    "lexrank_summary",
+    "luhn_summary",
+    "textrank_summary",
+)
+
+
+def resolve_ticker_aliases(ticker: str) -> tuple[str, ...]:
+    """Return canonical uppercase aliases for ``ticker`` (defaulting to ``(ticker.upper(),)``)."""
+    clean = str(ticker).strip().upper()
+    if not clean:
+        return ()
+    return TICKER_SYMBOL_ALIASES.get(clean, (clean,))
+
+
+def is_valid_english_financial_text(
+    text: str,
+    *,
+    min_chars: int = 20,
+    max_cyrillic_ratio: float = 0.0,
+    min_ascii_alpha_ratio: float = 0.5,
+) -> bool:
+    """Return True iff ``text`` is non-boilerplate English financial text without Cyrillic contamination."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    lower = stripped.lower()
+    if lower in _NULL_TEXT_TOKENS or len(stripped) < int(min_chars):
+        return False
+
+    alpha_raw = sum(1 for ch in stripped if ch.isalpha())
+    cyrillic_raw = sum(1 for ch in stripped if "\u0400" <= ch <= "\u04ff")
+    if cyrillic_raw > float(max_cyrillic_ratio) * max(alpha_raw, 1):
+        return False
+
+    content = _URL_RE.sub(" ", stripped).strip()
+    if not content or content.lower() in _NULL_TEXT_TOKENS:
+        return False
+
+    norm_boiler = " ".join(re.sub(r"[^a-z0-9\s]+", " ", content.lower()).split())
+    if not norm_boiler or norm_boiler in _BOILERPLATE_EXACT:
+        return False
+    if any(norm_boiler.startswith(phrase) for phrase in _BOILERPLATE_PHRASES):
+        return False
+    if len(content) < 160 and any(phrase in norm_boiler for phrase in _BOILERPLATE_PHRASES):
+        return False
+
+    alpha_count = sum(1 for ch in content if ch.isalpha())
+    if alpha_count == 0:
+        return False
+    cyrillic_count = sum(1 for ch in content if "\u0400" <= ch <= "\u04ff")
+    if cyrillic_count > float(max_cyrillic_ratio) * max(alpha_count, 1):
+        return False
+
+    ascii_alpha_count = sum(
+        1 for ch in content if ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+    )
+    if ascii_alpha_count / alpha_count < float(min_ascii_alpha_ratio):
+        return False
+
+    alpha_words = [tok for tok in content.split() if any(ch.isalpha() for ch in tok)]
+    return len(alpha_words) >= 3 and len(_MULTI_ALPHA_WORD_RE.findall(content)) >= 2
+
+
+def recover_explicit_ticker_symbols(
+    text: str,
+    active_tickers: Collection[str],
+) -> list[str]:
+    """Recover explicit ``(NASDAQ|NYSE|AMEX: TICKER)`` or ``$TICKER`` tags mapped into ``active_tickers``."""
+    if not isinstance(text, str) or not text or not active_tickers:
+        return []
+
+    canonical_by_upper: dict[str, list[str]] = {}
+    for raw_ticker in active_tickers:
+        cleaned = str(raw_ticker).strip()
+        if not cleaned:
+            continue
+        upper = cleaned.upper()
+        bucket = canonical_by_upper.setdefault(upper, [])
+        if cleaned not in bucket:
+            bucket.append(cleaned)
+    if not canonical_by_upper:
+        return []
+
+    raw_symbols: set[str] = set()
+    raw_symbols.update(_PAREN_EXCHANGE_TICKER_RE.findall(text))
+    raw_symbols.update(_INLINE_EXCHANGE_TICKER_RE.findall(text))
+    raw_symbols.update(_CASHTAG_TICKER_RE.findall(text))
+    if not raw_symbols:
+        return []
+
+    active_set = set(canonical_by_upper.keys())
+    matched: set[str] = set()
+    for raw_sym in raw_symbols:
+        for alias in resolve_ticker_aliases(raw_sym):
+            if alias in active_set:
+                matched.update(canonical_by_upper[alias])
+    return sorted(matched)
+
+
+def normalize_news_dedup_tokens(text: str) -> frozenset[str]:
+    """Lowercase ``text`` and extract alphanumeric tokens ``[a-z0-9]{2,}``."""
+    if not isinstance(text, str) or not text:
+        return frozenset()
+    return frozenset(_DEDUP_TOKEN_RE.findall(text.lower()))
+
+
+@dataclass
+class _DedupCluster:
+    kept_idx: int
+    char_len: int
+    norm_text: str
+    tokens: frozenset[str]
+
+
+def deduplicate_session_texts(
+    texts: Sequence[str],
+    *,
+    jaccard_threshold: float = 0.85,
+    prefer: Literal["earliest", "longest"] = "earliest",
+) -> tuple[list[int], int, int]:
+    """Collapse exact and near-duplicate wire reprints within a single ``(ticker, bound_session)`` bag."""
+    thresh = float(jaccard_threshold)
+    if not (0.0 < thresh <= 1.0):
+        raise ValueError(f"jaccard_threshold must be in (0.0, 1.0], got {jaccard_threshold!r}")
+    if prefer not in ("earliest", "longest"):
+        raise ValueError(f"prefer must be 'earliest' or 'longest', got {prefer!r}")
+
+    raw_msg_count = len(texts)
+    if raw_msg_count == 0:
+        return [], 0, 0
+
+    clusters: list[_DedupCluster] = []
+    for idx, raw_item in enumerate(texts):
+        text_str = str(raw_item)
+        norm_text = " ".join(text_str.lower().split())
+        tokens = normalize_news_dedup_tokens(text_str)
+        char_len = len(text_str)
+
+        matched_cluster: _DedupCluster | None = None
+        for cluster in clusters:
+            if norm_text == cluster.norm_text:
+                matched_cluster = cluster
+                break
+            if tokens or cluster.tokens:
+                inter = len(tokens & cluster.tokens)
+                union = max(len(tokens | cluster.tokens), 1)
+                if inter / union >= thresh:
+                    matched_cluster = cluster
+                    break
+
+        if matched_cluster is None:
+            clusters.append(
+                _DedupCluster(
+                    kept_idx=idx,
+                    char_len=char_len,
+                    norm_text=norm_text,
+                    tokens=tokens,
+                )
+            )
+        elif prefer == "longest" and char_len > matched_cluster.char_len:
+            matched_cluster.kept_idx = idx
+            matched_cluster.char_len = char_len
+            matched_cluster.norm_text = norm_text
+            matched_cluster.tokens = tokens
+
+    kept_indices = sorted(c.kept_idx for c in clusters)
+    dedup_msg_count = len(kept_indices)
+    return kept_indices, raw_msg_count, dedup_msg_count
+
+
+def _clean_str_series(series: pd.Series) -> pd.Series:
+    cleaned = series.fillna("").astype(str).str.strip()
+    return cleaned.mask(cleaned.str.lower().isin(_NULL_TEXT_TOKENS), "")
+
+
+def _extract_title_and_text_series(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    col_map = {str(c).strip().lower(): str(c) for c in df.columns}
+    title_s = pd.Series("", index=df.index, dtype=object)
+    for cand in _TITLE_CANDIDATE_COLS:
+        if cand in col_map:
+            title_s = title_s.where(title_s != "", _clean_str_series(df[col_map[cand]]))
+    text_s = pd.Series("", index=df.index, dtype=object)
+    for cand in _TEXT_CANDIDATE_COLS:
+        if cand in col_map:
+            text_s = text_s.where(text_s != "", _clean_str_series(df[col_map[cand]]))
+    return title_s, text_s
+
+
+def _filter_clean_english_df(df: pd.DataFrame, *, min_chars: int = 20) -> pd.DataFrame:
+    if df.empty:
+        return df
+    title_s, text_s = _extract_title_and_text_series(df)
+    candidate_s = text_s.where(text_s != "", title_s)
+    keep_mask = np.fromiter(
+        (is_valid_english_financial_text(str(val), min_chars=min_chars) for val in candidate_s),
+        dtype=bool,
+        count=len(df),
+    )
+    return df.loc[keep_mask]
+
+
+def _missing_stock_symbol_mask(sym_series: pd.Series) -> pd.Series:
+    stripped = sym_series.fillna("").astype(str).str.strip()
+    return sym_series.isna() | stripped.str.lower().isin(_NULL_TEXT_TOKENS)
+
+
 def _parse_news_dates(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
@@ -220,8 +481,12 @@ def _parse_news_dates(df: pd.DataFrame) -> pd.DataFrame:
 def precache_news_for_tickers(
     root: Path,
     source: str,
-    tickers: list[str],
+    tickers: Sequence[str],
     chunksize: int = _NEWS_CHUNKSIZE,
+    recover_missing_symbols: bool = False,
+    clean_english_only: bool = False,
+    min_chars: int = 20,
+    use_ticker_aliases: bool = False,
 ) -> dict[str, int]:
     """Scan the news CSV once and write per-ticker parquet caches."""
     cache_dir = root / "cache" / source
@@ -231,6 +496,8 @@ def precache_news_for_tickers(
     for ticker in tickers:
         if ticker not in remaining:
             cached = pd.read_parquet(_news_cache_path(root, source, ticker))
+            if clean_english_only:
+                cached = _filter_clean_english_df(cached, min_chars=min_chars)
             counts[ticker] = len(cached)
     if not remaining:
         return counts
@@ -243,18 +510,76 @@ def precache_news_for_tickers(
         return counts
 
     parts: dict[str, list[pd.DataFrame]] = {t: [] for t in remaining}
-    wanted = set(remaining)
+    symbol_to_targets: dict[str, list[str]] = {}
+    for target_ticker in remaining:
+        if use_ticker_aliases:
+            aliases = resolve_ticker_aliases(target_ticker)
+            keys = aliases if aliases else (str(target_ticker).strip().upper(),)
+            for alias in keys:
+                bucket = symbol_to_targets.setdefault(alias, [])
+                if target_ticker not in bucket:
+                    bucket.append(target_ticker)
+        else:
+            bucket = symbol_to_targets.setdefault(target_ticker, [])
+            if target_ticker not in bucket:
+                bucket.append(target_ticker)
+
+    wanted_symbols = set(symbol_to_targets.keys())
     for chunk in pd.read_csv(news_path, chunksize=chunksize, low_memory=False):
         if "Stock_symbol" not in chunk.columns:
             raise KeyError(f"{news_path} has no Stock_symbol column")
-        hits = chunk.loc[chunk["Stock_symbol"].isin(wanted)]
-        if hits.empty:
-            continue
-        for ticker, group in hits.groupby("Stock_symbol", sort=False):
-            parts[str(ticker)].append(group)
+
+        if clean_english_only:
+            chunk = _filter_clean_english_df(chunk, min_chars=min_chars)
+            if chunk.empty:
+                continue
+
+        missing_mask = _missing_stock_symbol_mask(chunk["Stock_symbol"])
+        present_chunk = chunk.loc[~missing_mask]
+        if not present_chunk.empty:
+            if use_ticker_aliases:
+                norm_syms = present_chunk["Stock_symbol"].astype(str).str.strip().str.upper()
+                hits = present_chunk.loc[norm_syms.isin(wanted_symbols)]
+                if not hits.empty:
+                    hit_syms = norm_syms.loc[hits.index]
+                    for raw_sym, group in hits.groupby(hit_syms, sort=False):
+                        for target_ticker in symbol_to_targets[str(raw_sym)]:
+                            tagged = group.copy()
+                            tagged["Stock_symbol"] = target_ticker
+                            parts[target_ticker].append(tagged)
+            else:
+                hits = present_chunk.loc[present_chunk["Stock_symbol"].isin(wanted_symbols)]
+                if not hits.empty:
+                    for raw_sym, group in hits.groupby("Stock_symbol", sort=False):
+                        for target_ticker in symbol_to_targets[str(raw_sym)]:
+                            parts[target_ticker].append(group)
+
+        if recover_missing_symbols:
+            missing_chunk = chunk.loc[missing_mask]
+            if not missing_chunk.empty:
+                title_s, text_s = _extract_title_and_text_series(missing_chunk)
+                combined = (title_s + " " + text_s).str.strip()
+                cand_mask = combined.str.contains(_FAST_EXPLICIT_TAG_RE, regex=True, na=False)
+                if bool(cand_mask.any()):
+                    cand_df = missing_chunk.loc[cand_mask]
+                    cand_texts = combined.loc[cand_mask]
+                    recovered_indices: dict[str, list[int]] = {}
+                    for row_pos, combined_text in enumerate(cand_texts.tolist()):
+                        matched_tickers = recover_explicit_ticker_symbols(
+                            str(combined_text), remaining
+                        )
+                        for target_ticker in matched_tickers:
+                            recovered_indices.setdefault(target_ticker, []).append(row_pos)
+                    for target_ticker, rel_positions in recovered_indices.items():
+                        rec_rows = cand_df.iloc[rel_positions].copy()
+                        rec_rows["Stock_symbol"] = target_ticker
+                        parts[target_ticker].append(rec_rows)
 
     for ticker in remaining:
-        df = pd.concat(parts[ticker], ignore_index=True) if parts[ticker] else pd.DataFrame()
+        if parts[ticker]:
+            df = pd.concat(parts[ticker]).sort_index().reset_index(drop=True)
+        else:
+            df = pd.DataFrame()
         if not df.empty:
             _news_cache_path(root, source, ticker).parent.mkdir(parents=True, exist_ok=True)
             df.to_parquet(_news_cache_path(root, source, ticker), index=False)
@@ -263,21 +588,69 @@ def precache_news_for_tickers(
     return counts
 
 
-def _load_news_for_ticker(root: Path, ticker: str, source: str) -> pd.DataFrame:
+def _load_news_for_ticker(
+    root: Path,
+    ticker: str,
+    source: str,
+    recover_missing_symbols: bool = False,
+    clean_english_only: bool = False,
+    min_chars: int = 20,
+    use_ticker_aliases: bool = False,
+) -> pd.DataFrame:
     cache_path = _news_cache_path(root, source, ticker)
     news_path = local_news_path(root, source)
     if cache_path.exists():
         df = pd.read_parquet(cache_path)
+        if clean_english_only:
+            df = _filter_clean_english_df(df, min_chars=min_chars)
         return _parse_news_dates(df)
     if not news_path.exists():
         return pd.DataFrame()
     log.warning("News parquet missing for %s; scanning %s (prefer precache)", ticker, news_path)
     parts: list[pd.DataFrame] = []
+    alias_set = set(resolve_ticker_aliases(ticker)) if use_ticker_aliases else {ticker}
     for chunk in pd.read_csv(news_path, chunksize=_NEWS_CHUNKSIZE, low_memory=False):
-        hits = chunk.loc[chunk["Stock_symbol"] == ticker]
-        if not hits.empty:
-            parts.append(hits)
-    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+        if "Stock_symbol" not in chunk.columns:
+            raise KeyError(f"{news_path} has no Stock_symbol column")
+        if clean_english_only:
+            chunk = _filter_clean_english_df(chunk, min_chars=min_chars)
+            if chunk.empty:
+                continue
+
+        missing_mask = _missing_stock_symbol_mask(chunk["Stock_symbol"])
+        present_chunk = chunk.loc[~missing_mask]
+        if not present_chunk.empty:
+            if use_ticker_aliases:
+                norm_syms = present_chunk["Stock_symbol"].astype(str).str.strip().str.upper()
+                hits = present_chunk.loc[norm_syms.isin(alias_set)].copy()
+                if not hits.empty:
+                    hits["Stock_symbol"] = ticker
+                    parts.append(hits)
+            else:
+                hits = present_chunk.loc[present_chunk["Stock_symbol"] == ticker]
+                if not hits.empty:
+                    parts.append(hits)
+
+        if recover_missing_symbols:
+            missing_chunk = chunk.loc[missing_mask]
+            if not missing_chunk.empty:
+                title_s, text_s = _extract_title_and_text_series(missing_chunk)
+                combined = (title_s + " " + text_s).str.strip()
+                cand_mask = combined.str.contains(_FAST_EXPLICIT_TAG_RE, regex=True, na=False)
+                if bool(cand_mask.any()):
+                    cand_df = missing_chunk.loc[cand_mask]
+                    cand_texts = combined.loc[cand_mask]
+                    rel_positions = [
+                        row_pos
+                        for row_pos, combined_text in enumerate(cand_texts.tolist())
+                        if ticker in recover_explicit_ticker_symbols(str(combined_text), (ticker,))
+                    ]
+                    if rel_positions:
+                        rec_rows = cand_df.iloc[rel_positions].copy()
+                        rec_rows["Stock_symbol"] = ticker
+                        parts.append(rec_rows)
+
+    df = pd.concat(parts).sort_index().reset_index(drop=True) if parts else pd.DataFrame()
     if not df.empty:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         df.to_parquet(cache_path, index=False)
@@ -290,7 +663,7 @@ class FNSPIDForecastDataset(Dataset):
     def __init__(
         self,
         indices: list[WindowIndex],
-        store: TickerDataStore,
+        store: TickerDataStore | None,
         series: dict[str, TickerSeries],
         horizon: int,
         text_dim: int,
@@ -1035,20 +1408,27 @@ def build_datasets(
             last_target_date = _as_naive_day(dates.iloc[end_idx + horizon - 1])
 
             bucket = None
-            if train_start is None or first_feat_date >= train_start:
-                if last_target_date <= train_end:
-                    if val_origin is None or embargo == 0 or (end_idx <= val_origin - horizon - embargo):
-                        bucket = train_idx
+            if (
+                (train_start is None or first_feat_date >= train_start)
+                and last_target_date <= train_end
+                and (val_origin is None or embargo == 0 or end_idx <= val_origin - horizon - embargo)
+            ):
+                bucket = train_idx
 
-            if bucket is None:
-                if first_target_date >= val_start and last_target_date <= val_end:
-                    if test_origin is None or embargo == 0 or (end_idx <= test_origin - horizon - embargo):
-                        bucket = val_idx
+            if (
+                bucket is None
+                and first_target_date >= val_start
+                and last_target_date <= val_end
+                and (test_origin is None or embargo == 0 or end_idx <= test_origin - horizon - embargo)
+            ):
+                bucket = val_idx
 
-            if bucket is None:
-                if first_target_date >= test_start or (embargo == 0 and last_target_date > val_end):
-                    if test_end is None or last_target_date <= test_end:
-                        bucket = test_idx
+            if (
+                bucket is None
+                and (first_target_date >= test_start or (embargo == 0 and last_target_date > val_end))
+                and (test_end is None or last_target_date <= test_end)
+            ):
+                bucket = test_idx
 
             if bucket is not None:
                 end_date = _as_naive_day(dates.iloc[end_idx])
@@ -1070,26 +1450,41 @@ def build_datasets(
         else cfg.data.get("target_mode", "level")
     )
 
-    common = dict(
-        store=store,
-        series=series,
-        horizon=horizon,
-        text_dim=text_dim,
-        text_enabled=text_enabled,
-        window_agg=str(cfg.data.text.get("window_agg", "recency_weighted")),
-        decay_lambda=float(cfg.data.text.get("decay_lambda", 0.03)),
-        renormalize=bool(cfg.data.text.get("renormalize", False)),
-        normalize=normalize,
-        target_idx=target_idx,
-        scale_y_from_target=scale_y_from_target,
-        feature_roles=feature_roles([str(column) for column in features]) if normalize == "selective" else None,
-        close_idx=features.index("close") if normalize == "selective" and "close" in [str(column) for column in features] else target_idx,
-        ts_roles=ts_roles,
-        target_mode=target_mode,
+    resolved_roles = (
+        feature_roles([str(column) for column in features]) if normalize == "selective" else None
     )
-    train_ds = FNSPIDForecastDataset(_cap(train_idx, cfg.train.max_train_windows), **common)
-    val_ds = FNSPIDForecastDataset(_cap(val_idx, cfg.train.max_val_windows), **common)
-    test_ds = FNSPIDForecastDataset(_cap(test_idx, cfg.train.max_test_windows), **common)
+    resolved_close_idx = (
+        features.index("close")
+        if normalize == "selective" and "close" in [str(column) for column in features]
+        else target_idx
+    )
+    resolved_window_agg = str(cfg.data.text.get("window_agg", "recency_weighted"))
+    resolved_decay_lambda = float(cfg.data.text.get("decay_lambda", 0.03))
+    resolved_renormalize = bool(cfg.data.text.get("renormalize", False))
+
+    def _make_split(items: list[WindowIndex], limit: object) -> FNSPIDForecastDataset:
+        return FNSPIDForecastDataset(
+            _cap(items, limit),
+            store=store,
+            series=series,
+            horizon=horizon,
+            text_dim=text_dim,
+            text_enabled=text_enabled,
+            window_agg=resolved_window_agg,
+            decay_lambda=resolved_decay_lambda,
+            renormalize=resolved_renormalize,
+            normalize=normalize,
+            target_idx=target_idx,
+            scale_y_from_target=scale_y_from_target,
+            feature_roles=resolved_roles,
+            close_idx=resolved_close_idx,
+            ts_roles=ts_roles,
+            target_mode=target_mode,
+        )
+
+    train_ds = _make_split(train_idx, cfg.train.max_train_windows)
+    val_ds = _make_split(val_idx, cfg.train.max_val_windows)
+    test_ds = _make_split(test_idx, cfg.train.max_test_windows)
     _log_split("train", train_ds)
     _log_split("val", val_ds)
     _log_split("test", test_ds)
