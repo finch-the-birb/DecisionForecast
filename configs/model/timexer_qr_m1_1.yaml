@@ -53,6 +53,7 @@ cs_max_attn_k: 0.0
 cs_use_asset_embeddings: true
 cs_max_assets: 128
 
+# Sprint 4.12 timexer_m1_1_scalehead overrides: model.use_horizon_scale_head=true train.lr=0.0002 train.head_lr_mult=0.1
 use_horizon_scale_head: false
 use_destat_conditioning: true
 text_gate_init: 0.0
