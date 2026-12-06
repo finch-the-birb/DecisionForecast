@@ -112,6 +112,11 @@ tickers:
     - ACN
     - T
     - UPS
+  paper_clean: []
+
+clean_universe_size: 100
+clean_min_valid_ratio: 0.98
+clean_universe_manifest: ${data.root}/cache/paper_clean_universe.json
 
 text:
   enabled: true
@@ -123,7 +128,17 @@ text:
   text_dim: 16
   dropout: 0.4
   market_tz: America/New_York
+  open_time: "09:30"
   close_time: "16:00"
+  max_articles_per_day: 8
+  max_age_hours: 168.0
+  clean_english_only: true
+  min_chars: 20
+  dedup_jaccard_threshold: 0.85
+  recover_missing_symbols: false
+  use_ticker_aliases: true
+  stratified_recency_pack: true
+  use_temporal_decay: true
   fold_isolated_cache: true
   cache_dir: ${data.root}/cache/text_series
 
