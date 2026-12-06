@@ -14,12 +14,15 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import open_dict
 
+import scripts.run_stage1_econometric as eco_mod
+import scripts.run_stage1_matrix as matrix_mod
 from scripts.compare_runs import load_run_summary
-from scripts.run_stage1_matrix import SPECS_BY_NAME
+from scripts.run_stage1_matrix import SPECS_BY_NAME, build_stage1_matrix_jobs
 from src.data.panel_dataset import SynchronizedPanelDataset
 from src.data.stage1_cache import (
     build_fold_text_bag_cache,
     build_stage1_panel_arrays,
+    save_clean_universe_manifest,
     save_stage1_panel_cache,
     stage1_panel_cache_path,
     stage1_text_bag_cache_path,
@@ -680,3 +683,111 @@ def test_sprint412_swa_last_k_averaging_and_hawkes_m3_end_to_end(tmp_path: Path)
         else:
             assert "text_hawkes_alpha" not in m3_metrics
             assert "text_hawkes_beta_offhours" not in m3_metrics
+
+
+def test_sprint412_paper_clean_consumer_wiring_end_to_end(tmp_path: Path) -> None:
+    """Verify paper_clean consumer wiring in build_stage1_panel_loaders, run_stage1_matrix, and run_stage1_econometric."""
+    # 1) Matrix job builder + CLI parsers accept ticker_set='paper_clean'
+    jobs = build_stage1_matrix_jobs(
+        suite="all",
+        models=["timexer_m1_1_scalehead", "gjr_garch_frozen"],
+        folds=[1],
+        seeds=[42],
+        ticker_set="paper_clean",
+        data_root=tmp_path / "fnspid_clean",
+        runs_dir=tmp_path / "runs",
+        outputs_root=tmp_path / "outputs",
+    )
+    assert len(jobs) == 2
+    by_runner = {j.runner: j for j in jobs}
+    assert by_runner["neural"].run_id == "timexer_m1_1_scalehead_paper_clean_fold1_s42"
+    assert "train.ticker_set=paper_clean" in by_runner["neural"].command
+    assert by_runner["econometric"].run_id == "gjr_garch_frozen_paper_clean_fold1"
+    assert "--ticker-set" in by_runner["econometric"].command
+    ts_idx = by_runner["econometric"].command.index("--ticker-set")
+    assert by_runner["econometric"].command[ts_idx + 1] == "paper_clean"
+
+    matrix_args = matrix_mod.build_parser().parse_args(
+        ["--ticker-set", "paper_clean", "--dry-run"]
+    )
+    assert matrix_args.ticker_set == "paper_clean"
+    eco_args = eco_mod.build_parser().parse_args(
+        ["--model", "gjr_garch", "--ticker-set", "paper_clean"]
+    )
+    assert eco_args.ticker_set == "paper_clean"
+
+    # 2) build_stage1_panel_loaders + run_stage1_training with empty cfg.data.tickers.paper_clean
+    clean_tickers = ["AAPL", "MSFT", "NVDA"]
+    data_root = tmp_path / "fnspid_clean"
+    _build_synthetic_multimodal_caches_with_timing(
+        data_root, tickers=clean_tickers, fold_id=1, ticker_set="paper_clean"
+    )
+    manifest_path = data_root / "cache" / "paper_clean_universe.json"
+    save_clean_universe_manifest(
+        manifest_path,
+        {
+            "tickers": clean_tickers,
+            "n_selected": len(clean_tickers),
+            "n_candidates_scanned": len(clean_tickers),
+            "n_passed_filters": len(clean_tickers),
+            "target_size": 100,
+            "min_valid_ratio": 0.98,
+        },
+    )
+
+    cfg = _compose_cfg(
+        ["data=fnspid_stage1", *SPECS_BY_NAME["timexer_m3_lowrank_L60_hawkes"].overrides]
+    )
+    assert list(cfg.data.tickers.paper_clean) == []
+    run_id = "smoke_paper_clean_m3_hawkes_fold1_s42"
+    out_dir = tmp_path / "out_paper_clean"
+    runs_dir = tmp_path / "runs"
+    with open_dict(cfg):
+        cfg.data.root = str(data_root)
+        cfg.data.fold = 1
+        cfg.data.text.enabled = True
+        cfg.data.text.indexed = True
+        cfg.data.text.layer_mode = "layer11"
+        cfg.train.ticker_set = "paper_clean"
+        cfg.train.epochs = 1
+        cfg.train.batch_size = 2
+        cfg.train.num_workers = 0
+        cfg.train.device = "cpu"
+        cfg.train.mlflow.enabled = False
+        cfg.train.max_train_windows = 2
+        cfg.train.max_val_windows = 2
+        cfg.train.max_test_windows = 2
+        cfg.paths.output_dir = str(out_dir)
+        cfg.paths.checkpoint_dir = str(out_dir / "checkpoints")
+        cfg.paths.runs_dir = str(runs_dir)
+        cfg.experiment.run_id = run_id
+
+    tr_l, v1_l, v2_l, te_l = build_stage1_panel_loaders(cfg)
+    ds_tr = tr_l.dataset
+    assert isinstance(ds_tr, SynchronizedPanelDataset)
+    assert list(ds_tr.tickers) == clean_tickers
+
+    metrics = run_stage1_training(
+        cfg,
+        tr_l,
+        v1_l,
+        v2_l,
+        te_l,
+        device=torch.device("cpu"),
+    )
+    assert all(math.isfinite(v) for v in metrics.values())
+    assert metrics["n_active_tickers"] == pytest.approx(float(len(clean_tickers)))
+
+    # Mismatched manifest vs cached tickers must still raise ValueError
+    save_clean_universe_manifest(
+        manifest_path,
+        {"tickers": ["AAPL", "MSFT"]},
+    )
+    with pytest.raises(ValueError, match="Cached tickers"):
+        build_stage1_panel_loaders(cfg)
+
+    # Absent manifest falls back cleanly to cached_tickers
+    manifest_path.unlink()
+    tr_fb, _, _, _ = build_stage1_panel_loaders(cfg)
+    assert isinstance(tr_fb.dataset, SynchronizedPanelDataset)
+    assert list(tr_fb.dataset.tickers) == clean_tickers

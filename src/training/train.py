@@ -32,6 +32,7 @@ from src.data.selective_norm import (
     precompute_frozen_gjr_anchor_panel,
 )
 from src.data.stage1_cache import (
+    load_clean_universe_manifest,
     load_stage1_panel_cache,
     load_stage1_text_bag_cache,
     stage1_panel_cache_path,
@@ -1516,7 +1517,6 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     horizon = int(cfg.data.horizon)
     embargo = int(cfg.data.get("embargo_bars", 14))
     ticker_set = str(cfg.train.get("ticker_set", "dev"))
-    tickers = [str(t) for t in cfg.data.tickers[ticker_set]]
 
     cache_path = stage1_panel_cache_path(root, ticker_set, fold_id)
     if not cache_path.is_file():
@@ -1528,6 +1528,29 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     panel = load_stage1_panel_cache(cache_path)
     calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
     cached_tickers = [str(t) for t in panel["tickers"].tolist()]
+
+    tickers_map = cfg.data.get("tickers", {})
+    raw_cfg_tickers = tickers_map.get(ticker_set) if tickers_map is not None else None
+    tickers = [str(t) for t in raw_cfg_tickers] if raw_cfg_tickers is not None else []
+    if not tickers and ticker_set == "paper_clean":
+        raw_manifest = cfg.data.get("clean_universe_manifest", None)
+        manifest_path = (
+            Path(str(raw_manifest))
+            if raw_manifest is not None and str(raw_manifest).strip()
+            else (root / "cache" / "paper_clean_universe.json")
+        )
+        if manifest_path.is_file():
+            loaded_manifest = load_clean_universe_manifest(manifest_path)
+            tickers = [str(t) for t in loaded_manifest.get("tickers", [])]
+            if not tickers:
+                raise ValueError(
+                    f"Clean universe manifest at {manifest_path} contains 0 tickers"
+                )
+        else:
+            tickers = list(cached_tickers)
+    elif raw_cfg_tickers is None:
+        raise KeyError(f"Unknown ticker_set {ticker_set!r} in cfg.data.tickers")
+
     if cached_tickers != tickers:
         raise ValueError(f"Cached tickers {cached_tickers[:5]}... do not match config {tickers[:5]}...")
     endo_panel = panel["endo_panel"].astype(np.float32)

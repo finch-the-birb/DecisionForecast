@@ -865,8 +865,10 @@ def build_stage1_matrix_jobs(
     """Generate deterministic ``Stage1Job`` specs for the requested Stage 1 matrix slice."""
     if suite not in ("core", "ablations", "econometric", "all"):
         raise ValueError(f"Unsupported suite {suite!r}")
-    if ticker_set not in ("dev", "paper"):
-        raise ValueError(f"Unsupported ticker_set {ticker_set!r}; expected 'dev' or 'paper'")
+    if ticker_set not in ("dev", "paper", "paper_clean"):
+        raise ValueError(
+            f"Unsupported ticker_set {ticker_set!r}; expected 'dev', 'paper', or 'paper_clean'"
+        )
 
     fold_list = [int(f) for f in folds]
     if not fold_list or any(f not in (1, 2, 3) for f in fold_list):
@@ -1032,7 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ticker-set",
-        choices=("dev", "paper"),
+        choices=("dev", "paper", "paper_clean"),
         default="paper",
         help="Ticker universe cache key (default: paper).",
     )
