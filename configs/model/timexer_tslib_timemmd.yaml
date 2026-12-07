@@ -1,0 +1,75 @@
+# Sprint 4.14 TSLib-clean TimeXer + Time-MMD — M1 backbone + model-agnostic TimeMMDLateFusionWrapper + DirectIQFHead + qwCRPS+ES.
+name: timexer_tslib_timemmd
+variant: timexer_tslib_timemmd
+
+mode: M1
+horizon: 10
+d_endo: 3
+d_exo: 19
+d_text: 17
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+exo_embed_mode: linear
+exo_use_variate_emb: false
+endo_target_only_to_exo: true
+use_exo_instance_norm: true
+use_destat_conditioning: false
+use_har_features: false
+use_cross_sectional_attn: false
+monotonicity_mode: chernozhukov
+decoding_mode: direct
+
+fusion_mode: timemmd
+fusion_hidden_dim: 64
+fusion_dropout: 0.2
+weight_text_init: 0.0
+
+head_type: direct_iqf
+direct_head_hidden: 64
+use_horizon_scale_head: true
+scale_source: revin_neural
+scale_head_hidden: 32
+max_log_scale: 1.0
+htqf_a: 4.0
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+loss:
+  kind: qwcrps_es
+  delta: 1.0e-3
+  lambda_left: 3.0
+  p_left: 2.0
+  alpha_es: 0.05
+  lambda_es: 0.05
+  es_kind: fz_sigmoid
+  huber_es_tau: 1.0
+  fz0_es_floor: -1.0e-2
+  lambda_cross: 0.0
+  scale_cross_by_delta_tau: true
+  lambda_cal: 0.0
+  sigma_floor: 1.0e-4
+  use_huber: true
+
+chernozhukov_sort_eval_only: true

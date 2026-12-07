@@ -59,7 +59,7 @@ def _assert_all_grads_finite_nonzero(model: nn.Module) -> None:
 
 @pytest.mark.smoke
 def test_sprint49_hydra_baseline_defaults_and_lookback_interpolation() -> None:
-    """Verify Hydra YAML defaults (individual=True, use_instance_norm=False) and data.* patching."""
+    """Verify Hydra YAML defaults (individual=True, TSLib use_instance_norm=True) and data.* patching."""
     # 1) Default L=96 Stage 1 composition
     cfg_dl = _compose_cfg(["data=fnspid_stage1", "model=dlinear_qr"])
     m_dl = build_model(cfg_dl)
@@ -72,13 +72,13 @@ def test_sprint49_hydra_baseline_defaults_and_lookback_interpolation() -> None:
     cfg_pt = _compose_cfg(["data=fnspid_stage1", "model=patchtst_qr"])
     m_pt = build_model(cfg_pt)
     assert isinstance(m_pt, PatchTSTQR)
-    assert m_pt.use_instance_norm is False
+    assert m_pt.use_instance_norm is True
     assert (m_pt.seq_len, m_pt.patch_len, m_pt.patch_stride, m_pt.n_patches) == (96, 16, 8, 12)
 
     cfg_it = _compose_cfg(["data=fnspid_stage1", "model=itransformer_qr"])
     m_it = build_model(cfg_it)
     assert isinstance(m_it, iTransformerQR)
-    assert m_it.use_instance_norm is False
+    assert m_it.use_instance_norm is True
     assert m_it.seq_len == 96
 
     # 2) Weekly-aligned L=60 interpolation from data.patch_len & data.patch_stride
@@ -94,7 +94,7 @@ def test_sprint49_hydra_baseline_defaults_and_lookback_interpolation() -> None:
         )
         m_pt_60 = build_model(cfg_pt_60)
         assert isinstance(m_pt_60, PatchTSTQR)
-        assert m_pt_60.use_instance_norm is False
+        assert m_pt_60.use_instance_norm is True
         assert (m_pt_60.seq_len, m_pt_60.patch_len, m_pt_60.patch_stride, m_pt_60.n_patches) == (
             60,
             p_len,
@@ -145,15 +145,32 @@ def test_sprint49_hydra_baseline_defaults_and_lookback_interpolation() -> None:
 
 @pytest.mark.smoke
 def test_patchtst_qr_strict_patch_divisibility_guard() -> None:
-    """Defect #9: Reject (seq_len - patch_len) % patch_stride != 0; accept exact divisible grids."""
-    for bad_seq, bad_p, bad_s in [(60, 16, 8), (96, 15, 8), (60, 12, 5)]:
-        with pytest.raises(ValueError, match="divisible"):
-            PatchTSTQR(seq_len=bad_seq, patch_len=bad_p, patch_stride=bad_s)
+    """Sprint 4.14 TSLib parity: ReplicationPad1d((0, patch_stride)) supports arbitrary stride >= 1."""
+    with pytest.raises(ValueError, match="Invalid patching params"):
+        PatchTSTQR(seq_len=8, patch_len=16, patch_stride=8)
 
-    # Also verify Hydra build_model catches mismatched data.lookback_T=60 with default (16, 8)
-    cfg_bad = _compose_cfg(["data=fnspid_stage1", "model=patchtst_qr", "data.lookback_T=60"])
-    with pytest.raises(ValueError, match="divisible"):
-        build_model(cfg_bad)
+    # Arbitrary unaligned strides now succeed via TSLib ReplicationPad1d((0, S)) and emit finite [B, H, Q]
+    for unaligned_seq, unaligned_p, unaligned_s in [(60, 16, 8), (96, 15, 8), (60, 12, 5)]:
+        want_n = (unaligned_seq + unaligned_s - unaligned_p) // unaligned_s + 1
+        model_u = PatchTSTQR(
+            seq_len=unaligned_seq,
+            horizon=10,
+            d_endo=3,
+            d_exo=19,
+            patch_len=unaligned_p,
+            patch_stride=unaligned_s,
+        )
+        assert model_u.n_patches == want_n
+        x_endo = torch.randn(2, unaligned_seq, 3)
+        x_exo = torch.randn(2, unaligned_seq, 19)
+        out_u = model_u(x_endo, x_exo=x_exo)
+        assert out_u.shape == (2, 10, len(STAGE1_QUANTILES))
+        assert torch.isfinite(out_u).all()
+
+    cfg_unaligned = _compose_cfg(["data=fnspid_stage1", "model=patchtst_qr", "data.lookback_T=60"])
+    m_unaligned = build_model(cfg_unaligned)
+    assert isinstance(m_unaligned, PatchTSTQR)
+    assert m_unaligned.n_patches == (60 + 8 - 16) // 8 + 1
 
     for seq_len, p_len, p_stride, want_n in [
         (96, 16, 8, 12),

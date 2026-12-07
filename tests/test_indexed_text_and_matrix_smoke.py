@@ -278,7 +278,7 @@ def test_indexed_loader_omits_bag_embs_and_preserves_text_encoder_gradients(
     assert batch["date_idx"].shape == (1,)
 
     cfg = _compose_cfg(
-        ["data=fnspid_stage1", "model=timexer_qr", f"+data.text.aggregation={aggregation}"]
+        ["data=fnspid_stage1", "model=timexer_qr", f"data.text.aggregation={aggregation}"]
     )
     model = build_model(cfg)
     text_encoder = build_text_encoder(cfg)
@@ -318,9 +318,34 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 48 * 3 * 5
+    assert len(abl_jobs) == 79 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
     assert len({j.run_id for j in all_jobs}) == len(all_jobs)
+
+    # 1a) Verify paper_clean_300 selects data=fnspid_stage1_clean300 for neural and passes --ticker-set paper_clean_300 for econometric
+    c300_jobs = build_stage1_matrix_jobs(
+        suite="all",
+        models=["gjr_garch_frozen", "timexer_tslib_direct_L20", "patchtst_tslib_msgca_L20_t3"],
+        folds=[1],
+        seeds=[42],
+        ticker_set="paper_clean_300",
+        data_root=tmp_path / "fnspid",
+        runs_dir=tmp_path / "runs",
+        outputs_root=tmp_path / "outputs",
+    )
+    assert len(c300_jobs) == 3
+    c300_by_spec = {j.spec_name: j for j in c300_jobs}
+    assert "--ticker-set" in c300_by_spec["gjr_garch_frozen"].command
+    ts_idx = c300_by_spec["gjr_garch_frozen"].command.index("--ticker-set")
+    assert c300_by_spec["gjr_garch_frozen"].command[ts_idx + 1] == "paper_clean_300"
+    for s_name in ("timexer_tslib_direct_L20", "patchtst_tslib_msgca_L20_t3"):
+        cmd_s = c300_by_spec[s_name].command
+        ov_s = cmd_s.index("data=fnspid_stage1_clean300")
+        cfg_s = _compose_cfg(list(cmd_s[ov_s:]))
+        assert int(cfg_s.data.clean_universe_size) == 300
+        assert str(cfg_s.data.revin_vol_mode) == "ewma"
+        assert bool(cfg_s.data.use_frozen_gjr_anchor) is False
+        assert build_model(cfg_s) is not None
 
     # 1b) Verify Sprint 4.11 M1.1, Sprint 4.12 ScaleHead / Hawkes, and Sprint 4.13 Multi-Scale / Hawkes aliases
     assert MODEL_ALIASES["timexer_m1.1"] == "timexer_m1_1"
@@ -401,27 +426,37 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
     )
 
     # 2) Verify every unique neural spec in STAGE1_MATRIX_SPECS composes cleanly in Hydra
-    for spec in STAGE1_MATRIX_SPECS:
-        if spec.runner != "neural":
-            continue
-        one_job = build_stage1_matrix_jobs(
-            suite=spec.suite,
-            models=[spec.name],
-            folds=[1],
-            seeds=[42],
-            ticker_set="dev",
-            data_root=tmp_path / "fnspid",
-            runs_dir=tmp_path / "runs",
-            outputs_root=tmp_path / "outputs",
-        )[0]
-        # Extract Hydra overrides starting at 'data=fnspid_stage1'
-        ov_idx = one_job.command.index("data=fnspid_stage1")
-        overrides = list(one_job.command[ov_idx:])
-        cfg = _compose_cfg(overrides)
-        model = build_model(cfg)
-        assert model is not None
-        _ = build_text_encoder(cfg)
-        _ = build_stage1_loss(cfg)
+    seen_model_cfgs: set[tuple[Any, ...]] = set()
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        for spec in STAGE1_MATRIX_SPECS:
+            if spec.runner != "neural":
+                continue
+            one_job = build_stage1_matrix_jobs(
+                suite=spec.suite,
+                models=[spec.name],
+                folds=[1],
+                seeds=[42],
+                ticker_set="dev",
+                data_root=tmp_path / "fnspid",
+                runs_dir=tmp_path / "runs",
+                outputs_root=tmp_path / "outputs",
+            )[0]
+            # Extract Hydra overrides starting at 'data=fnspid_stage1'
+            ov_idx = one_job.command.index("data=fnspid_stage1")
+            overrides = list(one_job.command[ov_idx:])
+            cfg = compose(config_name="config", overrides=overrides)
+            model_sig = (
+                int(cfg.data.lookback_T),
+                int(cfg.data.patch_len),
+                int(cfg.data.patch_stride),
+                str(cfg.model),
+            )
+            if model_sig not in seen_model_cfgs:
+                seen_model_cfgs.add(model_sig)
+                model = build_model(cfg)
+                assert model is not None
+            _ = build_text_encoder(cfg)
+            _ = build_stage1_loss(cfg)
 
     # 3) Resume safety across ok / failed / oom / nan / corrupt / missing summaries
     runs_dir = tmp_path / "runs"
@@ -577,11 +612,19 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
     assert executed_cmds == []
 
 
+@pytest.fixture(scope="module")
+def _shared_ablation_data_root(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    tickers = ["AAPL", "MSFT", "GOOGL", "NVDA"]
+    data_root = tmp_path_factory.mktemp("fnspid_shared")
+    _build_synthetic_caches(data_root, tickers=tickers, fold_id=1, ticker_set="dev")
+    return data_root, tickers
+
+
 @pytest.mark.parametrize(
     ("ablation_tag", "extra_overrides", "expected_mode", "expected_decoding", "expected_cal_mode"),
     [
         ("M2", ["model=timexer_qr_m2"], "M2", "direct", "asymmetric_cqr_aci"),
-        ("T1", ["model=timexer_qr", "+data.text.aggregation=naive_mean"], "M3", "direct", "asymmetric_cqr_aci"),
+        ("T1", ["model=timexer_qr", "data.text.aggregation=naive_mean"], "M3", "direct", "asymmetric_cqr_aci"),
         ("N1", ["model=timexer_qr", "+model.monotonicity_mode=softplus", "model.loss.lambda_cross=0.0"], "M3", "direct", "asymmetric_cqr_aci"),
         ("N2", ["model=timexer_qr", "+model.monotonicity_mode=pava"], "M3", "direct", "asymmetric_cqr_aci"),
         ("D1", ["model=timexer_qr_d1"], "M3", "recursive", "asymmetric_cqr_aci"),
@@ -595,11 +638,10 @@ def test_stage1_ablations_end_to_end_run_stage1_training_smoke(
     expected_decoding: str,
     expected_cal_mode: str,
     tmp_path: Path,
+    _shared_ablation_data_root: tuple[Path, list[str]],
 ) -> None:
     torch.manual_seed(42)
-    tickers = ["AAPL", "MSFT", "GOOGL", "NVDA"]
-    data_root = tmp_path / "fnspid"
-    _build_synthetic_caches(data_root, tickers=tickers, fold_id=1, ticker_set="dev")
+    data_root, tickers = _shared_ablation_data_root
 
     run_id = f"smoke_{ablation_tag.lower()}_fold1_s42"
     out_dir = tmp_path / "out" / ablation_tag
