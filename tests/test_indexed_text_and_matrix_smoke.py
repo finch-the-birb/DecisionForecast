@@ -318,11 +318,11 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 37 * 3 * 5
+    assert len(abl_jobs) == 48 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
     assert len({j.run_id for j in all_jobs}) == len(all_jobs)
 
-    # 1b) Verify Sprint 4.11 M1.1 and Sprint 4.12 ScaleHead / Hawkes aliases and overrides
+    # 1b) Verify Sprint 4.11 M1.1, Sprint 4.12 ScaleHead / Hawkes, and Sprint 4.13 Multi-Scale / Hawkes aliases
     assert MODEL_ALIASES["timexer_m1.1"] == "timexer_m1_1"
     assert MODEL_ALIASES["timexer_m1.1_har"] == "timexer_m1_1_har"
     assert MODEL_ALIASES["timexer_qr_m1_1"] == "timexer_m1_1"
@@ -331,6 +331,12 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
     assert MODEL_ALIASES["timexer_m1_1_scalehead_L60"] == "timexer_m1_1_scalehead"
     assert MODEL_ALIASES["timexer_m3_hawkes"] == "timexer_m3_lowrank_L60_hawkes"
     assert MODEL_ALIASES["timexer_m3_no_decay"] == "timexer_m3_lowrank_L60_no_decay"
+    assert MODEL_ALIASES["timexer_qr_lowrank_ms"] == "timexer_m1_lowrank_ms_no_har"
+    assert MODEL_ALIASES["timexer_qr_m1_1_ms"] == "timexer_m1_1_scalehead_ms"
+    assert MODEL_ALIASES["timexer_m1.1_scalehead_ms"] == "timexer_m1_1_scalehead_ms"
+    assert MODEL_ALIASES["timexer_m1.1_scalehead_ms_har"] == "timexer_m1_1_scalehead_ms_har"
+    assert MODEL_ALIASES["timexer_m3_L20_hawkes"] == "timexer_m3_lowrank_L20_hawkes"
+    assert MODEL_ALIASES["timexer_m3_ms_hawkes"] == "timexer_m3_lowrank_ms_hawkes"
     resolved_m1_1 = _resolve_selected_specs("ablations", ["timexer_m1.1", "timexer_m1.1_har", "timexer_qr_m1_1"])
     assert [spec.name for spec in resolved_m1_1] == ["timexer_m1_1", "timexer_m1_1_har"]
     resolved_s412 = _resolve_selected_specs(
@@ -348,6 +354,24 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
         "timexer_m1_1_scalehead_har",
         "timexer_m3_lowrank_L60_hawkes",
         "timexer_m3_lowrank_L60_no_decay",
+    ]
+    resolved_s413 = _resolve_selected_specs(
+        "ablations",
+        [
+            "timexer_qr_lowrank_ms",
+            "timexer_qr_m1_1_ms",
+            "timexer_m1.1_scalehead_ms",
+            "timexer_m1.1_scalehead_ms_har",
+            "timexer_m3_L20_hawkes",
+            "timexer_m3_ms_hawkes",
+        ],
+    )
+    assert [spec.name for spec in resolved_s413] == [
+        "timexer_m1_lowrank_ms_no_har",
+        "timexer_m1_1_scalehead_ms",
+        "timexer_m1_1_scalehead_ms_har",
+        "timexer_m3_lowrank_L20_hawkes",
+        "timexer_m3_lowrank_ms_hawkes",
     ]
 
     assert SPECS_BY_NAME["timexer_m1_1"].overrides == (
