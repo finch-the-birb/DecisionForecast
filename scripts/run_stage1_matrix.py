@@ -61,6 +61,24 @@ class Stage1Job:
     summary_path: Path
 
 
+_S414_DIRECT_COMMON_OVERRIDES: tuple[str, ...] = (
+    "data.revin_vol_mode=ewma",
+    "data.use_frozen_gjr_anchor=false",
+    "train.lr=0.0002",
+    "train.head_lr_mult=0.5",
+    "train.val_metric=crps_norm",
+    "train.calibration.score_scale_mode=sigma",
+    "train.calibration.tail_mode=endpoint_only",
+    "train.calibration.gamma=0.0",
+)
+
+_S414_GATE_B_TEXT_OVERRIDES: tuple[str, ...] = (
+    "train.text_lr_mult=1.0",
+    "data.text.use_temporal_decay=true",
+    "data.text.alpha_age_init=-1.5",
+)
+
+
 STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
     # Table 5.1 — Econometric baselines (deterministic per fold)
     Stage1ModelSpec(
@@ -174,7 +192,7 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         name="timexer_t1",
         suite="ablations",
         runner="neural",
-        overrides=("model=timexer_qr", "model.mode=M3", "+data.text.aggregation=naive_mean"),
+        overrides=("model=timexer_qr", "model.mode=M3", "data.text.aggregation=naive_mean"),
         description="Axis 2 T1: Naive daily mean FinBERT pooling without Gated MIL",
     ),
     Stage1ModelSpec(
@@ -908,6 +926,484 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
         ),
         description="Sprint 4.13 multimodal: M3 Multi-Scale [20, 60, 120] LowRank-ResMoE L=120 (P=10, S=5) + weekend-carryover Hawkes MIL",
     ),
+    # Sprint 4.14 — TSLib 4-Backbone Direct Parity (Gate A), Direct Head / Loss / Norm Ablations, and Model-Agnostic Fusion (Gate B)
+    Stage1ModelSpec(
+        name="itransformer_qr_timemmd",
+        suite="ablations",
+        runner="neural",
+        overrides=("model=itransformer_qr_timemmd",),
+        description="Table 5.1 Level 2 parity: iTransformer-QR + Time-MMD late fusion",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_direct_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_direct",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib DLinear Direct (target-only, DirectIQFHead, NeuralHorizonScaleHead, qwcrps_es) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_direct_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_direct",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib PatchTST Direct (ReplicationPad1d, instance norm, target-only, DirectIQFHead, qwcrps_es) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_direct_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_direct",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib iTransformer Direct (instance norm, DirectIQFHead, qwcrps_es) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_direct_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_direct",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib TimeXer Direct (M1 target-only patches, linear exo, DirectIQFHead, qwcrps_es) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_direct_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib DLinear Direct (target-only, DirectIQFHead, NeuralHorizonScaleHead, qwcrps_es) at L=60",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_direct_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib PatchTST Direct (ReplicationPad1d, instance norm, target-only, DirectIQFHead, qwcrps_es) at L=60 (P=12, S=12)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_direct_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib iTransformer Direct (instance norm, DirectIQFHead, qwcrps_es) at L=60",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_direct_L60",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A: TSLib TimeXer Direct (M1 target-only patches, linear exo, DirectIQFHead, qwcrps_es) at L=60 (P=12, S=12)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_direct_htqf_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_direct",
+            "model.head_type=direct_htqf",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib TimeXer Direct with parsimonious 4-param DirectHTQFHead at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_direct_htqf_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_direct",
+            "model.head_type=direct_htqf",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib PatchTST Direct with parsimonious 4-param DirectHTQFHead at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_direct_crps_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_direct",
+            "model.loss.kind=crps_norm",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib TimeXer Direct trained with crps_norm instead of qwcrps_es at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_direct_huber_es_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_direct",
+            "model.loss.es_kind=huber_es",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib TimeXer Direct with Huberized orthogonal ES (es_kind=huber_es) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_direct_nontarget_norm_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_direct",
+            "model.norm_scope=non_target_only",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib PatchTST Direct with norm_scope=non_target_only at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_direct_nontarget_norm_L20",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_direct",
+            "model.norm_scope=non_target_only",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate A ablation: TSLib iTransformer Direct with norm_scope=non_target_only at L=20",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_timemmd_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib DLinear + Time-MMD late fusion + T2 Gated MIL at L=20",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_timemmd_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib PatchTST + Time-MMD late fusion + T2 Gated MIL at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_timemmd_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib iTransformer + Time-MMD late fusion + T2 Gated MIL at L=20",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_timemmd_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib TimeXer + Time-MMD late fusion + T2 Gated MIL at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_timemmd_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib DLinear + Time-MMD late fusion + T3 SetTransformer (dedup=0.9) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_timemmd_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib PatchTST + Time-MMD late fusion + T3 SetTransformer (dedup=0.9) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_timemmd_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib iTransformer + Time-MMD late fusion + T3 SetTransformer (dedup=0.9) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_timemmd_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_timemmd",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib TimeXer + Time-MMD late fusion + T3 SetTransformer (dedup=0.9) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_msgca_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib DLinear + MSGCA gated cross-attention + T2 Gated MIL at L=20",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_msgca_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib PatchTST + MSGCA gated cross-attention + T2 Gated MIL at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_msgca_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib iTransformer + MSGCA gated cross-attention + T2 Gated MIL at L=20",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_msgca_L20_t2",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=gated_mil",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib TimeXer + MSGCA gated cross-attention + T2 Gated MIL at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_tslib_msgca_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib DLinear + MSGCA gated cross-attention + T3 SetTransformer (dedup=0.9) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_tslib_msgca_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib PatchTST + MSGCA gated cross-attention + T3 SetTransformer (dedup=0.9) at L=20 (P=10, S=10)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_tslib_msgca_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib iTransformer + MSGCA gated cross-attention + T3 SetTransformer (dedup=0.9) at L=20",
+    ),
+    Stage1ModelSpec(
+        name="timexer_tslib_msgca_L20_t3",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_tslib_msgca",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "model.patch_len=10",
+            "model.patch_stride=10",
+            "data.text.aggregation=set_transformer",
+            "data.text.dedup_intra_bag_cos_threshold=0.9",
+            *_S414_GATE_B_TEXT_OVERRIDES,
+            *_S414_DIRECT_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.14 Gate B: TSLib TimeXer + MSGCA gated cross-attention + T3 SetTransformer (dedup=0.9) at L=20 (P=10, S=10)",
+    ),
 )
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
@@ -936,6 +1432,18 @@ MODEL_ALIASES: dict[str, str] = {
     "timexer_m1.1_scalehead_ms_har": "timexer_m1_1_scalehead_ms_har",
     "timexer_m3_L20_hawkes": "timexer_m3_lowrank_L20_hawkes",
     "timexer_m3_ms_hawkes": "timexer_m3_lowrank_ms_hawkes",
+    "dlinear_tslib_direct": "dlinear_tslib_direct_L20",
+    "patchtst_tslib_direct": "patchtst_tslib_direct_L20",
+    "itransformer_tslib_direct": "itransformer_tslib_direct_L20",
+    "timexer_tslib_direct": "timexer_tslib_direct_L20",
+    "dlinear_tslib_timemmd": "dlinear_tslib_timemmd_L20_t2",
+    "patchtst_tslib_timemmd": "patchtst_tslib_timemmd_L20_t2",
+    "itransformer_tslib_timemmd": "itransformer_tslib_timemmd_L20_t2",
+    "timexer_tslib_timemmd": "timexer_tslib_timemmd_L20_t2",
+    "dlinear_tslib_msgca": "dlinear_tslib_msgca_L20_t2",
+    "patchtst_tslib_msgca": "patchtst_tslib_msgca_L20_t2",
+    "itransformer_tslib_msgca": "itransformer_tslib_msgca_L20_t2",
+    "timexer_tslib_msgca": "timexer_tslib_msgca_L20_t2",
 }
 _ALIASES_BY_LOWER: dict[str, str] = {k.lower(): v for k, v in MODEL_ALIASES.items()}
 
@@ -1104,9 +1612,10 @@ def build_stage1_matrix_jobs(
     """Generate deterministic ``Stage1Job`` specs for the requested Stage 1 matrix slice."""
     if suite not in ("core", "ablations", "econometric", "all"):
         raise ValueError(f"Unsupported suite {suite!r}")
-    if ticker_set not in ("dev", "paper", "paper_clean"):
+    if ticker_set not in ("dev", "paper", "paper_clean", "paper_clean_300"):
         raise ValueError(
-            f"Unsupported ticker_set {ticker_set!r}; expected 'dev', 'paper', or 'paper_clean'"
+            f"Unsupported ticker_set {ticker_set!r}; "
+            "expected 'dev', 'paper', 'paper_clean', or 'paper_clean_300'"
         )
 
     fold_list = [int(f) for f in folds]
@@ -1164,6 +1673,11 @@ def build_stage1_matrix_jobs(
                     )
                 )
             else:
+                data_cfg = (
+                    "data=fnspid_stage1_clean300"
+                    if ticker_set == "paper_clean_300"
+                    else "data=fnspid_stage1"
+                )
                 for seed in seed_list:
                     run_id = f"{spec.name}_{ticker_set}_fold{fold}_s{seed}"
                     out_dir = outputs_root_path / run_id
@@ -1173,7 +1687,7 @@ def build_stage1_matrix_jobs(
                         python_executable,
                         "-m",
                         "src.training.train",
-                        "data=fnspid_stage1",
+                        data_cfg,
                         *spec.overrides,
                         f"data.root={data_root_path}",
                         f"data.fold={fold}",
@@ -1273,7 +1787,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ticker-set",
-        choices=("dev", "paper", "paper_clean"),
+        choices=("dev", "paper", "paper_clean", "paper_clean_300"),
         default="paper",
         help="Ticker universe cache key (default: paper).",
     )

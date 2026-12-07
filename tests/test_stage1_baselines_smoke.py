@@ -259,6 +259,7 @@ def test_time_mmd_late_fusion_wrapper_one_batch_smoke(backbone_kind: str) -> Non
         dropout=0.0,
     )
     wrapper.train()
+    assert float(wrapper.weight_text.detach().item()) == 0.0
 
     x_endo = torch.randn(bsz, seq_len, d_endo)
     x_exo = torch.randn(bsz, seq_len, d_exo)
@@ -267,6 +268,7 @@ def test_time_mmd_late_fusion_wrapper_one_batch_smoke(backbone_kind: str) -> Non
     sigma = torch.rand(bsz) * 0.04 + 0.01
     y = torch.randn(bsz, horizon) * 0.02
 
+    # Step 0: weight_text == 0.0 preserves unimodal residual start while waking weight_text.grad
     out = wrapper(x_endo, x_exo=x_exo, x_text=x_text, revin_mu=mu, revin_sigma=sigma)
     assert out.shape == (bsz, horizon, len(STAGE1_QUANTILES))
     assert torch.isfinite(out).all()
@@ -276,6 +278,20 @@ def test_time_mmd_late_fusion_wrapper_one_batch_smoke(backbone_kind: str) -> Non
     assert torch.isfinite(loss)
     wrapper.zero_grad(set_to_none=True)
     loss.backward()
+    _assert_all_grads_finite_nonzero(wrapper.backbone)
+    assert wrapper.weight_num.grad is not None and torch.isfinite(wrapper.weight_num.grad).all()
+    assert float(wrapper.weight_num.grad.detach().abs().item()) > 0.0
+    assert wrapper.weight_text.grad is not None and torch.isfinite(wrapper.weight_text.grad).all()
+    assert float(wrapper.weight_text.grad.detach().abs().item()) > 0.0
+
+    # Non-zero weight_text (after step 0 or weight_text_init=0.1) propagates gradients across all params
+    with torch.no_grad():
+        wrapper.weight_text.fill_(0.1)
+    out_active = wrapper(x_endo, x_exo=x_exo, x_text=x_text, revin_mu=mu, revin_sigma=sigma)
+    loss_active, _ = criterion(out_active, y)
+    assert torch.isfinite(loss_active)
+    wrapper.zero_grad(set_to_none=True)
+    loss_active.backward()
     _assert_all_grads_finite_nonzero(wrapper)
 
     # Panel wrapper smoke check

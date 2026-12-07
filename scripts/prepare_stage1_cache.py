@@ -83,9 +83,17 @@ def _resolve_clean_universe_manifest_path(
     cfg: DictConfig,
     root: Path,
     cli_manifest: Path | None = None,
+    *,
+    ticker_set: str = "paper_clean",
 ) -> Path:
     if cli_manifest is not None:
         return Path(cli_manifest)
+    default_name = (
+        f"{ticker_set}_universe.json"
+        if ticker_set.startswith("paper_clean")
+        else "paper_clean_universe.json"
+    )
+    default_path = Path(root) / "cache" / default_name
     raw_container = OmegaConf.to_container(cfg, resolve=False)
     if isinstance(raw_container, Mapping):
         raw_val = raw_container.get("clean_universe_manifest")
@@ -95,8 +103,14 @@ def _resolve_clean_universe_manifest_path(
                 .replace("${data.root}", str(root))
                 .replace("${root}", str(root))
             )
-            return Path(expanded)
-    return Path(root) / "cache" / "paper_clean_universe.json"
+            candidate = Path(expanded)
+            if (
+                ticker_set == "paper_clean_300"
+                and candidate.name == "paper_clean_universe.json"
+            ):
+                return default_path
+            return candidate
+    return default_path
 
 
 def _load_spy_df_for_root(root: Path, spy_path: Path | None = None) -> pd.DataFrame:
@@ -151,12 +165,14 @@ def resolve_ticker_universe(
     exclude_non_equity: bool | None = None,
     overwrite: bool = False,
 ) -> tuple[list[str], Path | None]:
-    """Resolve ticker list for ``dev``, ``paper``, or ``paper_clean`` (scanning/saving manifest if needed)."""
-    target_size = int(
-        clean_universe_size
-        if clean_universe_size is not None
-        else cfg.get("clean_universe_size", 100)
-    )
+    """Resolve ticker list for ``dev``, ``paper``, ``paper_clean``, or ``paper_clean_300``."""
+    cfg_clean_size = int(cfg.get("clean_universe_size", 100))
+    if clean_universe_size is not None:
+        target_size = int(clean_universe_size)
+    elif ticker_set == "paper_clean_300" and cfg_clean_size == 100:
+        target_size = 300
+    else:
+        target_size = cfg_clean_size
     valid_ratio = float(
         min_valid_ratio
         if min_valid_ratio is not None
@@ -165,7 +181,9 @@ def resolve_ticker_universe(
     resolved_exclude_non_equity = _resolve_clean_exclude_non_equity(
         cfg, exclude_non_equity
     )
-    manifest_path = _resolve_clean_universe_manifest_path(cfg, root, clean_universe_manifest)
+    manifest_path = _resolve_clean_universe_manifest_path(
+        cfg, root, clean_universe_manifest, ticker_set=ticker_set
+    )
     written_manifest: Path | None = None
 
     if scan_clean_universe:
@@ -196,11 +214,14 @@ def resolve_ticker_universe(
     if ticker_set in ("dev", "paper"):
         return [str(t) for t in cfg.tickers[ticker_set]], written_manifest
 
-    if ticker_set != "paper_clean":
+    if not (
+        ticker_set.startswith("paper_clean")
+        and ticker_set in ("paper_clean", "paper_clean_300")
+    ):
         raise ValueError(f"Unsupported ticker_set {ticker_set!r}")
 
     cfg_tickers_map = cfg.get("tickers", {})
-    cfg_clean = [str(t) for t in cfg_tickers_map.get("paper_clean", [])]
+    cfg_clean = [str(t) for t in cfg_tickers_map.get(ticker_set, [])]
     if cfg_clean:
         return cfg_clean, written_manifest
 
@@ -894,13 +915,14 @@ def prepare_stage1_caches(
     spy_df = _load_macro_df(spy_csv)
 
     ticker_list = [str(t) for t in tickers]
-    if ticker_set == "paper_clean" and exclude_non_equity:
+    if ticker_set.startswith("paper_clean") and exclude_non_equity:
         contaminated = [
             t for t in ticker_list if t.strip().upper() in NON_EQUITY_ETF_ETN_TICKERS
         ]
         if contaminated:
             log.warning(
-                "paper_clean tickers include non-equity symbols while exclude_non_equity=True: %s",
+                "%s tickers include non-equity symbols while exclude_non_equity=True: %s",
+                ticker_set,
                 contaminated,
             )
     panel: dict[str, Any] | None = None
@@ -1040,7 +1062,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ticker-set",
         default="paper",
-        choices=["dev", "paper", "paper_clean"],
+        choices=["dev", "paper", "paper_clean", "paper_clean_300"],
     )
     parser.add_argument("--folds", nargs="+", type=int, default=None)
     parser.add_argument("--spy-path", type=Path, default=None)

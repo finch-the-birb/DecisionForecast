@@ -113,6 +113,7 @@ tickers:
     - T
     - UPS
   paper_clean: []
+  paper_clean_300: []
 
 clean_universe_size: 100
 clean_min_valid_ratio: 0.98
@@ -121,6 +122,11 @@ clean_universe_manifest: ${data.root}/cache/paper_clean_universe.json
 
 text:
   enabled: true
+  aggregation: gated_mil
+  n_heads: 4
+  n_seeds: 2
+  dedup_intra_bag_cos_threshold: 0.0
+  dedup_duplicate_weight: 0.1
   encoder: ProsusAI/finbert
   layer_mode: layer11
   raw_dim: 768
