@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import torch
@@ -68,6 +69,8 @@ class GatedAttentionMILTextEncoder(nn.Module):
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11",
         msg_vol_scale: float = 1.0,
         use_temporal_decay: bool = True,
+        alpha_age_init: float = -1.5,
+        carryover_threshold_hours: float = 24.0,
     ) -> None:
         super().__init__()
         if raw_dim < 1:
@@ -80,6 +83,16 @@ class GatedAttentionMILTextEncoder(nn.Module):
             raise ValueError(f"dropout must be in [0.3, 0.5], got {dropout}")
         if float(msg_vol_scale) < 0.0:
             raise ValueError(f"msg_vol_scale must be >= 0.0, got {msg_vol_scale}")
+        if not math.isfinite(float(alpha_age_init)):
+            raise ValueError(f"alpha_age_init must be finite, got {alpha_age_init!r}")
+        if (
+            not math.isfinite(float(carryover_threshold_hours))
+            or float(carryover_threshold_hours) <= 0.0
+        ):
+            raise ValueError(
+                "carryover_threshold_hours must be finite and > 0.0, "
+                f"got {carryover_threshold_hours!r}"
+            )
 
         self.raw_dim = int(raw_dim)
         self.d_bot = int(d_bot)
@@ -89,6 +102,9 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.layer_mode = layer_mode
         self.msg_vol_scale = float(msg_vol_scale)
         self.use_temporal_decay = bool(use_temporal_decay)
+        self.alpha_age_init = float(alpha_age_init)
+        self.carryover_threshold_hours = float(carryover_threshold_hours)
+        self._last_carryover_share: float = 0.0
 
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(
@@ -105,13 +121,32 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.out_norm = nn.LayerNorm(self.d_out)
 
         self.alpha_age: nn.Parameter | None
+        self.beta_carryover: nn.Parameter | None
         self.beta_offhours: nn.Parameter | None
         if self.use_temporal_decay:
-            self.alpha_age = nn.Parameter(torch.tensor(-6.0))
-            self.beta_offhours = nn.Parameter(torch.zeros(1))
+            self.alpha_age = nn.Parameter(torch.tensor(self.alpha_age_init, dtype=torch.float32))
+            self.beta_carryover = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+            self.beta_offhours = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         else:
             self.register_parameter("alpha_age", None)
+            self.register_parameter("beta_carryover", None)
             self.register_parameter("beta_offhours", None)
+
+    def get_text_diagnostics(self) -> dict[str, float]:
+        """Return detached Hawkes temporal-decay and carryover share diagnostics."""
+        if (
+            not self.use_temporal_decay
+            or self.alpha_age is None
+            or self.beta_carryover is None
+            or self.beta_offhours is None
+        ):
+            return {}
+        return {
+            "text_hawkes_alpha": float(F.softplus(self.alpha_age.detach()).item()),
+            "text_hawkes_beta_carryover": float(self.beta_carryover.detach().item()),
+            "text_hawkes_beta_offhours": float(self.beta_offhours.detach().item()),
+            "text_carryover_share": float(self._last_carryover_share),
+        }
 
     def forward(
         self,
@@ -156,6 +191,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)  # [B, L]
 
         if max_items == 0:
+            self._last_carryover_share = 0.0
             s_zero = bag_embs.new_zeros((bsz, seq_len, self.d_out))
             msg_vol = bag_embs.new_zeros((bsz, seq_len, 1))
             text_exo = torch.cat([s_zero, msg_vol], dim=-1)
@@ -170,7 +206,12 @@ class GatedAttentionMILTextEncoder(nn.Module):
         gated = torch.tanh(self.attn_v(h_tilde)) * torch.sigmoid(self.attn_u(h_tilde))
         attn_logits = self.attn_w(gated).squeeze(-1)  # [B, L, M]
 
-        if self.use_temporal_decay and self.alpha_age is not None and self.beta_offhours is not None:
+        if (
+            self.use_temporal_decay
+            and self.alpha_age is not None
+            and self.beta_carryover is not None
+            and self.beta_offhours is not None
+        ):
             if bag_age_hours is not None:
                 age_safe = torch.nan_to_num(
                     bag_age_hours.to(device=attn_logits.device, dtype=attn_logits.dtype),
@@ -178,11 +219,24 @@ class GatedAttentionMILTextEncoder(nn.Module):
                     posinf=168.0,
                     neginf=0.0,
                 ).clamp(0.0, 168.0)
+                carryover = (age_safe > self.carryover_threshold_hours).to(
+                    dtype=attn_logits.dtype
+                )
+                active_slots = bag_mask_bool & has_news.unsqueeze(-1)
+                self._last_carryover_share = (
+                    float(carryover[active_slots].detach().float().mean().item())
+                    if bool(active_slots.any())
+                    else 0.0
+                )
                 attn_logits = (
                     attn_logits
                     - F.softplus(self.alpha_age).to(dtype=attn_logits.dtype)
                     * torch.log1p(age_safe)
+                    + self.beta_carryover.to(dtype=attn_logits.dtype) * carryover
                 )
+            else:
+                self._last_carryover_share = 0.0
+
             if bag_is_offhours is not None:
                 off_safe = torch.nan_to_num(
                     bag_is_offhours.to(device=attn_logits.device, dtype=attn_logits.dtype),
@@ -190,10 +244,17 @@ class GatedAttentionMILTextEncoder(nn.Module):
                     posinf=1.0,
                     neginf=0.0,
                 ).clamp(0.0, 1.0)
+                mask_f = bag_mask_bool.to(dtype=attn_logits.dtype)
+                off_mean = (off_safe * mask_f).sum(dim=-1, keepdim=True) / mask_f.sum(
+                    dim=-1, keepdim=True
+                ).clamp_min(1.0)
+                off_centered = (off_safe - off_mean) * mask_f
                 attn_logits = (
                     attn_logits
-                    + self.beta_offhours.to(dtype=attn_logits.dtype) * off_safe
+                    + self.beta_offhours.to(dtype=attn_logits.dtype) * off_centered
                 )
+        else:
+            self._last_carryover_share = 0.0
 
         # Keep >= 1 finite entry per bag so softmax never produces 0/0 NaN in fwd or bwd.
         safe_mask = bag_mask_bool.clone()
@@ -206,9 +267,20 @@ class GatedAttentionMILTextEncoder(nn.Module):
         s_text = self.out_norm(self.proj(bag_repr))  # [B, L, d_out]
         s_text = s_text * has_news.unsqueeze(-1).to(s_text.dtype)  # s_empty = 0 in R^16
 
-        if self.use_temporal_decay and self.alpha_age is not None and self.beta_offhours is not None:
+        if (
+            self.use_temporal_decay
+            and self.alpha_age is not None
+            and self.beta_carryover is not None
+            and self.beta_offhours is not None
+        ):
             if bag_age_hours is None:
-                s_text = s_text + (0.0 * F.softplus(self.alpha_age).sum()).to(dtype=s_text.dtype)
+                s_text = s_text + (
+                    0.0
+                    * (
+                        F.softplus(self.alpha_age).sum()
+                        + F.softplus(self.beta_carryover).sum()
+                    )
+                ).to(dtype=s_text.dtype)
             if bag_is_offhours is None:
                 s_text = s_text + (0.0 * F.softplus(self.beta_offhours).sum()).to(
                     dtype=s_text.dtype
@@ -274,6 +346,10 @@ class NaiveMeanTextEncoder(nn.Module):
         )
         self.proj = nn.Linear(self.d_bot, self.d_out, bias=False)
         self.out_norm = nn.LayerNorm(self.d_out)
+
+    def get_text_diagnostics(self) -> dict[str, float]:
+        """Return empty diagnostics dict for uniform encoder interface compatibility."""
+        return {}
 
     def forward(
         self,

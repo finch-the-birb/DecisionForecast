@@ -263,7 +263,13 @@ def test_hawkes_alpha_age_shifts_attention_from_stale_friday_to_fresh_monday_new
     torch.manual_seed(7)
     raw_dim = 32
     encoder = GatedAttentionMILTextEncoder(
-        raw_dim=raw_dim, d_bot=32, d_mil=16, d_out=16, dropout=0.3, use_temporal_decay=True
+        raw_dim=raw_dim,
+        d_bot=32,
+        d_mil=16,
+        d_out=16,
+        dropout=0.3,
+        use_temporal_decay=True,
+        alpha_age_init=-6.0,
     )
     encoder.eval()
     assert encoder.alpha_age is not None and encoder.beta_offhours is not None
@@ -281,7 +287,11 @@ def test_hawkes_alpha_age_shifts_attention_from_stale_friday_to_fresh_monday_new
         raw_dim=raw_dim, d_bot=32, d_mil=16, d_out=16, dropout=0.3, use_temporal_decay=False
     )
     enc_no_decay.load_state_dict(
-        {k: v for k, v in encoder.state_dict().items() if k not in ("alpha_age", "beta_offhours")}
+        {
+            k: v
+            for k, v in encoder.state_dict().items()
+            if k not in ("alpha_age", "beta_carryover", "beta_offhours")
+        }
     )
     enc_no_decay.eval()
 

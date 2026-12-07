@@ -212,6 +212,7 @@ def pack_daily_news_bags(
     article_age_hours: np.ndarray | None = None,
     article_is_offhours: np.ndarray | None = None,
     stratified_recency: bool = False,
+    carryover_threshold_hours: float = 24.0,
     return_metadata: Literal[False] = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
@@ -226,6 +227,7 @@ def pack_daily_news_bags(
     article_age_hours: np.ndarray | None = None,
     article_is_offhours: np.ndarray | None = None,
     stratified_recency: bool = False,
+    carryover_threshold_hours: float = 24.0,
     return_metadata: Literal[True],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]: ...
 
@@ -240,6 +242,7 @@ def pack_daily_news_bags(
     article_age_hours: np.ndarray | None = None,
     article_is_offhours: np.ndarray | None = None,
     stratified_recency: bool = False,
+    carryover_threshold_hours: float = 24.0,
     return_metadata: bool,
 ) -> (
     tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -256,6 +259,7 @@ def pack_daily_news_bags(
     article_age_hours: np.ndarray | None = None,
     article_is_offhours: np.ndarray | None = None,
     stratified_recency: bool = False,
+    carryover_threshold_hours: float = 24.0,
     return_metadata: bool = False,
 ) -> (
     tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -266,8 +270,12 @@ def pack_daily_news_bags(
     When ``stratified_recency=False``, uses legacy FIFO packing.
     When ``stratified_recency=True``, protects intraday arrivals against weekend/overnight
     floods by allocating ``q_intra = M_max - (M_max // 2)`` and ``q_off = M_max // 2``
-    most-recent quotas (with cross-pool backfill when either pool is under quota) and
-    ordering selected items chronologically within each bag.
+    most-recent quotas (with cross-pool backfill when either pool is under quota). When
+    ``intra_pool`` is empty (all bound articles have ``is_offhours >= 0.5``, e.g. daily
+    ``00:00 UTC`` timestamps), stratifies into ``fresh_pool``
+    (``age_hours <= carryover_threshold_hours``) vs ``carryover_pool``
+    (``age_hours > carryover_threshold_hours``) with ``q_fresh = M_max - (M_max // 2)``
+    and ``q_carry = M_max // 2``. Selected items are ordered chronologically within each bag.
 
     Returns:
         ``(bag_embs, bag_mask, msg_count)`` when ``return_metadata=False``, or
@@ -277,6 +285,10 @@ def pack_daily_news_bags(
         raise ValueError(f"n_sessions must be >= 0, got {n_sessions}")
     if max_articles_per_day < 1:
         raise ValueError(f"max_articles_per_day must be >= 1, got {max_articles_per_day}")
+    if not np.isfinite(carryover_threshold_hours) or float(carryover_threshold_hours) <= 0.0:
+        raise ValueError(
+            f"carryover_threshold_hours must be finite and > 0.0, got {carryover_threshold_hours!r}"
+        )
 
     embs = np.asarray(article_embeddings, dtype=np.float32)
     if embs.ndim < 2:
@@ -357,24 +369,38 @@ def pack_daily_news_bags(
                     intra_pool = sess_art[~is_off_pool]
                     off_pool = sess_art[is_off_pool]
 
-                    if intra_pool.size > 1:
-                        intra_pool = intra_pool[np.lexsort((-intra_pool, ages[intra_pool]))]
-                    if off_pool.size > 1:
-                        off_pool = off_pool[np.lexsort((-off_pool, ages[off_pool]))]
+                    if intra_pool.size > 0:
+                        primary_pool = intra_pool
+                        secondary_pool = off_pool
+                    else:
+                        is_carryover = ages[sess_art] > float(carryover_threshold_hours)
+                        primary_pool = sess_art[~is_carryover]
+                        secondary_pool = sess_art[is_carryover]
 
-                    take_intra = min(int(intra_pool.size), q_intra)
-                    take_off = min(int(off_pool.size), q_off)
-                    rem = max_articles_per_day - (take_intra + take_off)
+                    if primary_pool.size > 1:
+                        primary_pool = primary_pool[
+                            np.lexsort((-primary_pool, ages[primary_pool]))
+                        ]
+                    if secondary_pool.size > 1:
+                        secondary_pool = secondary_pool[
+                            np.lexsort((-secondary_pool, ages[secondary_pool]))
+                        ]
+
+                    take_primary = min(int(primary_pool.size), q_intra)
+                    take_secondary = min(int(secondary_pool.size), q_off)
+                    rem = max_articles_per_day - (take_primary + take_secondary)
                     if rem > 0:
-                        if take_intra < int(intra_pool.size):
-                            extra = min(rem, int(intra_pool.size) - take_intra)
-                            take_intra += extra
+                        if take_primary < int(primary_pool.size):
+                            extra = min(rem, int(primary_pool.size) - take_primary)
+                            take_primary += extra
                             rem -= extra
-                        if rem > 0 and take_off < int(off_pool.size):
-                            extra = min(rem, int(off_pool.size) - take_off)
-                            take_off += extra
+                        if rem > 0 and take_secondary < int(secondary_pool.size):
+                            extra = min(rem, int(secondary_pool.size) - take_secondary)
+                            take_secondary += extra
 
-                    chosen = np.concatenate([intra_pool[:take_intra], off_pool[:take_off]])
+                    chosen = np.concatenate(
+                        [primary_pool[:take_primary], secondary_pool[:take_secondary]]
+                    )
 
                 if chosen.size > 1:
                     chosen = chosen[np.lexsort((chosen, -ages[chosen]))]
