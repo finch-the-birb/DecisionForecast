@@ -54,15 +54,24 @@ from src.features.orthogonal_basis import EXO_MACRO_COLUMNS, EXO_TECH_COLUMNS
 from src.models.baselines_neural import (
     DLinearQR,
     PatchTSTQR,
-    TimeMMDLateFusionWrapper,
     iTransformerQR,
+)
+from src.models.multimodal_fusion import (
+    MSGCACrossModalFusionWrapper,
+    TimeMMDLateFusionWrapper,
 )
 from src.models.quantile_losses import (
     STAGE1_QUANTILES,
+    ESLossKind,
     ScaleNormalizedTrapezoidalCRPSLoss,
     Stage1QuantileHuberLoss,
+    TailRobustDirectQuantileLoss,
 )
-from src.models.text_mil import GatedAttentionMILTextEncoder, NaiveMeanTextEncoder
+from src.models.text_mil import (
+    GatedAttentionMILTextEncoder,
+    NaiveMeanTextEncoder,
+    SetTransformerTextEncoder,
+)
 from src.models.timexer_qr import TimeXerQR
 from src.utils.device import log_cuda_memory, log_torch_device, resolve_device
 from src.utils.mlflow_helpers import log_cfg_params
@@ -75,20 +84,73 @@ from src.utils.seed import set_seed
 
 log = logging.getLogger(__name__)
 
+_LEGACY_TIMEXER_NAMES = frozenset(
+    {
+        "timexer_qr",
+        "timexer_qr_m2",
+        "timexer_qr_d1",
+        "timexer_qr_htqf",
+        "timexer_qr_iqf",
+        "timexer_qr_lowrank",
+        "timexer_qr_m1_1",
+        "timexer_qr_lowrank_ms",
+        "timexer_qr_m1_1_ms",
+    }
+)
+
 STAGE1_MODEL_NAMES = frozenset(
     {
         "timexer_qr",
         "timexer_late",
+        "timexer_qr_timemmd",
+        "timexer_tslib",
+        "timexer_tslib_clean",
+        "timexer_tslib_direct",
+        "timexer_tslib_timemmd",
+        "timexer_tslib_direct_timemmd",
+        "timexer_qr_msgca",
+        "timexer_tslib_msgca",
+        "timexer_tslib_direct_msgca",
         "dlinear_qr",
-        "patchtst_qr",
-        "itransformer_qr",
+        "dlinear_tslib",
+        "dlinear_tslib_direct",
         "dlinear_qr_timemmd",
+        "dlinear_tslib_timemmd",
+        "dlinear_tslib_direct_timemmd",
+        "dlinear_qr_msgca",
+        "dlinear_tslib_msgca",
+        "dlinear_tslib_direct_msgca",
+        "patchtst_qr",
+        "patchtst_tslib",
+        "patchtst_tslib_direct",
         "patchtst_qr_timemmd",
+        "patchtst_tslib_timemmd",
+        "patchtst_tslib_direct_timemmd",
+        "patchtst_qr_msgca",
+        "patchtst_tslib_msgca",
+        "patchtst_tslib_direct_msgca",
+        "itransformer_qr",
+        "itransformer_tslib",
+        "itransformer_tslib_direct",
+        "itransformer_qr_timemmd",
+        "itransformer_tslib_timemmd",
+        "itransformer_tslib_direct_timemmd",
+        "itransformer_qr_msgca",
+        "itransformer_tslib_msgca",
+        "itransformer_tslib_direct_msgca",
     }
 )
-_TEXT_MODEL_NAMES = frozenset({"timexer_late", "dlinear_qr_timemmd", "patchtst_qr_timemmd"})
-TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder
-Stage1Loss = Stage1QuantileHuberLoss | ScaleNormalizedTrapezoidalCRPSLoss
+_TEXT_MODEL_NAMES = frozenset(
+    name
+    for name in STAGE1_MODEL_NAMES
+    if name == "timexer_late" or name.endswith(("_timemmd", "_msgca"))
+)
+TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder | SetTransformerTextEncoder
+Stage1Loss = (
+    Stage1QuantileHuberLoss
+    | ScaleNormalizedTrapezoidalCRPSLoss
+    | TailRobustDirectQuantileLoss
+)
 
 
 def _resolve_device(device_cfg: str) -> torch.device:
@@ -104,29 +166,40 @@ def _resolve_quantiles(cfg: DictConfig) -> tuple[float, ...]:
     return taus
 
 
-def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
+def _parse_stage1_architecture(
+    cfg: DictConfig,
+) -> tuple[str, str, str, Literal["none", "timemmd", "msgca"], bool, bool]:
+    """Parse ``(model_key, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct)``."""
     raw_name = str(cfg.model.name).strip().lower()
     raw_variant_obj = cfg.model.get("variant")
     raw_variant = str(raw_variant_obj).strip().lower() if raw_variant_obj is not None else raw_name
 
-    if raw_name in (
-        "timexer_qr",
-        "timexer_qr_m2",
-        "timexer_qr_d1",
-        "timexer_qr_htqf",
-        "timexer_qr_iqf",
-        "timexer_qr_lowrank",
-        "timexer_qr_m1_1",
-        "timexer_qr_lowrank_ms",
-        "timexer_qr_m1_1_ms",
-    ) or raw_variant in (
-        "timexer_qr",
-        "m0",
-        "m1",
-        "m2",
-        "m3",
-    ):
-        if raw_variant in ("m0", "m1", "m2", "m3"):
+    raw_fusion_obj = cfg.model.get("fusion_mode", None)
+    explicit_fusion: Literal["none", "timemmd", "msgca"] | None = None
+    if raw_fusion_obj is not None:
+        fusion_str = str(raw_fusion_obj).strip().lower()
+        if fusion_str not in ("none", "timemmd", "msgca"):
+            raise ValueError(
+                f"Unsupported cfg.model.fusion_mode {raw_fusion_obj!r}; "
+                "expected 'none', 'timemmd', or 'msgca'"
+            )
+        explicit_fusion = cast(Literal["none", "timemmd", "msgca"], fusion_str)
+
+    is_legacy_tx = (
+        raw_name in _LEGACY_TIMEXER_NAMES
+        and raw_variant not in (STAGE1_MODEL_NAMES - {"timexer_qr"})
+    ) or raw_variant in ("timexer_qr", "m0", "m1", "m2", "m3")
+
+    if is_legacy_tx:
+        fusion_mode: Literal["none", "timemmd", "msgca"] = (
+            explicit_fusion if explicit_fusion is not None else "none"
+        )
+        if fusion_mode in ("timemmd", "msgca"):
+            raw_bb_mode = str(
+                cfg.model.get("backbone_mode", cfg.model.get("mode", "M1"))
+            ).strip().upper()
+            mode = "M1" if raw_bb_mode in ("", "M2", "M3") else raw_bb_mode
+        elif raw_variant in ("m0", "m1", "m2", "m3"):
             mode = raw_variant.upper()
         else:
             mode = str(cfg.model.get("mode", "M3")).strip().upper()
@@ -134,30 +207,89 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
             raise ValueError(
                 f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, M2, or M3"
             )
-        return "timexer_qr", mode
+        return "timexer_qr", "timexer", mode, fusion_mode, False, False
 
     if raw_variant in STAGE1_MODEL_NAMES:
-        return raw_variant, str(cfg.model.get("mode", "")).strip().upper()
-    if raw_name in STAGE1_MODEL_NAMES:
-        return raw_name, str(cfg.model.get("mode", "")).strip().upper()
+        model_key = raw_variant
+    elif raw_name in STAGE1_MODEL_NAMES:
+        model_key = raw_name
+    else:
+        raise ValueError(
+            f"Unsupported Stage 1 model name={cfg.model.name!r}, variant={raw_variant_obj!r}"
+        )
 
-    raise ValueError(
-        f"Unsupported Stage 1 model name={cfg.model.name!r}, variant={raw_variant_obj!r}"
-    )
+    if model_key.startswith("dlinear_"):
+        backbone_family = "dlinear"
+    elif model_key.startswith("patchtst_"):
+        backbone_family = "patchtst"
+    elif model_key.startswith("itransformer_"):
+        backbone_family = "itransformer"
+    elif model_key.startswith("timexer_"):
+        backbone_family = "timexer"
+    else:
+        raise ValueError(f"Cannot infer backbone family from model key {model_key!r}")
+
+    if model_key == "timexer_late" or model_key.endswith("_timemmd"):
+        name_fusion: Literal["none", "timemmd", "msgca"] = "timemmd"
+    elif model_key.endswith("_msgca"):
+        name_fusion = "msgca"
+    else:
+        name_fusion = "none"
+
+    if explicit_fusion in ("timemmd", "msgca"):
+        fusion_mode = explicit_fusion
+    elif name_fusion in ("timemmd", "msgca"):
+        fusion_mode = name_fusion
+    else:
+        fusion_mode = "none"
+
+    is_tslib_profile = "_tslib" in model_key
+    implies_direct = "_direct" in model_key
+
+    if backbone_family == "timexer":
+        raw_bb_mode = str(
+            cfg.model.get("backbone_mode", cfg.model.get("mode", "M1"))
+        ).strip().upper()
+        if fusion_mode in ("timemmd", "msgca") or is_tslib_profile:
+            if raw_bb_mode in ("", "M2", "M3"):
+                mode = "M1"
+            elif raw_bb_mode in ("M0", "M1"):
+                mode = raw_bb_mode
+            else:
+                raise ValueError(
+                    f"Unsupported TimeXer backbone mode {raw_bb_mode!r}; expected M0 or M1"
+                )
+        else:
+            mode = raw_bb_mode or "M1"
+            if mode not in ("M0", "M1", "M2", "M3"):
+                raise ValueError(
+                    f"Unsupported TimeXer-QR mode {mode!r}; expected M0, M1, M2, or M3"
+                )
+    else:
+        mode = str(cfg.model.get("mode", "")).strip().upper()
+
+    return model_key, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct
+
+
+def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
+    model_key, _, mode, _, _, _ = _parse_stage1_architecture(cfg)
+    return model_key, mode
 
 
 def _model_uses_text(cfg: DictConfig) -> bool:
-    model_key, mode = _resolve_model_spec(cfg)
-    if model_key in _TEXT_MODEL_NAMES:
+    model_key, backbone_family, mode, fusion_mode, _, _ = _parse_stage1_architecture(cfg)
+    if fusion_mode in ("timemmd", "msgca") or model_key in _TEXT_MODEL_NAMES:
         return True
-    if model_key == "timexer_qr":
+    if backbone_family == "timexer":
         return mode in ("M2", "M3")
     return False
 
 
 def build_model(cfg: DictConfig) -> torch.nn.Module:
-    """Instantiate a Stage 1 quantile model or baseline from Hydra config."""
-    model_key, mode = _resolve_model_spec(cfg)
+    """Instantiate a Stage 1 quantile model, clean TSLib Direct model, or fusion wrapper."""
+    _, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct = (
+        _parse_stage1_architecture(cfg)
+    )
     seq_len = int(cfg.data.lookback_T)
     horizon = int(cfg.data.horizon)
     quantiles = _resolve_quantiles(cfg)
@@ -177,7 +309,12 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     dropout = float(cfg.model.get("dropout", 0.1))
     kernel_size = int(cfg.model.get("kernel_size", 25))
     fusion_hidden_dim = int(cfg.model.get("fusion_hidden_dim", 64))
-    fusion_dropout = float(cfg.model.get("fusion_dropout", 0.2))
+    fusion_dropout = float(
+        cfg.model.get("fusion_dropout", 0.1 if fusion_mode == "msgca" else 0.2)
+    )
+    fusion_n_heads = int(cfg.model.get("fusion_n_heads", n_heads))
+    weight_text_init = float(cfg.model.get("weight_text_init", 0.0))
+
     monotonicity_mode = str(cfg.model.get("monotonicity_mode", "chernozhukov")).strip().lower()
     if monotonicity_mode not in ("none", "softplus", "pava", "chernozhukov"):
         raise ValueError(
@@ -192,15 +329,17 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     text_gate_init = float(cfg.model.get("text_gate_init", 0.0))
     individual = bool(cfg.model.get("individual", True))
     per_horizon_channel_agg = bool(cfg.model.get("per_horizon_channel_agg", False))
-    use_instance_norm = bool(cfg.model.get("use_instance_norm", False))
     use_variate_emb = bool(cfg.model.get("use_variate_emb", False))
-    use_exo_instance_norm = bool(cfg.model.get("use_exo_instance_norm", False))
-    use_horizon_scale_head = bool(cfg.model.get("use_horizon_scale_head", False))
+    use_horizon_scale_head = bool(cfg.model.get("use_horizon_scale_head", implies_direct))
     use_destat_conditioning = bool(cfg.model.get("use_destat_conditioning", False))
     rollout_step_clip = float(cfg.model.get("rollout_step_clip", 6.0))
-    head_type_raw = str(cfg.model.get("head_type", "linear")).strip().lower()
+
+    default_head_type = "direct_iqf" if implies_direct else "linear"
+    head_type_raw = str(cfg.model.get("head_type", default_head_type)).strip().lower()
     if head_type_raw not in (
         "linear",
+        "direct_iqf",
+        "direct_htqf",
         "htqf_residual",
         "iqf_resmoe",
         "lowrank_resmoe",
@@ -209,70 +348,106 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     ):
         raise ValueError(
             f"Unsupported head_type {head_type_raw!r}; "
-            "expected 'linear', 'htqf_residual', 'iqf_resmoe', 'lowrank_resmoe', "
-            "'multiscale_lowrank_resmoe', or 'multiscale_linear'"
+            "expected 'linear', 'direct_iqf', 'direct_htqf', 'htqf_residual', "
+            "'iqf_resmoe', 'lowrank_resmoe', 'multiscale_lowrank_resmoe', or 'multiscale_linear'"
         )
-    head_type = cast(
-        Literal[
-            "linear",
-            "htqf_residual",
-            "iqf_resmoe",
-            "lowrank_resmoe",
-            "multiscale_lowrank_resmoe",
-            "multiscale_linear",
-        ],
-        head_type_raw,
-    )
-    raw_scales = cfg.model.get("scale_lengths", (20, 60, 120))
-    scale_lengths = tuple(int(s) for s in raw_scales)
-    htqf_a = float(cfg.model.get("htqf_a", 4.0))
-    htqf_hidden = int(cfg.model.get("htqf_hidden", 32))
-    htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
-    htqf_max_log_scale = float(cfg.model.get("htqf_max_log_scale", 0.5))
-    htqf_max_delta_tail = float(cfg.model.get("htqf_max_delta_tail", 0.5))
-    raw_use_har = cfg.model.get("use_har_features", None)
-    use_har_features: bool | None = None if raw_use_har is None else bool(raw_use_har)
-    d_har = int(cfg.model.get("d_har", 16))
-    use_cross_sectional_attn = bool(cfg.model.get("use_cross_sectional_attn", False))
-    cs_max_attn_k = float(cfg.model.get("cs_max_attn_k", 0.1))
-    cs_use_asset_embeddings = bool(cfg.model.get("cs_use_asset_embeddings", False))
-    cs_max_assets = int(cfg.model.get("cs_max_assets", 128))
-    exo_embed_mode_raw = str(cfg.model.get("exo_embed_mode", "linear")).strip().lower()
-    if exo_embed_mode_raw not in ("linear", "tide_gate"):
-        raise ValueError(
-            f"Unsupported exo_embed_mode {exo_embed_mode_raw!r}; expected 'linear' or 'tide_gate'"
-        )
-    exo_embed_mode = cast(Literal["linear", "tide_gate"], exo_embed_mode_raw)
-    use_market_gate = bool(cfg.model.get("use_market_gate", True))
-    exo_use_variate_emb = bool(cfg.model.get("exo_use_variate_emb", True))
-    tide_rank = int(cfg.model.get("tide_rank", 8))
-    macro_exo_dim = int(cfg.model.get("macro_exo_dim", 7))
-    market_gate_temp = float(cfg.model.get("market_gate_temp", 1.0))
-    n_experts = int(cfg.model.get("n_experts", cfg.model.get("iqf_n_experts", 4)))
-    iqf_hidden = int(cfg.model.get("iqf_hidden", 32))
-    router_hidden = int(cfg.model.get("router_hidden", cfg.model.get("iqf_router_hidden", 32)))
-    max_delta_med = float(
-        cfg.model.get("max_delta_med", cfg.model.get("iqf_max_delta_med", 0.5))
-    )
-    max_log_inc = float(cfg.model.get("max_log_inc", cfg.model.get("iqf_max_log_inc", 0.6)))
-    default_alpha_res = (
-        0.25 if head_type in ("lowrank_resmoe", "multiscale_lowrank_resmoe") else 0.01
-    )
-    alpha_res = float(
-        cfg.model.get("alpha_res", cfg.model.get("iqf_alpha_res", default_alpha_res))
-    )
-    default_lambda_lb = (
-        0.01 if head_type in ("multiscale_lowrank_resmoe", "multiscale_linear") else 0.05
-    )
-    lambda_lb = float(
-        cfg.model.get("lambda_lb", cfg.model.get("iqf_lambda_lb", default_lambda_lb))
-    )
-    lowrank_modes = int(cfg.model.get("lowrank_modes", 3))
-    lowrank_init_std = float(cfg.model.get("lowrank_init_std", 1e-3))
-    beta_smooth = float(cfg.model.get("beta_smooth", 0.05))
 
-    if model_key == "timexer_qr":
-        return TimeXerQR(
+    direct_head_hidden = int(cfg.model.get("direct_head_hidden", 64))
+    scale_head_hidden = int(cfg.model.get("scale_head_hidden", 32))
+    max_log_scale = float(cfg.model.get("max_log_scale", 1.0))
+    raw_scale_source = cfg.model.get("scale_source", None)
+    if raw_scale_source is not None:
+        scale_source_str = str(raw_scale_source).strip().lower()
+        if scale_source_str not in ("revin_neural", "revin_sqrt_h", "gjr"):
+            raise ValueError(
+                f"Unsupported scale_source {raw_scale_source!r}; "
+                "expected 'revin_neural', 'revin_sqrt_h', or 'gjr'"
+            )
+        parsed_scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] | None = cast(
+            Literal["revin_neural", "revin_sqrt_h", "gjr"], scale_source_str
+        )
+    else:
+        parsed_scale_source = None
+
+    norm_scope_raw = str(cfg.model.get("norm_scope", "all")).strip().lower()
+    if norm_scope_raw not in ("all", "non_target_only"):
+        raise ValueError(
+            f"Unsupported norm_scope {norm_scope_raw!r}; expected 'all' or 'non_target_only'"
+        )
+    norm_scope = cast(Literal["all", "non_target_only"], norm_scope_raw)
+    post_ln = bool(cfg.model.get("post_ln", False))
+    head_dropout = float(cfg.model.get("head_dropout", 0.0))
+    htqf_a = float(cfg.model.get("htqf_a", 4.0))
+
+    backbone: torch.nn.Module
+    if backbone_family == "timexer":
+        tx_head_type = cast(
+            Literal[
+                "linear",
+                "direct_iqf",
+                "direct_htqf",
+                "htqf_residual",
+                "iqf_resmoe",
+                "lowrank_resmoe",
+                "multiscale_lowrank_resmoe",
+                "multiscale_linear",
+            ],
+            head_type_raw,
+        )
+        raw_scales = cfg.model.get("scale_lengths", (20, 60, 120))
+        scale_lengths = tuple(int(s) for s in raw_scales)
+        htqf_hidden = int(cfg.model.get("htqf_hidden", 32))
+        htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
+        htqf_max_log_scale = float(cfg.model.get("htqf_max_log_scale", 0.5))
+        htqf_max_delta_tail = float(cfg.model.get("htqf_max_delta_tail", 0.5))
+        raw_use_har = cfg.model.get("use_har_features", None)
+        use_har_features: bool | None = None if raw_use_har is None else bool(raw_use_har)
+        d_har = int(cfg.model.get("d_har", 16))
+        use_cross_sectional_attn = bool(cfg.model.get("use_cross_sectional_attn", False))
+        cs_max_attn_k = float(cfg.model.get("cs_max_attn_k", 0.1))
+        cs_use_asset_embeddings = bool(cfg.model.get("cs_use_asset_embeddings", False))
+        cs_max_assets = int(cfg.model.get("cs_max_assets", 128))
+        exo_embed_mode_raw = str(cfg.model.get("exo_embed_mode", "linear")).strip().lower()
+        if exo_embed_mode_raw not in ("linear", "tide_gate"):
+            raise ValueError(
+                f"Unsupported exo_embed_mode {exo_embed_mode_raw!r}; expected 'linear' or 'tide_gate'"
+            )
+        exo_embed_mode = cast(Literal["linear", "tide_gate"], exo_embed_mode_raw)
+        use_market_gate = bool(cfg.model.get("use_market_gate", True))
+        exo_use_variate_emb = bool(cfg.model.get("exo_use_variate_emb", True))
+        tide_rank = int(cfg.model.get("tide_rank", 8))
+        macro_exo_dim = int(cfg.model.get("macro_exo_dim", 7))
+        market_gate_temp = float(cfg.model.get("market_gate_temp", 1.0))
+        n_experts = int(cfg.model.get("n_experts", cfg.model.get("iqf_n_experts", 4)))
+        iqf_hidden = int(cfg.model.get("iqf_hidden", 32))
+        router_hidden = int(cfg.model.get("router_hidden", cfg.model.get("iqf_router_hidden", 32)))
+        max_delta_med = float(
+            cfg.model.get("max_delta_med", cfg.model.get("iqf_max_delta_med", 0.5))
+        )
+        max_log_inc = float(cfg.model.get("max_log_inc", cfg.model.get("iqf_max_log_inc", 0.6)))
+        default_alpha_res = (
+            0.25 if tx_head_type in ("lowrank_resmoe", "multiscale_lowrank_resmoe") else 0.01
+        )
+        alpha_res = float(
+            cfg.model.get("alpha_res", cfg.model.get("iqf_alpha_res", default_alpha_res))
+        )
+        default_lambda_lb = (
+            0.01 if tx_head_type in ("multiscale_lowrank_resmoe", "multiscale_linear") else 0.05
+        )
+        lambda_lb = float(
+            cfg.model.get("lambda_lb", cfg.model.get("iqf_lambda_lb", default_lambda_lb))
+        )
+        lowrank_modes = int(cfg.model.get("lowrank_modes", 3))
+        lowrank_init_std = float(cfg.model.get("lowrank_init_std", 1e-3))
+        beta_smooth = float(cfg.model.get("beta_smooth", 0.05))
+        use_exo_instance_norm = bool(
+            cfg.model.get("use_exo_instance_norm", is_tslib_profile)
+        )
+        endo_target_only_to_exo = bool(
+            cfg.model.get("endo_target_only_to_exo", is_tslib_profile)
+        )
+
+        backbone = TimeXerQR(
             seq_len=seq_len,
             horizon=horizon,
             d_endo=d_endo,
@@ -294,9 +469,11 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             text_gate_init=text_gate_init,
             use_exo_instance_norm=use_exo_instance_norm,
             use_horizon_scale_head=use_horizon_scale_head,
+            scale_head_hidden=scale_head_hidden,
+            max_log_scale=max_log_scale,
             use_destat_conditioning=use_destat_conditioning,
             rollout_step_clip=rollout_step_clip,
-            head_type=head_type,
+            head_type=tx_head_type,
             scale_lengths=scale_lengths,
             htqf_a=htqf_a,
             htqf_hidden=htqf_hidden,
@@ -325,76 +502,127 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             lowrank_modes=lowrank_modes,
             lowrank_init_std=lowrank_init_std,
             beta_smooth=beta_smooth,
+            endo_target_only_to_exo=endo_target_only_to_exo,
+            direct_head_hidden=direct_head_hidden,
+            scale_source=parsed_scale_source,
         )
+    else:
+        if head_type_raw not in ("linear", "direct_iqf", "direct_htqf"):
+            raise ValueError(
+                f"Backbone {backbone_family!r} requires head_type in "
+                f"('linear', 'direct_iqf', 'direct_htqf'), got {head_type_raw!r}"
+            )
+        base_head_type = cast(Literal["linear", "direct_iqf", "direct_htqf"], head_type_raw)
+        base_scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] = (
+            "revin_neural" if parsed_scale_source is None else parsed_scale_source
+        )
+        if backbone_family == "dlinear":
+            dlinear_use_in = bool(cfg.model.get("use_instance_norm", False))
+            target_only_readout = bool(
+                cfg.model.get("target_only_readout", is_tslib_profile)
+            )
+            enable_token_repr = bool(
+                cfg.model.get("enable_token_repr", fusion_mode == "msgca")
+            )
+            backbone = DLinearQR(
+                seq_len=seq_len,
+                horizon=horizon,
+                d_endo=d_endo,
+                d_exo=d_exo,
+                kernel_size=kernel_size,
+                quantiles=quantiles,
+                individual=individual,
+                per_horizon_channel_agg=per_horizon_channel_agg,
+                use_instance_norm=dlinear_use_in,
+                norm_scope=norm_scope,
+                target_only_readout=target_only_readout,
+                d_model=d_model,
+                dropout=dropout,
+                head_type=base_head_type,
+                direct_head_hidden=direct_head_hidden,
+                use_horizon_scale_head=use_horizon_scale_head,
+                scale_source=base_scale_source,
+                scale_head_hidden=scale_head_hidden,
+                max_log_scale=max_log_scale,
+                enable_token_repr=enable_token_repr,
+                htqf_a=htqf_a,
+            )
+        elif backbone_family == "patchtst":
+            patchtst_use_in = bool(cfg.model.get("use_instance_norm", is_tslib_profile))
+            default_ch_readout = (
+                "target_only"
+                if (is_tslib_profile or fusion_mode == "msgca")
+                else "legacy_agg"
+            )
+            ch_readout_raw = (
+                str(cfg.model.get("channel_readout", default_ch_readout)).strip().lower()
+            )
+            if ch_readout_raw not in ("legacy_agg", "target_only", "weighted_concat"):
+                raise ValueError(
+                    f"Unsupported channel_readout {ch_readout_raw!r}; "
+                    "expected 'legacy_agg', 'target_only', or 'weighted_concat'"
+                )
+            channel_readout = cast(
+                Literal["legacy_agg", "target_only", "weighted_concat"], ch_readout_raw
+            )
+            backbone = PatchTSTQR(
+                seq_len=seq_len,
+                horizon=horizon,
+                d_endo=d_endo,
+                d_exo=d_exo,
+                patch_len=patch_len,
+                patch_stride=patch_stride,
+                d_model=d_model,
+                n_heads=n_heads,
+                e_layers=e_layers,
+                d_ff=d_ff,
+                dropout=dropout,
+                quantiles=quantiles,
+                use_instance_norm=patchtst_use_in,
+                per_horizon_channel_agg=per_horizon_channel_agg,
+                norm_scope=norm_scope,
+                channel_readout=channel_readout,
+                head_dropout=head_dropout,
+                post_ln=post_ln,
+                head_type=base_head_type,
+                direct_head_hidden=direct_head_hidden,
+                use_horizon_scale_head=use_horizon_scale_head,
+                scale_source=base_scale_source,
+                scale_head_hidden=scale_head_hidden,
+                max_log_scale=max_log_scale,
+                htqf_a=htqf_a,
+            )
+        elif backbone_family == "itransformer":
+            itrans_use_in = bool(cfg.model.get("use_instance_norm", is_tslib_profile))
+            backbone = iTransformerQR(
+                seq_len=seq_len,
+                horizon=horizon,
+                d_endo=d_endo,
+                d_exo=d_exo,
+                d_model=d_model,
+                n_heads=n_heads,
+                e_layers=e_layers,
+                d_ff=d_ff,
+                dropout=dropout,
+                quantiles=quantiles,
+                use_instance_norm=itrans_use_in,
+                use_variate_emb=use_variate_emb,
+                norm_scope=norm_scope,
+                post_ln=post_ln,
+                head_type=base_head_type,
+                direct_head_hidden=direct_head_hidden,
+                use_horizon_scale_head=use_horizon_scale_head,
+                scale_source=base_scale_source,
+                scale_head_hidden=scale_head_hidden,
+                max_log_scale=max_log_scale,
+                htqf_a=htqf_a,
+            )
+        else:
+            raise ValueError(f"Unhandled Stage 1 backbone family {backbone_family!r}")
 
-    if model_key == "dlinear_qr":
-        return DLinearQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            kernel_size=kernel_size,
-            quantiles=quantiles,
-            individual=individual,
-            per_horizon_channel_agg=per_horizon_channel_agg,
-        )
-
-    if model_key == "patchtst_qr":
-        return PatchTSTQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            patch_len=patch_len,
-            patch_stride=patch_stride,
-            d_model=d_model,
-            n_heads=n_heads,
-            e_layers=e_layers,
-            d_ff=d_ff,
-            dropout=dropout,
-            quantiles=quantiles,
-            use_instance_norm=use_instance_norm,
-            per_horizon_channel_agg=per_horizon_channel_agg,
-        )
-
-    if model_key == "itransformer_qr":
-        return iTransformerQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            d_model=d_model,
-            n_heads=n_heads,
-            e_layers=e_layers,
-            d_ff=d_ff,
-            dropout=dropout,
-            quantiles=quantiles,
-            use_instance_norm=use_instance_norm,
-            use_variate_emb=use_variate_emb,
-        )
-
-    if model_key == "timexer_late":
-        backbone: torch.nn.Module = TimeXerQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            d_text=d_text,
-            mode="M1",
-            patch_len=patch_len,
-            patch_stride=patch_stride,
-            d_model=d_model,
-            n_heads=n_heads,
-            e_layers=e_layers,
-            d_ff=d_ff,
-            dropout=dropout,
-            quantiles=quantiles,
-            text_gate_init=text_gate_init,
-            use_exo_instance_norm=use_exo_instance_norm,
-            use_horizon_scale_head=use_horizon_scale_head,
-            use_destat_conditioning=use_destat_conditioning,
-            rollout_step_clip=rollout_step_clip,
-        )
+    if fusion_mode == "none":
+        return backbone
+    if fusion_mode == "timemmd":
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
             seq_len=seq_len,
@@ -403,73 +631,47 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             hidden_dim=fusion_hidden_dim,
             dropout=fusion_dropout,
             quantiles=quantiles,
+            weight_text_init=weight_text_init,
         )
-
-    if model_key == "dlinear_qr_timemmd":
-        backbone = DLinearQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            kernel_size=kernel_size,
-            quantiles=quantiles,
-            individual=individual,
-            per_horizon_channel_agg=per_horizon_channel_agg,
-        )
-        return TimeMMDLateFusionWrapper(
+    if fusion_mode == "msgca":
+        return MSGCACrossModalFusionWrapper(
             backbone=backbone,
             seq_len=seq_len,
             horizon=horizon,
             d_text=d_text,
-            hidden_dim=fusion_hidden_dim,
+            n_heads=fusion_n_heads,
             dropout=fusion_dropout,
             quantiles=quantiles,
         )
-
-    if model_key == "patchtst_qr_timemmd":
-        backbone = PatchTSTQR(
-            seq_len=seq_len,
-            horizon=horizon,
-            d_endo=d_endo,
-            d_exo=d_exo,
-            patch_len=patch_len,
-            patch_stride=patch_stride,
-            d_model=d_model,
-            n_heads=n_heads,
-            e_layers=e_layers,
-            d_ff=d_ff,
-            dropout=dropout,
-            quantiles=quantiles,
-            use_instance_norm=use_instance_norm,
-            per_horizon_channel_agg=per_horizon_channel_agg,
-        )
-        return TimeMMDLateFusionWrapper(
-            backbone=backbone,
-            seq_len=seq_len,
-            horizon=horizon,
-            d_text=d_text,
-            hidden_dim=fusion_hidden_dim,
-            dropout=fusion_dropout,
-            quantiles=quantiles,
-        )
-
-    raise ValueError(f"Unhandled Stage 1 model key {model_key!r}")
+    raise ValueError(f"Unhandled fusion_mode {fusion_mode!r}")
 
 
 def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
-    """Return GatedAttentionMILTextEncoder (T2) or NaiveMeanTextEncoder (T1) when text is active."""
+    """Return SetTransformer (T3), GatedAttentionMIL (T2), or NaiveMean (T1) when text is active."""
     text_cfg = cfg.data.get("text", {})
     if not bool(text_cfg.get("enabled", True)):
         return None
     if not _model_uses_text(cfg):
         return None
 
-    aggregation = str(text_cfg.get("aggregation", "gated_mil")).strip().lower()
+    model_cfg = cfg.get("model")
+    raw_model_agg = (
+        model_cfg.get("text_aggregation", model_cfg.get("text_encoder_type", None))
+        if model_cfg is not None
+        else None
+    )
+    raw_agg = (
+        raw_model_agg
+        if raw_model_agg is not None
+        else text_cfg.get("text_encoder_type", text_cfg.get("aggregation", "gated_mil"))
+    )
+    aggregation = str(raw_agg).strip().lower()
     raw_dim = int(text_cfg.get("raw_dim", 768))
     d_bot = int(text_cfg.get("d_bot", 64))
     d_mil = int(text_cfg.get("d_mil", 32))
     d_out = int(text_cfg.get("text_dim", 16))
     dropout = float(text_cfg.get("dropout", 0.4))
+    msg_vol_scale = float(text_cfg.get("msg_vol_scale", 1.0))
     layer_mode = cast(
         Literal["layer11", "scalar_mix"],
         str(text_cfg.get("layer_mode", "layer11")),
@@ -478,7 +680,7 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
     alpha_age_init = float(text_cfg.get("alpha_age_init", -1.5))
     carryover_threshold_hours = float(text_cfg.get("carryover_threshold_hours", 24.0))
 
-    if aggregation == "gated_mil":
+    if aggregation in ("gated_mil", "t2"):
         return GatedAttentionMILTextEncoder(
             raw_dim=raw_dim,
             d_bot=d_bot,
@@ -486,25 +688,48 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
             d_out=d_out,
             dropout=dropout,
             layer_mode=layer_mode,
+            msg_vol_scale=msg_vol_scale,
             use_temporal_decay=use_temporal_decay,
             alpha_age_init=alpha_age_init,
             carryover_threshold_hours=carryover_threshold_hours,
         )
-    if aggregation == "naive_mean":
+    if aggregation in ("set_transformer", "t3"):
+        n_heads = int(text_cfg.get("n_heads", 4))
+        n_seeds = int(text_cfg.get("n_seeds", 2))
+        dedup_threshold = float(text_cfg.get("dedup_intra_bag_cos_threshold", 0.0))
+        dedup_weight = float(text_cfg.get("dedup_duplicate_weight", 0.1))
+        return SetTransformerTextEncoder(
+            raw_dim=raw_dim,
+            d_bot=d_bot,
+            d_out=d_out,
+            n_heads=n_heads,
+            n_seeds=n_seeds,
+            dropout=dropout,
+            layer_mode=layer_mode,
+            msg_vol_scale=msg_vol_scale,
+            dedup_intra_bag_cos_threshold=dedup_threshold,
+            dedup_duplicate_weight=dedup_weight,
+            use_temporal_decay=use_temporal_decay,
+            alpha_age_init=alpha_age_init,
+            carryover_threshold_hours=carryover_threshold_hours,
+        )
+    if aggregation in ("naive_mean", "t1"):
         return NaiveMeanTextEncoder(
             raw_dim=raw_dim,
             d_bot=d_bot,
             d_out=d_out,
             dropout=dropout,
             layer_mode=layer_mode,
+            msg_vol_scale=msg_vol_scale,
         )
     raise ValueError(
-        f"Unsupported data.text.aggregation {aggregation!r}; expected 'gated_mil' or 'naive_mean'"
+        f"Unsupported text aggregation {aggregation!r}; "
+        "expected 'gated_mil' ('t2'), 'set_transformer' ('t3'), or 'naive_mean' ('t1')"
     )
 
 
 def build_stage1_loss(cfg: DictConfig) -> Stage1Loss:
-    """Construct Stage 1 loss (Quantile Huber or Scale-Normalized Trapezoidal CRPS)."""
+    """Construct Stage 1 loss (Quantile Huber, Scale-Normalized CRPS, or qwCRPS + Joint-ES)."""
     quantiles = _resolve_quantiles(cfg)
     loss_cfg = cfg.model.get("loss", {})
     kind = str(loss_cfg.get("kind", "quantile_huber")).strip().lower()
@@ -530,8 +755,26 @@ def build_stage1_loss(cfg: DictConfig) -> Stage1Loss:
             sigma_floor=float(loss_cfg.get("sigma_floor", 1e-4)),
             use_huber=bool(loss_cfg.get("use_huber", True)),
         )
+    if kind == "qwcrps_es":
+        es_kind_raw = str(loss_cfg.get("es_kind", "fz_sigmoid")).strip().lower()
+        return TailRobustDirectQuantileLoss(
+            quantiles=quantiles,
+            delta=delta,
+            lambda_left=float(loss_cfg.get("lambda_left", 3.0)),
+            p_left=float(loss_cfg.get("p_left", 2.0)),
+            alpha_es=float(loss_cfg.get("alpha_es", 0.05)),
+            lambda_es=float(loss_cfg.get("lambda_es", 0.05)),
+            es_kind=cast(ESLossKind, es_kind_raw),
+            huber_es_tau=float(loss_cfg.get("huber_es_tau", 1.0)),
+            fz0_es_floor=float(loss_cfg.get("fz0_es_floor", -1e-2)),
+            lambda_cross=float(loss_cfg.get("lambda_cross", 0.0)),
+            scale_cross_by_delta_tau=scale_cross_by_delta_tau,
+            lambda_cal=float(loss_cfg.get("lambda_cal", 0.0)),
+            sigma_floor=float(loss_cfg.get("sigma_floor", 1e-4)),
+            use_huber=bool(loss_cfg.get("use_huber", True)),
+        )
     raise ValueError(
-        f"Stage 1 requires loss.kind in ('quantile_huber', 'crps_norm'), got {kind!r}"
+        f"Stage 1 requires loss.kind in ('quantile_huber', 'crps_norm', 'qwcrps_es'), got {kind!r}"
     )
 
 
@@ -830,6 +1073,25 @@ def _panel_forward(
             anchor_z_q=batch.anchor_z_q,
             is_tradable=batch.is_tradable,
         )
+    if isinstance(
+        model,
+        (
+            DLinearQR,
+            PatchTSTQR,
+            iTransformerQR,
+            TimeMMDLateFusionWrapper,
+            MSGCACrossModalFusionWrapper,
+        ),
+    ):
+        return model.forward_panel(
+            batch.x_endo,
+            x_exo=batch.x_exo,
+            x_text=batch.x_text,
+            revin_mu=batch.revin_mu,
+            revin_sigma=batch.revin_sigma,
+            gjr_cum_sigma=batch.gjr_cum_sigma,
+            regime_stats=batch.regime_stats,
+        )
     forward_panel = getattr(model, "forward_panel", None)
     if not callable(forward_panel):
         raise TypeError(f"{type(model).__name__} must implement forward_panel")
@@ -849,8 +1111,13 @@ def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
     """Compute L2 gradient norm over backbone parameters prior to gradient clipping."""
     seen: set[int] = set()
     sq_sum = 0.0
-    if isinstance(model, TimeXerQR):
-        for submod in (model.patch_proj, model.layers, model.exo_embed, model.enc_pool_proj):
+    core = (
+        model.backbone
+        if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
+        else model
+    )
+    if isinstance(core, TimeXerQR):
+        for submod in (core.patch_proj, core.layers, core.exo_embed, core.enc_pool_proj):
             if submod is None:
                 continue
             for p in submod.parameters():
@@ -859,19 +1126,87 @@ def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
                 seen.add(id(p))
                 sq_sum += float(p.grad.detach().float().pow(2).sum().item())
         if (
-            isinstance(model.scale_emb, torch.nn.Parameter)
-            and model.scale_emb.grad is not None
-            and id(model.scale_emb) not in seen
+            isinstance(core.scale_emb, torch.nn.Parameter)
+            and core.scale_emb.grad is not None
+            and id(core.scale_emb) not in seen
         ):
-            seen.add(id(model.scale_emb))
-            sq_sum += float(model.scale_emb.grad.detach().float().pow(2).sum().item())
+            seen.add(id(core.scale_emb))
+            sq_sum += float(core.scale_emb.grad.detach().float().pow(2).sum().item())
     else:
-        for p in model.parameters():
+        for p in core.parameters():
             if id(p) in seen or p.grad is None:
                 continue
             seen.add(id(p))
             sq_sum += float(p.grad.detach().float().pow(2).sum().item())
     return math.sqrt(sq_sum)
+
+
+def _resolve_panel_scale_sigma(
+    unpacked: _PanelBatch,
+    *,
+    use_frozen_gjr_anchor: bool = True,
+) -> torch.Tensor | None:
+    """Resolve horizon-specific volatility scale ``[B_dates, N, H]`` for scale-normalized losses."""
+    horizon = unpacked.y.size(2)
+    if use_frozen_gjr_anchor:
+        if unpacked.anchor_gjr_sigma is not None:
+            return unpacked.anchor_gjr_sigma
+        if unpacked.gjr_cum_sigma is not None:
+            return unpacked.gjr_cum_sigma
+    if unpacked.revin_sigma is not None:
+        sqrt_h = (
+            torch.arange(
+                1,
+                horizon + 1,
+                device=unpacked.revin_sigma.device,
+                dtype=unpacked.revin_sigma.dtype,
+            )
+            .sqrt()
+            .view(1, 1, horizon)
+        )
+        return unpacked.revin_sigma.unsqueeze(-1) * sqrt_h
+    if unpacked.gjr_cum_sigma is not None:
+        return unpacked.gjr_cum_sigma
+    return unpacked.anchor_gjr_sigma
+
+
+def _resolve_panel_center_mu(unpacked: _PanelBatch) -> torch.Tensor | None:
+    """Resolve horizon-scaled RevIN location ``h * revin_mu [B_dates, N, H]`` when present."""
+    if unpacked.revin_mu is None:
+        return None
+    horizon = unpacked.y.size(2)
+    h_steps = torch.arange(
+        1,
+        horizon + 1,
+        device=unpacked.revin_mu.device,
+        dtype=unpacked.revin_mu.dtype,
+    ).view(1, 1, horizon)
+    return unpacked.revin_mu.unsqueeze(-1) * h_steps
+
+
+def _evaluate_criterion(
+    criterion: Stage1Loss,
+    preds: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    valid_mask: torch.Tensor | None,
+    scale_sigma: torch.Tensor | None,
+    center_mu: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    if isinstance(criterion, TailRobustDirectQuantileLoss):
+        return criterion(
+            preds,
+            target,
+            valid_mask=valid_mask,
+            scale_sigma=scale_sigma,
+            center_mu=center_mu,
+        )
+    return criterion(
+        preds,
+        target,
+        valid_mask=valid_mask,
+        scale_sigma=scale_sigma,
+    )
 
 
 def _clear_timexer_aux_cache(model: torch.nn.Module) -> None:
@@ -954,6 +1289,7 @@ def train_stage1_epoch(
     text_bag_store: IndexedTextBagStore | None = None,
     recency_halflife_days: float | None = None,
     train_end_indices: Sequence[int] | np.ndarray | torch.Tensor | None = None,
+    use_frozen_gjr_anchor: bool = True,
 ) -> dict[str, float]:
     """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
     model.train()
@@ -980,6 +1316,7 @@ def train_stage1_epoch(
 
     sum_total = 0.0
     sum_huber = 0.0
+    sum_es = 0.0
     sum_cross = 0.0
     sum_cross_rate = 0.0
     sum_aux_res = 0.0
@@ -1006,11 +1343,10 @@ def train_stage1_epoch(
             f"Expected preds leading shape {tuple(unpacked.y.shape)}, got {tuple(preds.shape[:3])}"
         )
 
-        scale_sigma = (
-            unpacked.anchor_gjr_sigma
-            if unpacked.anchor_gjr_sigma is not None
-            else unpacked.gjr_cum_sigma
+        scale_sigma = _resolve_panel_scale_sigma(
+            unpacked, use_frozen_gjr_anchor=use_frozen_gjr_anchor
         )
+        center_mu = _resolve_panel_center_mu(unpacked)
         if use_recency:
             assert resolved_train_indices is not None
             assert recency_halflife_days is not None
@@ -1029,6 +1365,7 @@ def train_stage1_epoch(
             )
             acc_loss: torch.Tensor | None = None
             acc_huber = 0.0
+            acc_es = 0.0
             acc_cross = 0.0
             acc_cross_rate = 0.0
             total_valid = 0
@@ -1038,17 +1375,21 @@ def train_stage1_epoch(
                 if n_valid_b == 0:
                     continue
                 sigma_b = scale_sigma[b_idx : b_idx + 1] if scale_sigma is not None else None
-                loss_b, metrics_b = criterion(
+                mu_b = center_mu[b_idx : b_idx + 1] if center_mu is not None else None
+                loss_b, metrics_b = _evaluate_criterion(
+                    criterion,
                     preds[b_idx : b_idx + 1],
                     unpacked.y[b_idx : b_idx + 1],
                     valid_mask=mask_b,
                     scale_sigma=sigma_b,
+                    center_mu=mu_b,
                 )
                 w_b = date_weights[b_idx]
                 w_b_f = float(w_b.detach().item())
                 scaled_b = loss_b * (w_b * float(n_valid_b))
                 acc_loss = scaled_b if acc_loss is None else (acc_loss + scaled_b)
                 acc_huber += w_b_f * float(n_valid_b) * float(metrics_b["l_huber"])
+                acc_es += w_b_f * float(n_valid_b) * float(metrics_b.get("l_es", 0.0))
                 acc_cross += w_b_f * float(n_valid_b) * float(metrics_b["l_cross"])
                 acc_cross_rate += float(n_valid_b) * float(metrics_b["crossing_rate"])
                 total_valid += n_valid_b
@@ -1059,6 +1400,7 @@ def train_stage1_epoch(
                 step_metrics = {
                     "l_total": float(loss.detach().item()),
                     "l_huber": acc_huber * inv_valid,
+                    "l_es": acc_es * inv_valid,
                     "l_cross": acc_cross * inv_valid,
                     "crossing_rate": acc_cross_rate * inv_valid,
                 }
@@ -1067,15 +1409,18 @@ def train_stage1_epoch(
                 step_metrics = {
                     "l_total": 0.0,
                     "l_huber": 0.0,
+                    "l_es": 0.0,
                     "l_cross": 0.0,
                     "crossing_rate": 0.0,
                 }
         else:
-            loss, step_metrics = criterion(
+            loss, step_metrics = _evaluate_criterion(
+                criterion,
                 preds,
                 unpacked.y,
                 valid_mask=unpacked.is_tradable,
                 scale_sigma=scale_sigma,
+                center_mu=center_mu,
             )
         if isinstance(model, TimeXerQR) and model.head_type in (
             "iqf_resmoe",
@@ -1110,6 +1455,7 @@ def train_stage1_epoch(
 
         sum_total += float(step_metrics["l_total"]) + step_aux_total
         sum_huber += step_metrics["l_huber"]
+        sum_es += float(step_metrics.get("l_es", 0.0))
         sum_cross += step_metrics["l_cross"]
         sum_cross_rate += step_metrics["crossing_rate"]
         sum_aux_res += step_aux_res
@@ -1118,7 +1464,7 @@ def train_stage1_epoch(
         n_batches += 1
 
     denom = max(n_batches, 1)
-    return {
+    out_stats: dict[str, float] = {
         "loss": sum_total / denom,
         "l_total": sum_total / denom,
         "l_huber": sum_huber / denom,
@@ -1129,6 +1475,10 @@ def train_stage1_epoch(
         "l_aux_smooth": sum_aux_smooth / denom,
         "grad_norm_backbone_step0": step0_backbone_grad_norm,
     }
+    if isinstance(criterion, TailRobustDirectQuantileLoss):
+        out_stats["l_qwcrps"] = sum_huber / denom
+        out_stats["l_es"] = sum_es / denom
+    return out_stats
 
 
 def _masked_cross_sectional_mean(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
@@ -1156,6 +1506,7 @@ def evaluate_stage1_panel(
     alpha: float = 0.10,
     return_tensors: Literal[False] = False,
     text_bag_store: IndexedTextBagStore | None = None,
+    use_frozen_gjr_anchor: bool = True,
 ) -> dict[str, float]: ...
 
 
@@ -1171,6 +1522,7 @@ def evaluate_stage1_panel(
     alpha: float = 0.10,
     return_tensors: Literal[True],
     text_bag_store: IndexedTextBagStore | None = None,
+    use_frozen_gjr_anchor: bool = True,
 ) -> tuple[dict[str, float], dict[str, torch.Tensor]]: ...
 
 
@@ -1186,6 +1538,7 @@ def evaluate_stage1_panel(
     alpha: float = 0.10,
     return_tensors: bool = False,
     text_bag_store: IndexedTextBagStore | None = None,
+    use_frozen_gjr_anchor: bool = True,
 ) -> dict[str, float] | tuple[dict[str, float], dict[str, torch.Tensor]]:
     """Evaluate Stage 1 panel predictions (eval-only sorting/projection active) and proper scores."""
     model.eval()
@@ -1207,6 +1560,7 @@ def evaluate_stage1_panel(
     has_msg_vol = True
     sum_total = 0.0
     sum_huber = 0.0
+    sum_es = 0.0
     sum_cross = 0.0
     sum_cross_rate = 0.0
     n_batches = 0
@@ -1219,33 +1573,21 @@ def evaluate_stage1_panel(
             text_bag_store=resolved_store,
         )
         preds = _panel_forward(model, unpacked)  # [B_dates, N, H, Q]
-        scale_sigma = (
-            unpacked.anchor_gjr_sigma
-            if unpacked.anchor_gjr_sigma is not None
-            else unpacked.gjr_cum_sigma
+        scale_sigma = _resolve_panel_scale_sigma(
+            unpacked, use_frozen_gjr_anchor=use_frozen_gjr_anchor
         )
-        _, step_metrics = criterion(
+        center_mu = _resolve_panel_center_mu(unpacked)
+        _, step_metrics = _evaluate_criterion(
+            criterion,
             preds,
             unpacked.y,
             valid_mask=unpacked.is_tradable,
             scale_sigma=scale_sigma,
+            center_mu=center_mu,
         )
 
-        horizon = unpacked.y.size(2)
-        if unpacked.anchor_gjr_sigma is not None:
-            batch_sigma_panel = unpacked.anchor_gjr_sigma.detach().to(
-                device="cpu", dtype=torch.float32
-            )
-        elif unpacked.gjr_cum_sigma is not None:
-            batch_sigma_panel = unpacked.gjr_cum_sigma.detach().to(
-                device="cpu", dtype=torch.float32
-            )
-        elif unpacked.revin_sigma is not None:
-            sqrt_h = torch.arange(1, horizon + 1, dtype=torch.float32).sqrt().view(1, 1, horizon)
-            batch_sigma_panel = (
-                unpacked.revin_sigma.detach().to(device="cpu", dtype=torch.float32).unsqueeze(-1)
-                * sqrt_h
-            )
+        if scale_sigma is not None:
+            batch_sigma_panel = scale_sigma.detach().to(device="cpu", dtype=torch.float32)
         else:
             batch_sigma_panel = torch.ones_like(unpacked.y, device="cpu", dtype=torch.float32)
             has_sigma_panel = False
@@ -1270,6 +1612,7 @@ def evaluate_stage1_panel(
 
         sum_total += step_metrics["l_total"]
         sum_huber += step_metrics["l_huber"]
+        sum_es += float(step_metrics.get("l_es", 0.0))
         sum_cross += step_metrics["l_cross"]
         sum_cross_rate += step_metrics["crossing_rate"]
         n_batches += 1
@@ -1313,6 +1656,9 @@ def evaluate_stage1_panel(
         "crps_norm": float(crps_norm_val.detach().item()),
         **scores,
     }
+    if isinstance(criterion, TailRobustDirectQuantileLoss):
+        metrics["l_qwcrps"] = sum_huber / denom
+        metrics["l_es"] = sum_es / denom
     if return_tensors:
         tensors: dict[str, torch.Tensor] = {
             "preds": preds_cat,
@@ -1599,13 +1945,20 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     tickers_map = cfg.data.get("tickers", {})
     raw_cfg_tickers = tickers_map.get(ticker_set) if tickers_map is not None else None
     tickers = [str(t) for t in raw_cfg_tickers] if raw_cfg_tickers is not None else []
-    if not tickers and ticker_set == "paper_clean":
+    if not tickers and ticker_set.startswith("paper_clean"):
         raw_manifest = cfg.data.get("clean_universe_manifest", None)
-        manifest_path = (
-            Path(str(raw_manifest))
-            if raw_manifest is not None and str(raw_manifest).strip()
-            else (root / "cache" / "paper_clean_universe.json")
-        )
+        default_manifest_path = root / "cache" / f"{ticker_set}_universe.json"
+        if raw_manifest is not None and str(raw_manifest).strip():
+            candidate_manifest = Path(str(raw_manifest))
+            if (
+                ticker_set != "paper_clean"
+                and candidate_manifest.name == "paper_clean_universe.json"
+            ):
+                manifest_path = default_manifest_path
+            else:
+                manifest_path = candidate_manifest
+        else:
+            manifest_path = default_manifest_path
         if manifest_path.is_file():
             loaded_manifest = load_clean_universe_manifest(manifest_path)
             tickers = [str(t) for t in loaded_manifest.get("tickers", [])]
@@ -1855,7 +2208,7 @@ def _build_stage1_optimizer(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
 ) -> tuple[torch.optim.AdamW, int]:
-    """Build AdamW with decoupled param groups for backbone, residual head/router, and text_encoder."""
+    """Build AdamW with decoupled param groups for backbone, direct/residual heads, and text_encoder."""
     base_lr = float(cfg.train.lr)
     base_wd = float(cfg.train.weight_decay)
     head_lr_mult = float(cfg.train.get("head_lr_mult", 0.15))
@@ -1865,42 +2218,56 @@ def _build_stage1_optimizer(
     loss_cfg = cfg.model.get("loss", {}) if cfg.get("model") is not None else {}
     loss_kind = str(loss_cfg.get("kind", "quantile_huber")).strip().lower()
 
+    core_backbone: torch.nn.Module = (
+        model.backbone
+        if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
+        else model
+    )
     head_param_ids: set[int] = set()
-    if isinstance(model, TimeXerQR):
-        if model.head_type in (
-            "lowrank_resmoe",
-            "multiscale_lowrank_resmoe",
-            "iqf_resmoe",
-            "htqf_residual",
+    if isinstance(core_backbone, TimeXerQR) and core_backbone.head_type in (
+        "lowrank_resmoe",
+        "multiscale_lowrank_resmoe",
+        "iqf_resmoe",
+        "htqf_residual",
+    ):
+        for submod in (
+            core_backbone.lowrank_head,
+            core_backbone.multiscale_lowrank_head,
+            core_backbone.iqf_head,
+            core_backbone.htqf_head,
+            core_backbone.enc_pool_proj,
         ):
-            for submod in (
-                model.lowrank_head,
-                model.multiscale_lowrank_head,
-                model.iqf_head,
-                model.htqf_head,
-                model.enc_pool_proj,
-            ):
-                if submod is not None:
-                    for p in submod.parameters():
-                        if p.requires_grad:
-                            head_param_ids.add(id(p))
-            if (
-                isinstance(model.scale_emb, torch.nn.Parameter)
-                and model.scale_emb.requires_grad
-            ):
-                head_param_ids.add(id(model.scale_emb))
-        elif model.head_type in ("linear", "multiscale_linear") and loss_kind == "crps_norm":
-            lin_submods: tuple[torch.nn.Module | None, ...] = (
-                model.head,
-                model.multiscale_linear_head,
-                model.linear_har_proj,
-                model.horizon_scale_head,
+            if submod is not None:
+                for p in submod.parameters():
+                    if p.requires_grad:
+                        head_param_ids.add(id(p))
+        if (
+            isinstance(core_backbone.scale_emb, torch.nn.Parameter)
+            and core_backbone.scale_emb.requires_grad
+        ):
+            head_param_ids.add(id(core_backbone.scale_emb))
+    elif loss_kind in ("crps_norm", "qwcrps_es"):
+        candidate_head_mods: list[torch.nn.Module | None] = [
+            getattr(core_backbone, "direct_head", None),
+            getattr(core_backbone, "horizon_scale_head", None),
+            getattr(core_backbone, "neural_horizon_scale_head", None),
+        ]
+        if isinstance(core_backbone, TimeXerQR) and core_backbone.head_type in (
+            "linear",
+            "multiscale_linear",
+        ):
+            candidate_head_mods.extend(
+                [
+                    core_backbone.head,
+                    core_backbone.multiscale_linear_head,
+                    core_backbone.linear_har_proj,
+                ]
             )
-            for lin_mod in lin_submods:
-                if lin_mod is not None:
-                    for p in lin_mod.parameters():
-                        if p.requires_grad:
-                            head_param_ids.add(id(p))
+        for head_mod in candidate_head_mods:
+            if head_mod is not None:
+                for p in head_mod.parameters():
+                    if p.requires_grad:
+                        head_param_ids.add(id(p))
 
     model_trainable = [p for p in model.parameters() if p.requires_grad]
     param_groups: list[dict[str, Any]] = []
@@ -2047,14 +2414,37 @@ def _average_state_dicts(
 
 
 def _extract_head_diagnostics(model: torch.nn.Module) -> dict[str, float]:
-    if not isinstance(model, TimeXerQR):
+    core = (
+        model.backbone
+        if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
+        else model
+    )
+    if not isinstance(core, TimeXerQR):
         return {}
     out: dict[str, float] = {}
-    for diag_key, diag_val in model.get_head_diagnostics().items():
+    for diag_key, diag_val in core.get_head_diagnostics().items():
         f_val = float(diag_val)
         if math.isfinite(f_val):
             out[str(diag_key)] = f_val
     return out
+
+
+def _extract_fusion_diagnostics(model: torch.nn.Module) -> dict[str, float]:
+    diag_fn = getattr(model, "get_fusion_diagnostics", None)
+    if callable(diag_fn):
+        raw_diag = diag_fn()
+        if isinstance(raw_diag, Mapping):
+            return {
+                str(diag_key): float(diag_val)
+                for diag_key, diag_val in raw_diag.items()
+                if math.isfinite(float(diag_val))
+            }
+    if isinstance(model, TimeMMDLateFusionWrapper):
+        return {
+            "timemmd_weight_num_mean": float(model.weight_num.detach().float().mean().item()),
+            "timemmd_weight_text_mean": float(model.weight_text.detach().float().mean().item()),
+        }
+    return {}
 
 
 def _extract_hawkes_text_diagnostics(text_encoder: TextEncoder | None) -> dict[str, float]:
@@ -2130,6 +2520,13 @@ def run_stage1_training(
         gamma = float(cal_cfg.get("gamma", 0.005))
         window_size = int(cal_cfg.get("window_size", 250))
         scale_gamma_by_horizon = bool(cal_cfg.get("scale_gamma_by_horizon", True))
+
+        data_cfg = cfg.get("data", {})
+        use_frozen_gjr_anchor = (
+            bool(data_cfg.get("use_frozen_gjr_anchor", True))
+            if data_cfg is not None
+            else True
+        )
 
         model = build_model(cfg).to(resolved_device)
         text_encoder = build_text_encoder(cfg)
@@ -2223,6 +2620,7 @@ def run_stage1_training(
                 alpha=alpha,
                 return_tensors=False,
                 text_bag_store=text_bag_store,
+                use_frozen_gjr_anchor=use_frozen_gjr_anchor,
             )
             if _has_non_finite_metric(val1_epoch0):
                 nan_detected = True
@@ -2241,6 +2639,7 @@ def run_stage1_training(
                 if not _has_non_finite_metric(val1_epoch0):
                     _record_swa_candidate(best_val, 0)
             last_metrics.update(_extract_head_diagnostics(model))
+            last_metrics.update(_extract_fusion_diagnostics(model))
             last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
             log.info(
                 "Epoch 0 — val1_%s=%.5f val1_crps=%.5f val1_crps_norm=%.5f (allow_epoch0_checkpoint=%s)",
@@ -2267,6 +2666,7 @@ def run_stage1_training(
                     grad_clip=grad_clip,
                     text_bag_store=text_bag_store,
                     recency_halflife_days=recency_halflife_days,
+                    use_frozen_gjr_anchor=use_frozen_gjr_anchor,
                 )
                 epochs_trained = epoch
                 if epoch == 1:
@@ -2279,6 +2679,7 @@ def run_stage1_training(
                     nan_detected = True
                 last_metrics["epoch"] = float(epoch)
                 last_metrics.update({f"train_{k}": float(v) for k, v in train_stats.items()})
+                last_metrics.update(_extract_fusion_diagnostics(model))
                 last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
                 if epoch % eval_every != 0:
                     continue
@@ -2293,11 +2694,13 @@ def run_stage1_training(
                     alpha=alpha,
                     return_tensors=False,
                     text_bag_store=text_bag_store,
+                    use_frozen_gjr_anchor=use_frozen_gjr_anchor,
                 )
                 if _has_non_finite_metric(val1_metrics):
                     nan_detected = True
                 last_metrics.update({f"val1_{k}": float(v) for k, v in val1_metrics.items()})
                 last_metrics.update(_extract_head_diagnostics(model))
+                last_metrics.update(_extract_fusion_diagnostics(model))
                 last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
                 if val_metric_name not in val1_metrics:
                     raise KeyError(
@@ -2360,6 +2763,7 @@ def run_stage1_training(
                     alpha=alpha,
                     return_tensors=False,
                     text_bag_store=text_bag_store,
+                    use_frozen_gjr_anchor=use_frozen_gjr_anchor,
                 )
                 if not _has_non_finite_metric(val1_swa):
                     _save_stage1_checkpoint(best_path, model, text_encoder)
@@ -2392,6 +2796,7 @@ def run_stage1_training(
                     alpha=alpha,
                     return_tensors=False,
                     text_bag_store=text_bag_store,
+                    use_frozen_gjr_anchor=use_frozen_gjr_anchor,
                 )
             _, val2_tensors = evaluate_stage1_panel(
                 model,
@@ -2403,6 +2808,7 @@ def run_stage1_training(
                 alpha=alpha,
                 return_tensors=True,
                 text_bag_store=text_bag_store,
+                use_frozen_gjr_anchor=use_frozen_gjr_anchor,
             )
             test_raw_metrics, test_tensors = evaluate_stage1_panel(
                 model,
@@ -2414,6 +2820,7 @@ def run_stage1_training(
                 alpha=alpha,
                 return_tensors=True,
                 text_bag_store=text_bag_store,
+                use_frozen_gjr_anchor=use_frozen_gjr_anchor,
             )
 
             cal_res, cal_metrics = _calibrate_and_score_test(
@@ -2455,14 +2862,7 @@ def run_stage1_training(
             }
 
             combined.update(_extract_head_diagnostics(model))
-
-            if isinstance(model, TimeMMDLateFusionWrapper):
-                combined["timemmd_weight_num_mean"] = float(
-                    model.weight_num.detach().float().mean().item()
-                )
-                combined["timemmd_weight_text_mean"] = float(
-                    model.weight_text.detach().float().mean().item()
-                )
+            combined.update(_extract_fusion_diagnostics(model))
 
             if swa_n_averaged >= 2:
                 combined["swa_n_averaged"] = float(swa_n_averaged)
