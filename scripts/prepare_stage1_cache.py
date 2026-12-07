@@ -15,6 +15,7 @@ from omegaconf import DictConfig, OmegaConf
 from src.data.dataset import _load_news_for_ticker, precache_news_for_tickers
 from src.data.paths import local_news_path, local_prices_dir, resolve_data_root
 from src.data.stage1_cache import (
+    NON_EQUITY_ETF_ETN_TICKERS,
     _extract_normalized_dates,
     _resolve_ticker_csv_path,
     build_fold_text_bag_cache,
@@ -114,6 +115,23 @@ def _load_spy_df_for_root(root: Path, spy_path: Path | None = None) -> pd.DataFr
     return _load_macro_df(spy_csv)
 
 
+def _resolve_clean_exclude_non_equity(
+    cfg: DictConfig,
+    cli_value: bool | None = None,
+) -> bool:
+    if cli_value is not None:
+        return bool(cli_value)
+    data_sub = cfg.get("data")
+    if (
+        isinstance(data_sub, (DictConfig, Mapping))
+        and data_sub.get("clean_exclude_non_equity") is not None
+    ):
+        return bool(data_sub.get("clean_exclude_non_equity"))
+    if cfg.get("clean_exclude_non_equity") is not None:
+        return bool(cfg.get("clean_exclude_non_equity"))
+    return True
+
+
 def resolve_ticker_universe(
     cfg: DictConfig,
     *,
@@ -130,6 +148,8 @@ def resolve_ticker_universe(
     clean_universe_size: int | None = None,
     min_valid_ratio: float | None = None,
     clean_universe_manifest: Path | None = None,
+    exclude_non_equity: bool | None = None,
+    overwrite: bool = False,
 ) -> tuple[list[str], Path | None]:
     """Resolve ticker list for ``dev``, ``paper``, or ``paper_clean`` (scanning/saving manifest if needed)."""
     target_size = int(
@@ -141,6 +161,9 @@ def resolve_ticker_universe(
         min_valid_ratio
         if min_valid_ratio is not None
         else cfg.get("clean_min_valid_ratio", 0.98)
+    )
+    resolved_exclude_non_equity = _resolve_clean_exclude_non_equity(
+        cfg, exclude_non_equity
     )
     manifest_path = _resolve_clean_universe_manifest_path(cfg, root, clean_universe_manifest)
     written_manifest: Path | None = None
@@ -158,13 +181,15 @@ def resolve_ticker_universe(
             horizon=horizon,
             embargo_bars=embargo_bars,
             lookback=max(int(lookback), 120),
+            exclude_non_equity=resolved_exclude_non_equity,
         )
         written_manifest = save_clean_universe_manifest(manifest_path, manifest)
         log.info(
-            "Saved clean universe manifest (%d/%d passed -> %d selected): %s",
+            "Saved clean universe manifest (%d/%d passed -> %d selected, exclude_non_equity=%s): %s",
             int(manifest["n_passed_filters"]),
             int(manifest["n_candidates_scanned"]),
             int(manifest["n_selected"]),
+            resolved_exclude_non_equity,
             written_manifest,
         )
 
@@ -182,9 +207,47 @@ def resolve_ticker_universe(
     if manifest_path.is_file():
         loaded_manifest = load_clean_universe_manifest(manifest_path)
         tickers = [str(t) for t in loaded_manifest.get("tickers", [])]
-        if not tickers:
-            raise ValueError(f"Clean universe manifest at {manifest_path} contains 0 tickers")
-        return tickers, written_manifest
+        if scan_clean_universe:
+            if not tickers:
+                raise ValueError(f"Clean universe manifest at {manifest_path} contains 0 tickers")
+            return tickers, written_manifest
+
+        manifest_flag = loaded_manifest.get("exclude_non_equity")
+        contaminated = [
+            t for t in tickers if t.strip().upper() in NON_EQUITY_ETF_ETN_TICKERS
+        ]
+        needs_equity_rebuild = resolved_exclude_non_equity and (
+            manifest_flag is False or bool(contaminated)
+        )
+        prices_dir = local_prices_dir(root)
+        if needs_equity_rebuild:
+            if prices_dir.is_dir():
+                log.warning(
+                    "Clean universe manifest at %s has exclude_non_equity=%r "
+                    "(contaminated=%s) while exclude_non_equity=True is requested; "
+                    "rescanning %s to rebuild pure-equity manifest.",
+                    manifest_path,
+                    manifest_flag,
+                    contaminated,
+                    prices_dir,
+                )
+            else:
+                raise ValueError(
+                    f"Clean universe manifest at {manifest_path} has "
+                    f"exclude_non_equity={manifest_flag!r} (contaminated={contaminated}) "
+                    f"while exclude_non_equity=True was requested, and prices_dir "
+                    f"{prices_dir} is unavailable to rebuild"
+                )
+        elif overwrite and prices_dir.is_dir():
+            log.info(
+                "Rebuilding clean universe manifest at %s (--overwrite, exclude_non_equity=%s)",
+                manifest_path,
+                resolved_exclude_non_equity,
+            )
+        else:
+            if not tickers:
+                raise ValueError(f"Clean universe manifest at {manifest_path} contains 0 tickers")
+            return tickers, written_manifest
 
     spy_df = _load_spy_df_for_root(root, spy_path=spy_path)
     manifest = select_clean_liquid_universe(
@@ -198,6 +261,7 @@ def resolve_ticker_universe(
         horizon=horizon,
         embargo_bars=embargo_bars,
         lookback=max(int(lookback), 120),
+        exclude_non_equity=resolved_exclude_non_equity,
     )
     written_manifest = save_clean_universe_manifest(manifest_path, manifest)
     tickers = [str(t) for t in manifest["tickers"]]
@@ -206,8 +270,9 @@ def resolve_ticker_universe(
             f"select_clean_liquid_universe selected 0 tickers from {local_prices_dir(root)}"
         )
     log.info(
-        "Auto-generated clean universe manifest (%d tickers): %s",
+        "Auto-generated clean universe manifest (%d tickers, exclude_non_equity=%s): %s",
         len(tickers),
+        resolved_exclude_non_equity,
         written_manifest,
     )
     return tickers, written_manifest
@@ -807,6 +872,7 @@ def prepare_stage1_caches(
     horizon: int = 10,
     embargo_bars: int = 14,
     lookback: int = 96,
+    exclude_non_equity: bool = True,
 ) -> list[Path]:
     """Build fold-isolated Stage 1 panel and/or FinBERT text-bag caches."""
     written_paths: list[Path] = []
@@ -828,6 +894,15 @@ def prepare_stage1_caches(
     spy_df = _load_macro_df(spy_csv)
 
     ticker_list = [str(t) for t in tickers]
+    if ticker_set == "paper_clean" and exclude_non_equity:
+        contaminated = [
+            t for t in ticker_list if t.strip().upper() in NON_EQUITY_ETF_ETN_TICKERS
+        ]
+        if contaminated:
+            log.warning(
+                "paper_clean tickers include non-equity symbols while exclude_non_equity=True: %s",
+                contaminated,
+            )
     panel: dict[str, Any] | None = None
     calendar: pd.DatetimeIndex | None = None
 
@@ -983,6 +1058,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-valid-ratio", type=float, default=None)
     parser.add_argument("--clean-universe-manifest", type=Path, default=None)
     parser.add_argument(
+        "--exclude-non-equity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Exclude non-equity ETFs/ETNs/trusts when scanning paper_clean universe.",
+    )
+    parser.add_argument(
         "--layer-mode",
         default=None,
         choices=["layer11", "scalar_mix"],
@@ -1059,6 +1140,10 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         )
         return checked_paths
 
+    exclude_non_equity = _resolve_clean_exclude_non_equity(
+        cfg, args.exclude_non_equity
+    )
+
     tickers, written_manifest = resolve_ticker_universe(
         cfg,
         root=root,
@@ -1074,6 +1159,8 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         clean_universe_size=args.clean_universe_size,
         min_valid_ratio=args.min_valid_ratio,
         clean_universe_manifest=args.clean_universe_manifest,
+        exclude_non_equity=exclude_non_equity,
+        overwrite=bool(args.overwrite),
     )
 
     build_panel = not args.skip_panel
@@ -1169,6 +1256,7 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         horizon=horizon,
         embargo_bars=embargo_bars,
         lookback=lookback,
+        exclude_non_equity=exclude_non_equity,
     )
 
 

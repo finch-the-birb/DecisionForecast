@@ -116,6 +116,7 @@ tickers:
 
 clean_universe_size: 100
 clean_min_valid_ratio: 0.98
+clean_exclude_non_equity: true
 clean_universe_manifest: ${data.root}/cache/paper_clean_universe.json
 
 text:
@@ -139,6 +140,8 @@ text:
   use_ticker_aliases: true
   stratified_recency_pack: true
   use_temporal_decay: true
+  alpha_age_init: -1.5
+  carryover_threshold_hours: 24.0
   fold_isolated_cache: true
   cache_dir: ${data.root}/cache/text_series
 
