@@ -28,11 +28,16 @@ import math
 from collections.abc import Sequence
 from typing import Literal
 
-import scipy.stats
+import scipy.stats  # type: ignore[import-untyped]
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from src.models.direct_quantile_heads import (
+    DirectHTQFHead,
+    DirectIQFHead,
+    NeuralHorizonScaleHead,
+)
 from src.models.quantile_losses import STAGE1_QUANTILES
 
 
@@ -2029,6 +2034,8 @@ class TimeXerQR(nn.Module):
             "lowrank_resmoe",
             "multiscale_lowrank_resmoe",
             "multiscale_linear",
+            "direct_iqf",
+            "direct_htqf",
         ] = "linear",
         htqf_a: float = 4.0,
         htqf_hidden: int = 32,
@@ -2058,6 +2065,9 @@ class TimeXerQR(nn.Module):
         lowrank_init_std: float = 1e-3,
         beta_smooth: float = 0.05,
         scale_lengths: Sequence[int] = (20, 60, 120),
+        endo_target_only_to_exo: bool = False,
+        direct_head_hidden: int = 64,
+        scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] | None = None,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -2078,10 +2088,13 @@ class TimeXerQR(nn.Module):
             "lowrank_resmoe",
             "multiscale_lowrank_resmoe",
             "multiscale_linear",
+            "direct_iqf",
+            "direct_htqf",
         ):
             raise ValueError(
                 f"Unsupported head_type {head_type!r}; expected 'linear', 'htqf_residual', "
-                "'iqf_resmoe', 'lowrank_resmoe', 'multiscale_lowrank_resmoe', or 'multiscale_linear'"
+                "'iqf_resmoe', 'lowrank_resmoe', 'multiscale_lowrank_resmoe', "
+                "'multiscale_linear', 'direct_iqf', or 'direct_htqf'"
             )
         if (
             head_type
@@ -2091,10 +2104,28 @@ class TimeXerQR(nn.Module):
                 "lowrank_resmoe",
                 "multiscale_lowrank_resmoe",
                 "multiscale_linear",
+                "direct_iqf",
+                "direct_htqf",
             )
             and decoding_mode != "direct"
         ):
             raise ValueError(f"head_type={head_type!r} requires decoding_mode='direct'")
+        if int(direct_head_hidden) < 1:
+            raise ValueError(f"direct_head_hidden must be >= 1, got {direct_head_hidden}")
+        if scale_source is not None and scale_source not in (
+            "revin_neural",
+            "revin_sqrt_h",
+            "gjr",
+        ):
+            raise ValueError(
+                f"Unsupported scale_source {scale_source!r}; "
+                "expected 'revin_neural', 'revin_sqrt_h', 'gjr', or None"
+            )
+        resolved_scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] = (
+            ("revin_neural" if head_type in ("direct_iqf", "direct_htqf") else "gjr")
+            if scale_source is None
+            else scale_source
+        )
         if exo_embed_mode not in ("linear", "tide_gate"):
             raise ValueError(
                 f"Unsupported exo_embed_mode {exo_embed_mode!r}; expected 'linear' or 'tide_gate'"
@@ -2162,7 +2193,10 @@ class TimeXerQR(nn.Module):
             if not math.isfinite(float(val)) or float(val) < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
         resolved_use_har = (
-            (head_type not in ("linear", "multiscale_linear"))
+            (
+                head_type
+                not in ("linear", "multiscale_linear", "direct_iqf", "direct_htqf")
+            )
             if use_har_features is None
             else bool(use_har_features)
         )
@@ -2252,8 +2286,13 @@ class TimeXerQR(nn.Module):
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
         self.scale_lengths: tuple[int, ...] = parsed_scales
+        self.endo_target_only_to_exo = bool(endo_target_only_to_exo)
+        self.direct_head_hidden = int(direct_head_hidden)
+        self.scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] = resolved_scale_source
         self.d_model = int(d_model)
         self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 1
+        self.d_token = self.d_model
+        self.d_repr = (self.n_patches + 1) * self.d_model
         self.quantiles = tuple(float(q) for q in quantiles)
         self.n_quantiles = len(self.quantiles)
         if self.n_quantiles < 1:
@@ -2262,10 +2301,17 @@ class TimeXerQR(nn.Module):
             range(self.n_quantiles), key=lambda idx: abs(self.quantiles[idx] - 0.5)
         )
 
-        # [TimeXer.pdf | p. 4 | Eq. (2)] Patch embedding; M2 concatenates x_text before patch_proj
+        # [TimeXer.pdf | p. 4 | Eq. (2); TSLib TimeXer.py:167] Patch embedding; optional target-only routing
         if self.mode in ("M2", "M3") and self.d_text < 1:
             raise ValueError(f"d_text must be >= 1 for mode={self.mode!r}, got {self.d_text}")
-        patch_channels = self.d_endo + self.d_text if self.mode == "M2" else self.d_endo
+        route_aux_endo = self.endo_target_only_to_exo and self.d_endo > 1
+        eff_endo_patch_channels = 1 if route_aux_endo else self.d_endo
+        aux_endo_channels = (self.d_endo - 1) if route_aux_endo else 0
+        patch_channels = (
+            eff_endo_patch_channels + self.d_text
+            if self.mode == "M2"
+            else eff_endo_patch_channels
+        )
         self.patch_proj = nn.Linear(patch_channels * self.patch_len, self.d_model)
         self.register_buffer(
             "pos_emb", _sinusoidal_pos_encoding(self.n_patches, self.d_model), persistent=False
@@ -2275,15 +2321,21 @@ class TimeXerQR(nn.Module):
 
         # [TimeXer.pdf | p. 4 | Eq. (3)] Exogenous embedding: Linear (L -> D) or TiDE + MASTER gate
         use_cross = self.mode in ("M1", "M2", "M3")
+        self.eff_d_exo = (self.d_exo + aux_endo_channels) if use_cross else self.d_exo
         if use_cross:
-            if self.d_exo < 1:
+            if self.eff_d_exo < 1 or self.d_exo < 0:
+                raise ValueError(
+                    f"Effective d_exo must be >= 1 for mode={self.mode}, got d_exo={self.d_exo}, "
+                    f"eff_d_exo={self.eff_d_exo}"
+                )
+            if not route_aux_endo and self.d_exo < 1:
                 raise ValueError(f"d_exo must be >= 1 for mode={self.mode}, got {self.d_exo}")
             if self.exo_embed_mode == "linear":
                 self.exo_embed: nn.Module | None = nn.Linear(self.seq_len, self.d_model)
             else:
                 self.exo_embed = _TiDEMarketExogenousEncoder(
                     seq_len=self.seq_len,
-                    d_exo=self.d_exo,
+                    d_exo=self.eff_d_exo,
                     d_model=self.d_model,
                     tide_rank=self.tide_rank,
                     dropout=dropout,
@@ -2335,6 +2387,7 @@ class TimeXerQR(nn.Module):
         )
 
         self.head: nn.Linear | None = None
+        self.direct_head: DirectIQFHead | DirectHTQFHead | None = None
         self.linear_har_proj: nn.Sequential | None = None
         self.htqf_head: HTQFResidualHead | None = None
         self.iqf_head: IQFResidualMoEHead | None = None
@@ -2441,6 +2494,23 @@ class TimeXerQR(nn.Module):
                 use_har_features=self.use_har_features,
                 lambda_lb=self.lambda_lb,
             )
+        elif self.head_type == "direct_iqf":
+            self.direct_head = DirectIQFHead(
+                d_in=self.d_repr,
+                horizon=self.horizon,
+                quantiles=self.quantiles,
+                hidden_dim=self.direct_head_hidden,
+                dropout=dropout,
+            )
+        elif self.head_type == "direct_htqf":
+            self.direct_head = DirectHTQFHead(
+                d_in=self.d_repr,
+                horizon=self.horizon,
+                quantiles=self.quantiles,
+                hidden_dim=self.direct_head_hidden,
+                dropout=dropout,
+                htqf_a=self.htqf_a,
+            )
 
         self.cs_block: SparseCrossSectionalBlock | None = (
             SparseCrossSectionalBlock(
@@ -2456,6 +2526,16 @@ class TimeXerQR(nn.Module):
             else None
         )
 
+        use_legacy_scale_head = (
+            self.use_horizon_scale_head
+            and self.head_type in ("linear", "multiscale_linear")
+            and self.scale_source == "gjr"
+        )
+        use_neural_scale_head = (
+            self.use_horizon_scale_head
+            and self.head_type in ("linear", "multiscale_linear", "direct_iqf", "direct_htqf")
+            and not use_legacy_scale_head
+        )
         self.horizon_scale_head: _HorizonScaleHead | None = (
             _HorizonScaleHead(
                 horizon=self.horizon,
@@ -2463,10 +2543,19 @@ class TimeXerQR(nn.Module):
                 max_log_scale=self.max_log_scale,
                 vix_exo_idx=self.vix_exo_idx,
             )
-            if (
-                self.use_horizon_scale_head
-                and self.head_type in ("linear", "multiscale_linear")
+            if use_legacy_scale_head
+            else None
+        )
+        self.neural_horizon_scale_head: NeuralHorizonScaleHead | None = (
+            NeuralHorizonScaleHead(
+                horizon=self.horizon,
+                hidden_dim=self.scale_head_hidden,
+                max_log_scale=self.max_log_scale,
+                vix_exo_idx=self.vix_exo_idx,
+                endo_ret_idx=self.endo_ret_idx,
+                scale_source=self.scale_source,
             )
+            if use_neural_scale_head
             else None
         )
         self.destat_proj: _DeStationaryRegimeProjector | None = (
@@ -2490,23 +2579,61 @@ class TimeXerQR(nn.Module):
         """Read-only alias for ``exo_embed`` without registering a duplicate submodule."""
         return self.exo_embed
 
+    def _split_endo_target_and_aux(
+        self,
+        x_endo: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Split ``x_endo [B, L, d_endo]`` into patched target slice and optional aux exo slice."""
+        if not self.endo_target_only_to_exo or self.d_endo <= 1:
+            return x_endo, None
+        r_idx = self.endo_ret_idx
+        target = x_endo[:, :, r_idx : r_idx + 1]
+        if r_idx == 0:
+            aux = x_endo[:, :, 1:]
+        elif r_idx == self.d_endo - 1:
+            aux = x_endo[:, :, :r_idx]
+        else:
+            aux = torch.cat([x_endo[:, :, :r_idx], x_endo[:, :, r_idx + 1 :]], dim=-1)
+        return target, aux
+
     def _encode_exogenous(
         self,
         bsz: int,
         x_exo: torch.Tensor | None,
         x_text: torch.Tensor | None = None,
+        *,
+        x_endo_aux: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         del x_text  # M3 text channels are routed through _encode_text and text_cross_attn.
         if self.mode == "M0":
             return None
 
-        if x_exo is None:
-            raise ValueError(f"x_exo is required when mode={self.mode!r}")
-        assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
-            f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
+        if x_endo_aux is not None:
+            if self.d_exo > 0:
+                if x_exo is None:
+                    raise ValueError(f"x_exo is required when mode={self.mode!r}")
+                assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
+                    f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
+                )
+                exo_in = torch.cat(
+                    [x_endo_aux, x_exo.to(device=x_endo_aux.device, dtype=x_endo_aux.dtype)],
+                    dim=-1,
+                )
+            else:
+                exo_in = x_endo_aux
+        else:
+            if x_exo is None:
+                raise ValueError(f"x_exo is required when mode={self.mode!r}")
+            assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
+                f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
+            )
+            exo_in = x_exo
+
+        assert exo_in.shape == (bsz, self.seq_len, self.eff_d_exo), (
+            f"Expected effective x_exo shape {(bsz, self.seq_len, self.eff_d_exo)}, "
+            f"got {tuple(exo_in.shape)}"
         )
         assert self.exo_embed is not None
-        exo_in = x_exo
         if self.use_exo_instance_norm:
             exo_stats = exo_in.float() if exo_in.dtype in (torch.float16, torch.bfloat16) else exo_in
             exo_mean = exo_stats.mean(dim=1, keepdim=True).detach().to(dtype=exo_in.dtype)
@@ -2514,9 +2641,9 @@ class TimeXerQR(nn.Module):
             exo_std = torch.sqrt(exo_var + 1e-5).detach().to(dtype=exo_in.dtype)
             exo_in = (exo_in - exo_mean) / exo_std
         if self.exo_embed_mode == "linear":
-            v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, d_exo, D]
+            v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, eff_d_exo, D]
         else:
-            v_num = self.exo_embed(exo_in)  # [B, d_exo + 3, D]
+            v_num = self.exo_embed(exo_in)  # [B, eff_d_exo + 3, D]
         return self.embed_dropout(v_num)
 
     def _encode_text(
@@ -2597,6 +2724,7 @@ class TimeXerQR(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode ``[B, L, d_endo]`` into ``(enc_tokens [B, N_p+1, D], g_last [B, D])``."""
         bsz = x_endo.size(0)
+        x_endo_patch, x_endo_aux = self._split_endo_target_and_aux(x_endo)
         if self.mode == "M2":
             if x_text is None:
                 raise ValueError("x_text is required when mode='M2'")
@@ -2604,10 +2732,10 @@ class TimeXerQR(nn.Module):
                 f"Expected x_text shape {(bsz, self.seq_len, self.d_text)}, got {tuple(x_text.shape)}"
             )
             patch_input = torch.cat(
-                [x_endo, x_text.to(device=x_endo.device, dtype=x_endo.dtype)], dim=-1
+                [x_endo_patch, x_text.to(device=x_endo.device, dtype=x_endo.dtype)], dim=-1
             )
         else:
-            patch_input = x_endo
+            patch_input = x_endo_patch
 
         patches = patch_input.unfold(
             dimension=1, size=self.patch_len, step=self.patch_stride
@@ -2628,7 +2756,7 @@ class TimeXerQR(nn.Module):
                 device=g.device, dtype=g.dtype
             )
 
-        v_exo = self._encode_exogenous(bsz, x_exo, x_text)
+        v_exo = self._encode_exogenous(bsz, x_exo, x_text, x_endo_aux=x_endo_aux)
         v_txt, text_has_news = self._encode_text(bsz, x_text)
         for layer in self.layers:
             patch_emb, g = layer(
@@ -2776,21 +2904,23 @@ class TimeXerQR(nn.Module):
                 f"Expected x_text shape {(bsz, self.seq_len, self.d_text)}, got {tuple(x_text.shape)}"
             )
 
-        v_exo = self._encode_exogenous(bsz, x_exo, x_text)
+        x_endo_patch_full, x_endo_aux = self._split_endo_target_and_aux(x_endo)
+        v_exo = self._encode_exogenous(bsz, x_exo, x_text, x_endo_aux=x_endo_aux)
         v_txt, text_has_news = self._encode_text(bsz, x_text)
 
         assert self.enc_pool_proj is not None and self.scale_emb is not None
         h_list: list[torch.Tensor] = []
         for m, s_len in enumerate(self.scale_lengths):
             x_m = x_endo[:, -s_len:, :]
+            x_m_patch = x_endo_patch_full[:, -s_len:, :]
             if self.mode == "M2":
                 assert x_text is not None
                 patch_input_m = torch.cat(
-                    [x_m, x_text[:, -s_len:, :].to(device=x_endo.device, dtype=x_endo.dtype)],
+                    [x_m_patch, x_text[:, -s_len:, :].to(device=x_endo.device, dtype=x_endo.dtype)],
                     dim=-1,
                 )
             else:
-                patch_input_m = x_m
+                patch_input_m = x_m_patch
 
             n_p_m = (s_len - self.patch_len) // self.patch_stride + 1
             patches_uf = patch_input_m.unfold(
@@ -3321,6 +3451,15 @@ class TimeXerQR(nn.Module):
                 regime_stats=resolved_regime,
             )
 
+        if self.head_type in ("direct_iqf", "direct_htqf"):
+            enc_tokens, g_last = self._encode_temporal_features(
+                x_endo, x_exo, x_text, regime_stats=resolved_regime
+            )
+            enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
+            flat_repr = enc_tokens.reshape(bsz, self.d_repr)
+            assert self.direct_head is not None
+            return self.direct_head(flat_repr, regime_stats=resolved_regime)
+
         assert self.head is not None
         if self.decoding_mode == "direct":
             enc_tokens, g_last = self._encode_temporal_features(
@@ -3563,31 +3702,185 @@ class TimeXerQR(nn.Module):
             panel_shape=panel_shape,
             is_tradable=is_tradable,
         )
+        return self.denormalize_standardized(
+            q_tilde,
+            x_endo=x_endo,
+            x_exo=x_exo,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=resolved_regime,
+            apply_eval_sort=True,
+        )
+
+    def encode_tokens(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        *,
+        revin_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode numerical lookback into ``[B, N_p + 1, d_model]`` patch+global tokens."""
+        assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
+        bsz, seq_len, d_endo = x_endo.shape
+        assert seq_len == self.seq_len and d_endo == self.d_endo, (
+            f"Expected x_endo [B, {self.seq_len}, {self.d_endo}], got {tuple(x_endo.shape)}"
+        )
+        resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+        enc_tokens, _ = self._encode_temporal_features(
+            x_endo, x_exo, None, regime_stats=resolved_regime
+        )
+        assert enc_tokens.shape == (bsz, self.n_patches + 1, self.d_token)
+        return enc_tokens
+
+    def pool_tokens_to_repr(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Flatten ``[B, N_p + 1, d_model]`` tokens to ``[B, (N_p + 1) * d_model]``."""
+        assert tokens.ndim == 3 and tokens.shape[1:] == (self.n_patches + 1, self.d_token), (
+            f"Expected tokens [B, {self.n_patches + 1}, {self.d_token}], got {tuple(tokens.shape)}"
+        )
+        return tokens.reshape(tokens.size(0), self.d_repr)
+
+    def encode_repr(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        *,
+        revin_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode numerical lookback into ``[B, (N_p + 1) * d_model]`` representation."""
+        tokens = self.encode_tokens(
+            x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
+        )
+        return self.pool_tokens_to_repr(tokens)
+
+    def project_repr_to_standardized_quantiles(
+        self,
+        h_repr: torch.Tensor,
+        *,
+        regime_stats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project ``h_repr [B, d_repr]`` to standardized quantiles ``q_tilde [B, H, Q]``."""
+        assert h_repr.ndim == 2 and h_repr.size(1) == self.d_repr, (
+            f"Expected h_repr [B, {self.d_repr}], got {tuple(h_repr.shape)}"
+        )
+        bsz = h_repr.size(0)
+        if self.direct_head is not None:
+            out = self.direct_head(h_repr, regime_stats=regime_stats)
+            assert out.shape == (bsz, self.horizon, self.n_quantiles)
+            return out
+        if self.head is not None and self.decoding_mode == "direct":
+            raw = self.head(h_repr).reshape(bsz, self.horizon, self.n_quantiles)
+            return (
+                _apply_softplus_monotonicity(raw)
+                if self.monotonicity_mode == "softplus"
+                else raw
+            )
+        raise RuntimeError(
+            f"project_repr_to_standardized_quantiles requires direct head_type in "
+            f"('linear', 'direct_iqf', 'direct_htqf'), got head_type={self.head_type!r}, "
+            f"decoding_mode={self.decoding_mode!r}"
+        )
+
+    def forward_standardized(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        *,
+        revin_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return unsorted standardized quantile predictions ``q_tilde [B, H, Q]``."""
+        if (
+            self.head_type in ("direct_iqf", "direct_htqf")
+            or (
+                self.head_type == "linear"
+                and self.decoding_mode == "direct"
+                and self.linear_har_proj is None
+                and self.mode in ("M0", "M1")
+            )
+        ):
+            resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+            h_repr = self.encode_repr(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=resolved_regime
+            )
+            return self.project_repr_to_standardized_quantiles(h_repr, regime_stats=resolved_regime)
+        return self._forward_raw(
+            x_endo,
+            x_exo=x_exo,
+            revin_sigma=revin_sigma,
+            regime_stats=regime_stats,
+        )
+
+    def denormalize_standardized(
+        self,
+        q_tilde: torch.Tensor,
+        *,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None = None,
+        revin_mu: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
+        gjr_cum_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+        apply_eval_sort: bool = True,
+    ) -> torch.Tensor:
+        """Denormalize standardized quantiles ``q_tilde [B, H, Q]`` into return units."""
+        if (revin_mu is None) != (revin_sigma is None):
+            raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
+        bsz = q_tilde.size(0)
+        assert q_tilde.shape == (bsz, self.horizon, self.n_quantiles), (
+            f"Expected q_tilde shape {(bsz, self.horizon, self.n_quantiles)}, "
+            f"got {tuple(q_tilde.shape)}"
+        )
 
         if revin_mu is not None and revin_sigma is not None:
-            # [Драфт_отчета_v6 | Sec 3.3] Diffusion denormalization: h*mu + base_scale*q_tilde
+            assert revin_mu.shape == (bsz,), (
+                f"Expected revin_mu shape ({bsz},), got {tuple(revin_mu.shape)}"
+            )
+            assert revin_sigma.shape == (bsz,), (
+                f"Expected revin_sigma shape ({bsz},), got {tuple(revin_sigma.shape)}"
+            )
             mu = revin_mu.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
-            sigma = revin_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
             h_steps = self._h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
-            if gjr_cum_sigma is not None:
-                base_scale = gjr_cum_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(
-                    -1
+            if self.neural_horizon_scale_head is not None:
+                scale_2d = self.neural_horizon_scale_head(
+                    x_endo=x_endo,
+                    x_exo=x_exo,
+                    revin_sigma=revin_sigma,
+                    gjr_cum_sigma=gjr_cum_sigma,
+                    regime_stats=regime_stats,
                 )
+                base_scale = scale_2d.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(-1)
             else:
-                sqrt_h = self._sqrt_h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
-                base_scale = sqrt_h * sigma
-            if self.horizon_scale_head is not None:
-                log_mult = self.horizon_scale_head(
-                    resolved_regime.to(device=q_tilde.device, dtype=q_tilde.dtype),
-                    x_exo,
-                )
-                base_scale = base_scale * torch.exp(log_mult)
+                sigma = revin_sigma.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
+                if self.scale_source == "gjr" and gjr_cum_sigma is not None:
+                    assert gjr_cum_sigma.shape == (bsz, self.horizon), (
+                        f"Expected gjr_cum_sigma shape {(bsz, self.horizon)}, "
+                        f"got {tuple(gjr_cum_sigma.shape)}"
+                    )
+                    base_scale = gjr_cum_sigma.to(
+                        device=q_tilde.device, dtype=q_tilde.dtype
+                    ).unsqueeze(-1)
+                else:
+                    sqrt_h = self._sqrt_h_steps.to(device=q_tilde.device, dtype=q_tilde.dtype)
+                    base_scale = sqrt_h * sigma
+                if self.horizon_scale_head is not None:
+                    resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+                    log_mult = self.horizon_scale_head(
+                        resolved_regime.to(device=q_tilde.device, dtype=q_tilde.dtype),
+                        x_exo,
+                    )
+                    base_scale = base_scale * torch.exp(log_mult)
             q_hat = h_steps * mu + base_scale * q_tilde  # [B, H, Q]
         else:
             q_hat = q_tilde
 
-        # Post-hoc monotonicity strictly in eval() so lambda_cross keeps gradients in train()
-        if not self.training:
+        if (
+            apply_eval_sort
+            and not self.training
+            and self.head_type not in ("direct_iqf", "direct_htqf")
+        ):
             if self.monotonicity_mode == "chernozhukov":
                 q_hat = torch.sort(q_hat, dim=-1).values
             elif self.monotonicity_mode == "pava":
