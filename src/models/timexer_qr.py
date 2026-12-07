@@ -2,17 +2,20 @@
 
 Grounded in:
 - [models/TSmodels/TimeXer.pdf | page 4-6 | Eq. (2)-(8) & Fig. 2]
+- [models/TSmodels/TimeMixer.pdf | pp. 3, 5 | Eq. (6)]
 - [models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | page 3, 5, 19, 21 | Eq. (2.1)-(2.2)]
 - [models/nonstationarity/NonStationary_Transformers_Liu_2022.pdf | p. 4-5 | Sec. 3.2, Eqs. (5)-(6)]
 - [models/nonstationarity/GAS_Norm_Urettini_2024.pdf | p. 4-5 | Eqs. (3)-(4)]
 - [models/nonstationarity/Dish_TS_Fan_2023.pdf | p. 4 | Eqs. (5)-(6)]
 - [models/probabilistic_finance/Yan_2018_Parsimonious_Quantile_Tail_Dynamics.pdf | p. 4-5 | Fig. 1, Eqs. (6)-(9)]
+- [models/probabilistic_finance/Zhao_2024_GARCH_NN_Volatility.pdf | pp. 2, 4, 6]
 - [models/probabilistic_finance/Garcia_2026_Low_SNR_Transformers_Benchmarking.pdf | p. 4-5, 7 | Sec. 2.5, 4.2]
 - [models/architecture_audit/Liu_Luger_2026_Quantile_Scale_Dynamics_VaR_ES.pdf | p. 8, 10 | Eqs. (7)-(13)]
 - [models/architecture_audit/Park_Gasthaus_2022_IQF_NonCrossing_Quantile_Functions.pdf | p. 4 | Eq. (4)]
 - [models/architecture_audit/Ye_2026_RG_ResMoE_Cross_Sectional_Volatility.pdf | p. 3-6 | Eqs. (3)-(7), Table 4]
 - [models/architecture_audit/Das_2023_TiDE_Time_Series_Dense_Encoder.pdf | p. 4-5 | Eq. (3)]
 - [models/architecture_audit/Li_2024_MASTER_Market_Guided_Stock_Transformer.pdf | p. 3-4]
+- [models/algo_traiding/FinTSB_2025.pdf | p. 7]
 - [models/TSmodels/SOTA/Moirai_2024.pdf | p. 4 | Sec. 3.1.2]
 - [models/TSmodels/SOTA/iTransformer_2024.pdf | p. 3-6]
 - [Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3, 5.2]
@@ -1163,6 +1166,510 @@ class LowRankResidualMoEHead(nn.Module):
         return q_work.to(dtype=feat_dtype)
 
 
+class _MultiScaleRegimeRouter(nn.Module):
+    """Regime-conditioned scale router over ``M`` nested lookback summaries ``h_scales [B, M, D]``.
+
+    Grounded in:
+    - [models/TSmodels/TimeMixer.pdf | pp. 3, 5 | Eq. (6)]
+    - [models/architecture_audit/Ye_2026_RG_ResMoE_Cross_Sectional_Volatility.pdf | pp. 3-4 | Eqs. (3)-(6)]
+    """
+
+    def __init__(
+        self,
+        *,
+        n_scales: int,
+        d_model: int,
+        router_hidden: int = 32,
+        d_regime: int = 4,
+        d_har: int = 16,
+        use_har_features: bool = False,
+    ) -> None:
+        super().__init__()
+        if int(n_scales) < 2:
+            raise ValueError(f"n_scales must be >= 2, got {n_scales}")
+        if int(d_model) < 1 or int(router_hidden) < 1 or int(d_regime) < 1:
+            raise ValueError("d_model, router_hidden, and d_regime must be >= 1")
+        if int(d_har) < 0 or (bool(use_har_features) and int(d_har) < 1):
+            raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
+
+        self.n_scales = int(n_scales)
+        self.d_model = int(d_model)
+        self.router_hidden = int(router_hidden)
+        self.d_regime = int(d_regime)
+        self.d_har = int(d_har)
+        self.use_har_features = bool(use_har_features)
+
+        self.router_norms_h = nn.ModuleList(
+            [nn.LayerNorm(self.d_model) for _ in range(self.n_scales)]
+        )
+        self.router_projs_h = nn.ModuleList(
+            [nn.Linear(self.d_model, self.router_hidden) for _ in range(self.n_scales)]
+        )
+        self.router_scale_reg = nn.Parameter(torch.ones(self.d_regime))
+        self.router_proj_reg = nn.Linear(self.d_regime, self.router_hidden, bias=False)
+        if self.use_har_features:
+            self.router_scale_har: nn.Parameter | None = nn.Parameter(torch.ones(self.d_har))
+            self.router_proj_har: nn.Linear | None = nn.Linear(
+                self.d_har, self.router_hidden, bias=False
+            )
+        else:
+            self.router_scale_har = None
+            self.router_proj_har = None
+        self.router_out = nn.Linear(self.router_hidden, self.n_scales)
+
+    def forward(
+        self,
+        h_scales: torch.Tensor,
+        *,
+        regime_stats: torch.Tensor,
+        har_features: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute soft scale mixture weights ``pi [B, M]`` in ``work_dtype``."""
+        if h_scales.ndim != 3 or h_scales.shape[1:] != (self.n_scales, self.d_model):
+            raise ValueError(
+                f"Expected h_scales shape [B, {self.n_scales}, {self.d_model}], "
+                f"got {tuple(h_scales.shape)}"
+            )
+        bsz = h_scales.size(0)
+        device = h_scales.device
+        feat_dtype = h_scales.dtype
+        work_dtype = torch.float64 if feat_dtype == torch.float64 else torch.float32
+
+        if regime_stats.shape != (bsz, self.d_regime):
+            raise ValueError(
+                f"Expected regime_stats shape {(bsz, self.d_regime)}, "
+                f"got {tuple(regime_stats.shape)}"
+            )
+        reg = regime_stats.to(device=device, dtype=feat_dtype)
+        reg_centered = reg.clone()
+        reg_centered[:, 0] = reg_centered[:, 0] + 4.0
+        reg_scaled = reg_centered.clamp(-25.0, 25.0) * self.router_scale_reg.to(
+            device=device, dtype=feat_dtype
+        )
+
+        router_sum = self.router_proj_reg(reg_scaled)
+        for m, (norm_m, proj_m) in enumerate(
+            zip(self.router_norms_h, self.router_projs_h, strict=True)
+        ):
+            router_sum = router_sum + proj_m(norm_m(h_scales[:, m, :]))
+
+        if self.use_har_features:
+            assert self.router_scale_har is not None and self.router_proj_har is not None
+            if har_features is None:
+                har = torch.zeros((bsz, self.d_har), device=device, dtype=feat_dtype)
+            else:
+                if har_features.shape != (bsz, self.d_har):
+                    raise ValueError(
+                        f"Expected har_features shape {(bsz, self.d_har)}, "
+                        f"got {tuple(har_features.shape)}"
+                    )
+                har = har_features.to(device=device, dtype=feat_dtype)
+            har_scaled = har.clamp(-25.0, 25.0) * self.router_scale_har.to(
+                device=device, dtype=feat_dtype
+            )
+            router_sum = router_sum + self.router_proj_har(har_scaled)
+
+        router_hid = F.gelu(router_sum)
+        return F.softmax(self.router_out(router_hid).to(dtype=work_dtype), dim=-1)
+
+
+class MultiScaleLowRankMoEHead(nn.Module):
+    """Scale-specialized low-rank body/tail IQF residual MoE head over nested lookback scales.
+
+    Grounded in:
+    - [models/TSmodels/TimeMixer.pdf | pp. 3, 5 | Eq. (6)]
+    - [models/architecture_audit/Ye_2026_RG_ResMoE_Cross_Sectional_Volatility.pdf | pp. 3-4 | Eqs. (3)-(6)]
+    - [models/architecture_audit/Liu_Luger_2026_Quantile_Scale_Dynamics_VaR_ES.pdf | pp. 8, 10 | Eqs. (7)-(13)]
+    - [models/architecture_audit/Park_Gasthaus_2022_IQF_NonCrossing_Quantile_Functions.pdf | p. 4 | Eq. (4)]
+    """
+
+    _default_z_q: torch.Tensor
+    _horizon_basis: torch.Tensor
+    _left_inc_mask: torch.Tensor
+    _right_inc_mask: torch.Tensor
+
+    def __init__(
+        self,
+        d_model: int,
+        horizon: int,
+        quantiles: Sequence[float],
+        scale_lengths: Sequence[int] = (20, 60, 120),
+        hidden_dim: int = 32,
+        router_hidden: int = 32,
+        d_har: int = 16,
+        d_regime: int = 4,
+        use_har_features: bool = False,
+        lowrank_modes: int = 3,
+        init_std: float = 1e-3,
+        max_delta_med: float = 0.5,
+        max_log_inc: float = 0.6,
+        alpha_res: float = 0.25,
+        beta_smooth: float = 0.05,
+        lambda_lb: float = 0.01,
+        tail_tau_low: float = 0.05,
+        tail_tau_high: float = 0.95,
+    ) -> None:
+        super().__init__()
+        taus = [float(q) for q in quantiles]
+        if not taus or any(not (0.0 < q < 1.0) for q in taus):
+            raise ValueError(f"quantiles must be non-empty in (0, 1), got {quantiles!r}")
+        if any(taus[i] >= taus[i + 1] for i in range(len(taus) - 1)):
+            raise ValueError(f"quantiles must be strictly increasing, got {quantiles!r}")
+        scales = tuple(int(s) for s in scale_lengths)
+        if len(scales) < 2:
+            raise ValueError(f"scale_lengths must have len >= 2, got {scales!r}")
+        if (
+            int(d_model) < 1
+            or int(horizon) < 1
+            or int(hidden_dim) < 1
+            or int(router_hidden) < 1
+            or int(d_regime) < 1
+            or int(lowrank_modes) < 1
+        ):
+            raise ValueError(
+                "d_model, horizon, hidden_dim, router_hidden, d_regime, and lowrank_modes must be >= 1"
+            )
+        if int(d_har) < 0 or (bool(use_har_features) and int(d_har) < 1):
+            raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
+        for name, val in (
+            ("init_std", init_std),
+            ("max_delta_med", max_delta_med),
+            ("max_log_inc", max_log_inc),
+            ("alpha_res", alpha_res),
+            ("beta_smooth", beta_smooth),
+            ("lambda_lb", lambda_lb),
+        ):
+            if not math.isfinite(float(val)) or float(val) < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
+        if not (0.0 < float(tail_tau_low) < float(tail_tau_high) < 1.0):
+            raise ValueError(
+                f"Expected 0 < tail_tau_low < tail_tau_high < 1, got {(tail_tau_low, tail_tau_high)}"
+            )
+
+        self.d_model = int(d_model)
+        self.horizon = int(horizon)
+        self.quantiles = tuple(taus)
+        self.n_quantiles = len(self.quantiles)
+        self.scale_lengths = scales
+        self.n_scales = len(self.scale_lengths)
+        self.n_experts = self.n_scales
+        self.hidden_dim = int(hidden_dim)
+        self.router_hidden = int(router_hidden)
+        self.d_har = int(d_har)
+        self.d_regime = int(d_regime)
+        self.use_har_features = bool(use_har_features)
+        self.lowrank_modes = int(lowrank_modes)
+        self.n_basis = min(self.lowrank_modes, self.horizon)
+        self.init_std = float(init_std)
+        self.max_delta_med = float(max_delta_med)
+        self.max_log_inc = float(max_log_inc)
+        self.alpha_res = float(alpha_res)
+        self.beta_smooth = float(beta_smooth)
+        self.lambda_lb = float(lambda_lb)
+        self.tail_tau_low = float(tail_tau_low)
+        self.tail_tau_high = float(tail_tau_high)
+        self.median_idx = min(
+            range(self.n_quantiles), key=lambda idx: abs(self.quantiles[idx] - 0.5)
+        )
+
+        z_vals = scipy.stats.norm.ppf(taus)
+        self.register_buffer(
+            "_default_z_q",
+            torch.tensor(z_vals.tolist(), dtype=torch.float32).view(1, -1),
+            persistent=False,
+        )
+
+        h_idx = torch.arange(self.horizon, dtype=torch.float32)
+        denom_h = float(max(self.horizon - 1, 1))
+        basis_cols: list[torch.Tensor] = [torch.ones(self.horizon, dtype=torch.float32)]
+        if self.n_basis >= 2:
+            basis_cols.append(h_idx / denom_h - 0.5)
+        if self.n_basis >= 3:
+            basis_cols.append(torch.exp(-h_idx / 2.5))
+        for col_idx in range(3, self.n_basis):
+            basis_cols.append(torch.cos(float(col_idx - 1) * math.pi * h_idx / denom_h))
+        horizon_basis = torch.stack(basis_cols[: self.n_basis], dim=-1)  # [H, n_basis]
+        assert horizon_basis.shape == (self.horizon, self.n_basis)
+        self.register_buffer("_horizon_basis", horizon_basis, persistent=False)
+
+        tau_t = torch.tensor(taus, dtype=torch.float32)
+        if self.n_quantiles > 1:
+            left_mask = (tau_t[1:] <= (self.tail_tau_low + 1e-9)).to(dtype=torch.float32).view(1, 1, -1)
+            right_mask = (tau_t[:-1] >= (self.tail_tau_high - 1e-9)).to(dtype=torch.float32).view(1, 1, -1)
+        else:
+            left_mask = torch.zeros((1, 1, 0), dtype=torch.float32)
+            right_mask = torch.zeros((1, 1, 0), dtype=torch.float32)
+        self.register_buffer("_left_inc_mask", left_mask, persistent=False)
+        self.register_buffer("_right_inc_mask", right_mask, persistent=False)
+
+        out_dim = self.n_basis * 4
+        self.expert_norms = nn.ModuleList(
+            [nn.LayerNorm(self.d_model) for _ in range(self.n_scales)]
+        )
+        self.experts = nn.ModuleList(
+            [
+                _LowRankExpert(
+                    self.d_model,
+                    self.hidden_dim,
+                    out_dim,
+                    init_std=self.init_std,
+                )
+                for _ in range(self.n_scales)
+            ]
+        )
+        self.router = _MultiScaleRegimeRouter(
+            n_scales=self.n_scales,
+            d_model=self.d_model,
+            router_hidden=self.router_hidden,
+            d_regime=self.d_regime,
+            d_har=self.d_har,
+            use_har_features=self.use_har_features,
+        )
+
+        self._last_r_eff: torch.Tensor | None = None
+        self._last_pi: torch.Tensor | None = None
+        self._last_panel_shape: tuple[int, int] | None = None
+
+    def clear_aux_cache(self) -> None:
+        """Clear cached scale-routing weights and low-rank residuals from the last forward pass."""
+        self._last_r_eff = None
+        self._last_pi = None
+        self._last_panel_shape = None
+
+    def forward(
+        self,
+        h_scales: torch.Tensor,
+        *,
+        anchor_mu: torch.Tensor,
+        anchor_sigma: torch.Tensor,
+        regime_stats: torch.Tensor,
+        har_features: torch.Tensor | None = None,
+        anchor_z_q: torch.Tensor | None = None,
+        panel_shape: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """Predict strictly non-crossing quantiles ``[B, H, Q]`` from scale summaries ``[B, M, D]``."""
+        if h_scales.ndim != 3 or h_scales.shape[1:] != (self.n_scales, self.d_model):
+            raise ValueError(
+                f"Expected h_scales shape [B, {self.n_scales}, {self.d_model}], "
+                f"got {tuple(h_scales.shape)}"
+            )
+        bsz = h_scales.size(0)
+        device = h_scales.device
+        feat_dtype = h_scales.dtype
+        work_dtype = torch.float64 if feat_dtype == torch.float64 else torch.float32
+
+        # 1. Scale-specialized stationary low-rank experts: expert m sees ONLY h_scales[:, m, :]
+        coeff_list: list[torch.Tensor] = []
+        for m, (norm_m, exp_m) in enumerate(
+            zip(self.expert_norms, self.experts, strict=True)
+        ):
+            c_m = exp_m(norm_m(h_scales[:, m, :])).view(bsz, self.n_basis, 4)
+            coeff_list.append(c_m)
+        expert_coeffs = torch.stack(coeff_list, dim=1)  # [B, M, n_basis, 4]
+        basis = self._horizon_basis.to(device=device, dtype=work_dtype)  # [H, n_basis]
+        expert_modes = torch.einsum(
+            "hr,bmrc->bmhc", basis, expert_coeffs.to(dtype=work_dtype)
+        )  # [B, M, H, 4]
+
+        # 2. Regime-conditioned scale router
+        pi = self.router(
+            h_scales,
+            regime_stats=regime_stats,
+            har_features=har_features,
+        )  # [B, M]
+        r_eff = torch.einsum("bm,bmhc->bhc", pi, expert_modes)  # [B, H, 4]
+        assert r_eff.shape == (bsz, self.horizon, 4)
+
+        if torch.is_grad_enabled():
+            self._last_r_eff = r_eff
+            self._last_pi = pi
+        else:
+            self._last_r_eff = r_eff.detach()
+            self._last_pi = pi.detach()
+        self._last_panel_shape = panel_shape
+
+        # 3. Decoupled body vs tail non-crossing IQF reconstruction around Skew-t anchor
+        a_mu = _normalize_anchor(
+            anchor_mu, bsz, self.horizon, "anchor_mu", device=device, dtype=work_dtype
+        )
+        if a_mu.size(1) == 1 and self.horizon > 1:
+            a_mu = a_mu.expand(bsz, self.horizon)
+        a_sig = _normalize_anchor(
+            anchor_sigma, bsz, self.horizon, "anchor_sigma", device=device, dtype=work_dtype
+        )
+        if a_sig.size(1) == 1 and self.horizon > 1:
+            a_sig = a_sig.expand(bsz, self.horizon)
+
+        if anchor_z_q is None:
+            a_zq = self._default_z_q.to(device=device, dtype=work_dtype).unsqueeze(1)  # [1, 1, Q]
+        else:
+            a_zq = _normalize_z_q(
+                anchor_z_q,
+                bsz,
+                self.horizon,
+                self.n_quantiles,
+                "anchor_z_q",
+                device=device,
+                dtype=work_dtype,
+            )
+
+        sig_safe = a_sig.clamp_min(1e-6).unsqueeze(-1)  # [B, H, 1]
+        q_anchor = a_mu.unsqueeze(-1) + sig_safe * a_zq  # [B, H, Q]
+        if self.n_quantiles > 1 and bool((q_anchor[..., 1:] < q_anchor[..., :-1]).any()):
+            q_anchor = torch.sort(q_anchor, dim=-1).values
+
+        m_idx = self.median_idx
+        d_med = r_eff[..., 0:1]  # [B, H, 1]
+        d_body = r_eff[..., 1:2]  # [B, H, 1]
+        d_left = r_eff[..., 2:3]  # [B, H, 1]
+        d_right = r_eff[..., 3:4]  # [B, H, 1]
+
+        q_med = (
+            q_anchor[..., m_idx : m_idx + 1]
+            + self.max_delta_med * torch.tanh(d_med) * sig_safe
+        )  # [B, H, 1]
+
+        if self.n_quantiles == 1:
+            q_work = q_med
+        else:
+            dq_anc = (q_anchor[..., 1:] - q_anchor[..., :-1]).clamp_min(1e-7)  # [B, H, Q - 1]
+            left_m = self._left_inc_mask.to(device=device, dtype=work_dtype)
+            right_m = self._right_inc_mask.to(device=device, dtype=work_dtype)
+            log_inc_raw = d_body + d_left * left_m + d_right * right_m  # [B, H, Q - 1]
+            dq = dq_anc * torch.exp(
+                self.max_log_inc * torch.tanh(log_inc_raw)
+            )  # [B, H, Q - 1]
+            parts: list[torch.Tensor] = []
+            if m_idx > 0:
+                left_cum = torch.flip(
+                    torch.cumsum(torch.flip(dq[..., :m_idx], dims=[-1]), dim=-1),
+                    dims=[-1],
+                )
+                parts.append(q_med - left_cum)
+            parts.append(q_med)
+            if m_idx < self.n_quantiles - 1:
+                right_cum = torch.cumsum(dq[..., m_idx:], dim=-1)
+                parts.append(q_med + right_cum)
+            q_work = torch.cat(parts, dim=-1)  # [B, H, Q]
+
+        assert q_work.shape == (bsz, self.horizon, self.n_quantiles)
+        return q_work.to(dtype=feat_dtype)
+
+
+class MultiScaleDirectLinearHead(nn.Module):
+    """Multi-scale direct linear quantile head mixing per-scale standardized quantiles via ``_MultiScaleRegimeRouter``."""
+
+    def __init__(
+        self,
+        d_model: int,
+        horizon: int,
+        n_quantiles: int,
+        scale_lengths: Sequence[int] = (20, 60, 120),
+        router_hidden: int = 32,
+        d_har: int = 16,
+        d_regime: int = 4,
+        use_har_features: bool = False,
+        lambda_lb: float = 0.01,
+    ) -> None:
+        super().__init__()
+        scales = tuple(int(s) for s in scale_lengths)
+        if len(scales) < 2:
+            raise ValueError(f"scale_lengths must have len >= 2, got {scales!r}")
+        if (
+            int(d_model) < 1
+            or int(horizon) < 1
+            or int(n_quantiles) < 1
+            or int(router_hidden) < 1
+            or int(d_regime) < 1
+        ):
+            raise ValueError(
+                "d_model, horizon, n_quantiles, router_hidden, and d_regime must be >= 1"
+            )
+        if int(d_har) < 0 or (bool(use_har_features) and int(d_har) < 1):
+            raise ValueError(f"Invalid d_har={d_har} with use_har_features={use_har_features}")
+        if not math.isfinite(float(lambda_lb)) or float(lambda_lb) < 0.0:
+            raise ValueError(f"lambda_lb must be finite and >= 0.0, got {lambda_lb}")
+
+        self.d_model = int(d_model)
+        self.horizon = int(horizon)
+        self.n_quantiles = int(n_quantiles)
+        self.scale_lengths = scales
+        self.n_scales = len(self.scale_lengths)
+        self.n_experts = self.n_scales
+        self.router_hidden = int(router_hidden)
+        self.d_har = int(d_har)
+        self.d_regime = int(d_regime)
+        self.use_har_features = bool(use_har_features)
+        self.lambda_lb = float(lambda_lb)
+
+        self.scale_norms = nn.ModuleList(
+            [nn.LayerNorm(self.d_model) for _ in range(self.n_scales)]
+        )
+        self.scale_heads = nn.ModuleList(
+            [
+                nn.Linear(self.d_model, self.horizon * self.n_quantiles)
+                for _ in range(self.n_scales)
+            ]
+        )
+        self.router = _MultiScaleRegimeRouter(
+            n_scales=self.n_scales,
+            d_model=self.d_model,
+            router_hidden=self.router_hidden,
+            d_regime=self.d_regime,
+            d_har=self.d_har,
+            use_har_features=self.use_har_features,
+        )
+
+        self._last_pi: torch.Tensor | None = None
+        self._last_panel_shape: tuple[int, int] | None = None
+
+    def clear_aux_cache(self) -> None:
+        """Clear cached scale-routing weights from the last forward pass."""
+        self._last_pi = None
+        self._last_panel_shape = None
+
+    def forward(
+        self,
+        h_scales: torch.Tensor,
+        *,
+        regime_stats: torch.Tensor,
+        har_features: torch.Tensor | None = None,
+        panel_shape: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """Mix per-scale standardized quantile predictions ``q_tilde [B, H, Q]``."""
+        if h_scales.ndim != 3 or h_scales.shape[1:] != (self.n_scales, self.d_model):
+            raise ValueError(
+                f"Expected h_scales shape [B, {self.n_scales}, {self.d_model}], "
+                f"got {tuple(h_scales.shape)}"
+            )
+        bsz = h_scales.size(0)
+        feat_dtype = h_scales.dtype
+        work_dtype = torch.float64 if feat_dtype == torch.float64 else torch.float32
+
+        q_list: list[torch.Tensor] = []
+        for m, (norm_m, head_m) in enumerate(
+            zip(self.scale_norms, self.scale_heads, strict=True)
+        ):
+            q_m = head_m(norm_m(h_scales[:, m, :])).view(bsz, self.horizon, self.n_quantiles)
+            q_list.append(q_m)
+        q_tilde_stack = torch.stack(q_list, dim=1).to(dtype=work_dtype)  # [B, M, H, Q]
+
+        pi = self.router(
+            h_scales,
+            regime_stats=regime_stats,
+            har_features=har_features,
+        )  # [B, M]
+        if torch.is_grad_enabled():
+            self._last_pi = pi
+        else:
+            self._last_pi = pi.detach()
+        self._last_panel_shape = panel_shape
+
+        q_tilde = torch.einsum("bm,bmhq->bhq", pi, q_tilde_stack)  # [B, H, Q]
+        assert q_tilde.shape == (bsz, self.horizon, self.n_quantiles)
+        return q_tilde.to(dtype=feat_dtype)
+
+
 class HTQFResidualHead(nn.Module):
     """Monotonic HTQF residual quantile head anchored at GJR/empirical parameters.
 
@@ -1515,7 +2022,14 @@ class TimeXerQR(nn.Module):
         use_destat_conditioning: bool = False,
         destat_hidden: int = 32,
         rollout_step_clip: float = 6.0,
-        head_type: Literal["linear", "htqf_residual", "iqf_resmoe", "lowrank_resmoe"] = "linear",
+        head_type: Literal[
+            "linear",
+            "htqf_residual",
+            "iqf_resmoe",
+            "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
+            "multiscale_linear",
+        ] = "linear",
         htqf_a: float = 4.0,
         htqf_hidden: int = 32,
         htqf_max_delta_mu: float = 0.5,
@@ -1543,6 +2057,7 @@ class TimeXerQR(nn.Module):
         lowrank_modes: int = 3,
         lowrank_init_std: float = 1e-3,
         beta_smooth: float = 0.05,
+        scale_lengths: Sequence[int] = (20, 60, 120),
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -1556,13 +2071,27 @@ class TimeXerQR(nn.Module):
             raise ValueError(
                 f"Unsupported decoding_mode {decoding_mode!r}; expected 'direct' or 'recursive'"
             )
-        if head_type not in ("linear", "htqf_residual", "iqf_resmoe", "lowrank_resmoe"):
+        if head_type not in (
+            "linear",
+            "htqf_residual",
+            "iqf_resmoe",
+            "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
+            "multiscale_linear",
+        ):
             raise ValueError(
-                f"Unsupported head_type {head_type!r}; "
-                "expected 'linear', 'htqf_residual', 'iqf_resmoe', or 'lowrank_resmoe'"
+                f"Unsupported head_type {head_type!r}; expected 'linear', 'htqf_residual', "
+                "'iqf_resmoe', 'lowrank_resmoe', 'multiscale_lowrank_resmoe', or 'multiscale_linear'"
             )
         if (
-            head_type in ("htqf_residual", "iqf_resmoe", "lowrank_resmoe")
+            head_type
+            in (
+                "htqf_residual",
+                "iqf_resmoe",
+                "lowrank_resmoe",
+                "multiscale_lowrank_resmoe",
+                "multiscale_linear",
+            )
             and decoding_mode != "direct"
         ):
             raise ValueError(f"head_type={head_type!r} requires decoding_mode='direct'")
@@ -1580,6 +2109,31 @@ class TimeXerQR(nn.Module):
                 f"(seq_len - patch_len) must be divisible by patch_stride so unfold drops no recent bars; "
                 f"got seq_len={seq_len}, patch_len={patch_len}, patch_stride={patch_stride}"
             )
+        parsed_scales = tuple(int(s) for s in scale_lengths)
+        is_multiscale = head_type in ("multiscale_lowrank_resmoe", "multiscale_linear")
+        if is_multiscale:
+            if len(parsed_scales) < 2:
+                raise ValueError(
+                    f"scale_lengths must have len >= 2 for head_type={head_type!r}, got {parsed_scales!r}"
+                )
+            if any(
+                parsed_scales[idx] >= parsed_scales[idx + 1]
+                for idx in range(len(parsed_scales) - 1)
+            ):
+                raise ValueError(
+                    f"scale_lengths must be strictly increasing, got {parsed_scales!r}"
+                )
+            for s_len in parsed_scales:
+                if s_len < int(patch_len) or s_len > int(seq_len):
+                    raise ValueError(
+                        f"Each scale length L_m must satisfy patch_len ({patch_len}) <= L_m <= seq_len ({seq_len}); "
+                        f"got L_m={s_len} in scale_lengths={parsed_scales!r}"
+                    )
+                if (s_len - int(patch_len)) % int(patch_stride) != 0:
+                    raise ValueError(
+                        f"(L_m - patch_len) must be divisible by patch_stride ({patch_stride}); "
+                        f"got L_m={s_len}, patch_len={patch_len} in scale_lengths={parsed_scales!r}"
+                    )
         if horizon < 1 or d_endo < 1 or d_model < 1 or e_layers < 1 or d_ff < 1:
             raise ValueError("horizon, d_endo, d_model, e_layers, and d_ff must be >= 1")
         if d_model % n_heads != 0:
@@ -1608,7 +2162,9 @@ class TimeXerQR(nn.Module):
             if not math.isfinite(float(val)) or float(val) < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
         resolved_use_har = (
-            (head_type != "linear") if use_har_features is None else bool(use_har_features)
+            (head_type not in ("linear", "multiscale_linear"))
+            if use_har_features is None
+            else bool(use_har_features)
         )
         if int(d_har) < 0 or (resolved_use_har and int(d_har) < 1):
             raise ValueError(f"Invalid d_har={d_har} with use_har_features={resolved_use_har}")
@@ -1632,7 +2188,7 @@ class TimeXerQR(nn.Module):
                 "n_experts, iqf_hidden, router_hidden, and lowrank_modes must be >= 1"
             )
         resolved_alpha_res = (
-            (0.25 if head_type == "lowrank_resmoe" else 0.01)
+            (0.25 if head_type in ("lowrank_resmoe", "multiscale_lowrank_resmoe") else 0.01)
             if alpha_res is None
             else float(alpha_res)
         )
@@ -1695,6 +2251,7 @@ class TimeXerQR(nn.Module):
         self.beta_smooth = float(beta_smooth)
         self.patch_len = int(patch_len)
         self.patch_stride = int(patch_stride)
+        self.scale_lengths: tuple[int, ...] = parsed_scales
         self.d_model = int(d_model)
         self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 1
         self.quantiles = tuple(float(q) for q in quantiles)
@@ -1765,38 +2322,46 @@ class TimeXerQR(nn.Module):
         )
         self.final_norm = nn.LayerNorm(self.d_model)
 
-        # [TimeXer.pdf | p. 6 | Eq. (8)] Pooled [P_last, P_mean, G_last] summary for residual MoE heads
+        # [TimeXer.pdf | p. 6 | Eq. (8)] Pooled [P_last, P_mean, G_last] summary for residual & multiscale heads
         self.enc_pool_proj: nn.Linear | None = (
             nn.Linear(3 * self.d_model, self.d_model)
-            if self.head_type in ("iqf_resmoe", "lowrank_resmoe")
+            if (self.head_type in ("iqf_resmoe", "lowrank_resmoe") or is_multiscale)
+            else None
+        )
+        self.scale_emb: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(len(self.scale_lengths), self.d_model))
+            if is_multiscale
             else None
         )
 
+        self.head: nn.Linear | None = None
+        self.linear_har_proj: nn.Sequential | None = None
+        self.htqf_head: HTQFResidualHead | None = None
+        self.iqf_head: IQFResidualMoEHead | None = None
+        self.lowrank_head: LowRankResidualMoEHead | None = None
+        self.multiscale_lowrank_head: MultiScaleLowRankMoEHead | None = None
+        self.multiscale_linear_head: MultiScaleDirectLinearHead | None = None
+
+        if self.head_type in ("linear", "multiscale_linear") and self.use_har_features:
+            head_horizon = self.horizon if self.decoding_mode == "direct" else 1
+            har_proj = nn.Sequential(
+                nn.Linear(self.d_har, 32, bias=False),
+                nn.GELU(),
+                nn.Linear(32, head_horizon * self.n_quantiles, bias=False),
+            )
+            last_linear = har_proj[-1]
+            assert isinstance(last_linear, nn.Linear)
+            nn.init.normal_(last_linear.weight, mean=0.0, std=1e-3)
+            self.linear_har_proj = har_proj
+
         # [TimeXer.pdf | p. 6 | Eq. (8)] Direct [H * Q] or 1-step recursive [1 * Q] linear quantile head,
-        # compact monotonic HTQF residual head, IQF RG-ResMoE head, or Low-Rank RG-ResMoE head.
+        # compact monotonic HTQF residual head, IQF RG-ResMoE head, Low-Rank RG-ResMoE head, or Multi-Scale heads.
         if self.head_type == "linear":
             head_horizon = self.horizon if self.decoding_mode == "direct" else 1
-            self.head: nn.Linear | None = nn.Linear(
+            self.head = nn.Linear(
                 (self.n_patches + 1) * self.d_model, head_horizon * self.n_quantiles
             )
-            if self.use_har_features:
-                har_proj = nn.Sequential(
-                    nn.Linear(self.d_har, 32, bias=False),
-                    nn.GELU(),
-                    nn.Linear(32, head_horizon * self.n_quantiles, bias=False),
-                )
-                last_linear = har_proj[-1]
-                assert isinstance(last_linear, nn.Linear)
-                nn.init.normal_(last_linear.weight, mean=0.0, std=1e-3)
-                self.linear_har_proj: nn.Sequential | None = har_proj
-            else:
-                self.linear_har_proj = None
-            self.htqf_head: HTQFResidualHead | None = None
-            self.iqf_head: IQFResidualMoEHead | None = None
-            self.lowrank_head: LowRankResidualMoEHead | None = None
         elif self.head_type == "htqf_residual":
-            self.head = None
-            self.linear_har_proj = None
             self.htqf_head = HTQFResidualHead(
                 d_model=self.d_model,
                 horizon=self.horizon,
@@ -1810,12 +2375,7 @@ class TimeXerQR(nn.Module):
                 max_log_scale=self.htqf_max_log_scale,
                 max_delta_tail=self.htqf_max_delta_tail,
             )
-            self.iqf_head = None
-            self.lowrank_head = None
         elif self.head_type == "iqf_resmoe":
-            self.head = None
-            self.linear_har_proj = None
-            self.htqf_head = None
             self.iqf_head = IQFResidualMoEHead(
                 d_model=self.d_model,
                 horizon=self.horizon,
@@ -1831,12 +2391,7 @@ class TimeXerQR(nn.Module):
                 alpha_res=self.alpha_res,
                 lambda_lb=self.lambda_lb,
             )
-            self.lowrank_head = None
-        else:
-            self.head = None
-            self.linear_har_proj = None
-            self.htqf_head = None
-            self.iqf_head = None
+        elif self.head_type == "lowrank_resmoe":
             self.lowrank_head = LowRankResidualMoEHead(
                 d_model=self.d_model,
                 horizon=self.horizon,
@@ -1853,6 +2408,37 @@ class TimeXerQR(nn.Module):
                 max_log_inc=self.max_log_inc,
                 alpha_res=self.alpha_res,
                 beta_smooth=self.beta_smooth,
+                lambda_lb=self.lambda_lb,
+            )
+        elif self.head_type == "multiscale_lowrank_resmoe":
+            self.multiscale_lowrank_head = MultiScaleLowRankMoEHead(
+                d_model=self.d_model,
+                horizon=self.horizon,
+                quantiles=self.quantiles,
+                scale_lengths=self.scale_lengths,
+                hidden_dim=self.iqf_hidden,
+                router_hidden=self.router_hidden,
+                d_har=self.d_har,
+                d_regime=4,
+                use_har_features=self.use_har_features,
+                lowrank_modes=self.lowrank_modes,
+                init_std=self.lowrank_init_std,
+                max_delta_med=self.max_delta_med,
+                max_log_inc=self.max_log_inc,
+                alpha_res=self.alpha_res,
+                beta_smooth=self.beta_smooth,
+                lambda_lb=self.lambda_lb,
+            )
+        elif self.head_type == "multiscale_linear":
+            self.multiscale_linear_head = MultiScaleDirectLinearHead(
+                d_model=self.d_model,
+                horizon=self.horizon,
+                n_quantiles=self.n_quantiles,
+                scale_lengths=self.scale_lengths,
+                router_hidden=self.router_hidden,
+                d_har=self.d_har,
+                d_regime=4,
+                use_har_features=self.use_har_features,
                 lambda_lb=self.lambda_lb,
             )
 
@@ -1877,7 +2463,10 @@ class TimeXerQR(nn.Module):
                 max_log_scale=self.max_log_scale,
                 vix_exo_idx=self.vix_exo_idx,
             )
-            if (self.use_horizon_scale_head and self.head_type == "linear")
+            if (
+                self.use_horizon_scale_head
+                and self.head_type in ("linear", "multiscale_linear")
+            )
             else None
         )
         self.destat_proj: _DeStationaryRegimeProjector | None = (
@@ -2160,12 +2749,224 @@ class TimeXerQR(nn.Module):
         assert h_enc.shape == (bsz, self.d_model)
         return h_enc
 
+    def _encode_multiscale_summaries(
+        self,
+        x_endo: torch.Tensor,
+        x_exo: torch.Tensor | None,
+        x_text: torch.Tensor | None,
+        *,
+        resolved_regime: torch.Tensor | None = None,
+        revin_sigma: torch.Tensor | None = None,
+        regime_stats: torch.Tensor | None = None,
+        panel_shape: tuple[int, int] | None = None,
+        is_tradable: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode nested trailing lookbacks ``scale_lengths`` into ``h_scales [B, M, d_model]``.
+
+        Computes exogenous and text variate tokens ONCE on full ``seq_len`` and encodes each
+        endogenous trailing window ``x_endo[:, -L_m:, :]`` through the shared backbone with
+        per-scale causal regime isolation so ``d h^(L_m) / d x_endo[:, :-L_m, :] == 0`` identically.
+        """
+        del resolved_regime  # Per-scale destat uses x_m + raw regime_stats to isolate receptive fields.
+        bsz = x_endo.size(0)
+        if self.mode == "M2":
+            if x_text is None:
+                raise ValueError("x_text is required when mode='M2'")
+            assert x_text.shape == (bsz, self.seq_len, self.d_text), (
+                f"Expected x_text shape {(bsz, self.seq_len, self.d_text)}, got {tuple(x_text.shape)}"
+            )
+
+        v_exo = self._encode_exogenous(bsz, x_exo, x_text)
+        v_txt, text_has_news = self._encode_text(bsz, x_text)
+
+        assert self.enc_pool_proj is not None and self.scale_emb is not None
+        h_list: list[torch.Tensor] = []
+        for m, s_len in enumerate(self.scale_lengths):
+            x_m = x_endo[:, -s_len:, :]
+            if self.mode == "M2":
+                assert x_text is not None
+                patch_input_m = torch.cat(
+                    [x_m, x_text[:, -s_len:, :].to(device=x_endo.device, dtype=x_endo.dtype)],
+                    dim=-1,
+                )
+            else:
+                patch_input_m = x_m
+
+            n_p_m = (s_len - self.patch_len) // self.patch_stride + 1
+            patches_uf = patch_input_m.unfold(
+                dimension=1, size=self.patch_len, step=self.patch_stride
+            )
+            patches_flat = patches_uf.reshape(
+                bsz, n_p_m, patch_input_m.size(-1) * self.patch_len
+            )
+            pos_emb_m = self.pos_emb[:, -n_p_m:, :].to(device=x_endo.device, dtype=x_endo.dtype)
+            patch_emb_m = self.embed_dropout(self.patch_proj(patches_flat) + pos_emb_m)
+            g_m = self.global_token.expand(bsz, 1, self.d_model).to(dtype=x_endo.dtype)
+
+            destat_tau: torch.Tensor | None = None
+            destat_delta_m: torch.Tensor | None = None
+            if self.destat_proj is not None:
+                reg_m = self._resolve_regime_stats(x_m, revin_sigma, regime_stats)
+                destat_tau, destat_delta_full, gamma_g, beta_g = self.destat_proj(reg_m)
+                destat_delta_m = destat_delta_full[:, :, -(n_p_m + 1) :]
+                g_m = (1.0 + gamma_g.to(device=g_m.device, dtype=g_m.dtype)) * g_m + beta_g.to(
+                    device=g_m.device, dtype=g_m.dtype
+                )
+
+            for layer in self.layers:
+                patch_emb_m, g_m = layer(
+                    patch_emb_m,
+                    g_m,
+                    v_exo,
+                    v_txt=v_txt,
+                    text_has_news=text_has_news,
+                    destat_tau=destat_tau,
+                    destat_delta=destat_delta_m,
+                )
+
+            enc_tokens_m = self.final_norm(torch.cat([patch_emb_m, g_m], dim=1))
+            patches_m = enc_tokens_m[:, :-1, :]
+            g_last_m = enc_tokens_m[:, -1, :]
+            if self.cs_block is not None and panel_shape is not None:
+                b_dates, n_assets = panel_shape
+                g_last_m = self.cs_block(
+                    g_last_m.view(b_dates, n_assets, self.d_model), is_tradable=is_tradable
+                ).reshape(bsz, self.d_model)
+
+            h_m = self.enc_pool_proj(
+                torch.cat([patches_m[:, -1, :], patches_m.mean(dim=1), g_last_m], dim=-1)
+            ) + self.scale_emb[m].to(device=x_endo.device, dtype=x_endo.dtype).unsqueeze(0)
+            h_list.append(h_m)
+
+        h_scales = torch.stack(h_list, dim=1)  # [B, M, D]
+        assert h_scales.shape == (bsz, len(self.scale_lengths), self.d_model)
+        return h_scales
+
     def compute_aux_loss(
         self,
         valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Compute RG-ResMoE residual L2, horizon smoothness, and load-balancing auxiliary loss."""
+        """Compute RG-ResMoE / Multi-Scale residual L2, horizon smoothness, and load-balancing auxiliary loss."""
         device = next(self.parameters()).device
+        if self.head_type == "multiscale_lowrank_resmoe":
+            if (
+                self.multiscale_lowrank_head is None
+                or self.multiscale_lowrank_head._last_r_eff is None
+                or self.multiscale_lowrank_head._last_pi is None
+            ):
+                zero = torch.zeros((), device=device, dtype=torch.float32)
+                return zero, {
+                    "l_aux_total": 0.0,
+                    "l_aux_res": 0.0,
+                    "l_aux_lb": 0.0,
+                    "l_aux_smooth": 0.0,
+                }
+
+            r_modes = self.multiscale_lowrank_head._last_r_eff  # [B, H, 4]
+            pi = self.multiscale_lowrank_head._last_pi  # [B, M]
+            panel_shape = self.multiscale_lowrank_head._last_panel_shape
+            bsz = r_modes.size(0)
+            n_scales = self.multiscale_lowrank_head.n_scales
+
+            res_sq = (r_modes**2).mean(dim=(-2, -1))  # [B]
+            if self.horizon >= 3:
+                d2 = r_modes[:, 2:, :] - 2.0 * r_modes[:, 1:-1, :] + r_modes[:, :-2, :]
+                smooth_sq = (d2**2).mean(dim=(-2, -1))  # [B]
+            else:
+                smooth_sq = torch.zeros_like(res_sq)
+
+            if valid_mask is not None:
+                if (panel_shape is not None and valid_mask.shape == panel_shape) or (
+                    valid_mask.numel() == bsz and valid_mask.ndim in (1, 2)
+                ):
+                    mask_flat = valid_mask.to(device=r_modes.device, dtype=torch.bool).reshape(bsz)
+                else:
+                    raise ValueError(
+                        f"Expected valid_mask shape {(bsz,)} or {panel_shape}, "
+                        f"got {tuple(valid_mask.shape)}"
+                    )
+                if not bool(mask_flat.any()):
+                    zero_tot = r_modes.sum() * 0.0 + pi.sum() * 0.0
+                    return zero_tot, {
+                        "l_aux_total": 0.0,
+                        "l_aux_res": 0.0,
+                        "l_aux_lb": 0.0,
+                        "l_aux_smooth": 0.0,
+                    }
+                mask_f = mask_flat.to(dtype=r_modes.dtype)
+                denom = mask_f.sum().clamp_min(1.0)
+                res_l2 = (res_sq * mask_f).sum() / denom
+                smooth_l2 = (smooth_sq * mask_f).sum() / denom
+                pi_bar = (pi * mask_f.unsqueeze(-1)).sum(dim=0) / denom  # [M]
+            else:
+                res_l2 = res_sq.mean()
+                smooth_l2 = smooth_sq.mean()
+                pi_bar = pi.mean(dim=0)  # [M]
+
+            lb_loss = float(n_scales) * (pi_bar**2).sum()
+            total_aux = (
+                self.multiscale_lowrank_head.alpha_res * res_l2
+                + self.multiscale_lowrank_head.beta_smooth * smooth_l2
+                + self.multiscale_lowrank_head.lambda_lb * lb_loss
+            )
+            return total_aux, {
+                "l_aux_total": float(total_aux.detach().item()),
+                "l_aux_res": float(res_l2.detach().item()),
+                "l_aux_lb": float(lb_loss.detach().item()),
+                "l_aux_smooth": float(smooth_l2.detach().item()),
+            }
+
+        if self.head_type == "multiscale_linear":
+            if (
+                self.multiscale_linear_head is None
+                or self.multiscale_linear_head._last_pi is None
+            ):
+                zero = torch.zeros((), device=device, dtype=torch.float32)
+                return zero, {
+                    "l_aux_total": 0.0,
+                    "l_aux_res": 0.0,
+                    "l_aux_lb": 0.0,
+                    "l_aux_smooth": 0.0,
+                }
+
+            pi = self.multiscale_linear_head._last_pi  # [B, M]
+            panel_shape = self.multiscale_linear_head._last_panel_shape
+            bsz = pi.size(0)
+            n_scales = self.multiscale_linear_head.n_scales
+
+            if valid_mask is not None:
+                if (panel_shape is not None and valid_mask.shape == panel_shape) or (
+                    valid_mask.numel() == bsz and valid_mask.ndim in (1, 2)
+                ):
+                    mask_flat = valid_mask.to(device=pi.device, dtype=torch.bool).reshape(bsz)
+                else:
+                    raise ValueError(
+                        f"Expected valid_mask shape {(bsz,)} or {panel_shape}, "
+                        f"got {tuple(valid_mask.shape)}"
+                    )
+                if not bool(mask_flat.any()):
+                    zero_tot = pi.sum() * 0.0
+                    return zero_tot, {
+                        "l_aux_total": 0.0,
+                        "l_aux_res": 0.0,
+                        "l_aux_lb": 0.0,
+                        "l_aux_smooth": 0.0,
+                    }
+                mask_f = mask_flat.to(dtype=pi.dtype)
+                denom = mask_f.sum().clamp_min(1.0)
+                pi_bar = (pi * mask_f.unsqueeze(-1)).sum(dim=0) / denom  # [M]
+            else:
+                pi_bar = pi.mean(dim=0)  # [M]
+
+            lb_loss = float(n_scales) * (pi_bar**2).sum()
+            total_aux = self.multiscale_linear_head.lambda_lb * lb_loss
+            return total_aux, {
+                "l_aux_total": float(total_aux.detach().item()),
+                "l_aux_res": 0.0,
+                "l_aux_lb": float(lb_loss.detach().item()),
+                "l_aux_smooth": 0.0,
+            }
+
         if self.head_type == "lowrank_resmoe":
             if (
                 self.lowrank_head is None
@@ -2287,6 +3088,10 @@ class TimeXerQR(nn.Module):
         active_head: nn.Module | None
         if self.head_type == "lowrank_resmoe":
             active_head = self.lowrank_head
+        elif self.head_type == "multiscale_lowrank_resmoe":
+            active_head = self.multiscale_lowrank_head
+        elif self.head_type == "multiscale_linear":
+            active_head = self.multiscale_linear_head
         elif self.head_type == "iqf_resmoe":
             active_head = self.iqf_head
         elif self.head_type == "htqf_residual":
@@ -2319,13 +3124,20 @@ class TimeXerQR(nn.Module):
 
         last_pi = getattr(active_head, "_last_pi", None)
         if isinstance(last_pi, torch.Tensor) and last_pi.numel() > 0:
-            pi_det = last_pi.detach().float()  # [B, K]
+            pi_det = last_pi.detach().float()  # [B, K] or [B, M]
             pi_safe = pi_det.clamp_min(0.0)
             entropy = -(pi_safe * torch.log(pi_safe + 1e-12)).sum(dim=-1).mean()
             diag["router_entropy"] = float(entropy.item())
             pi_mean = pi_safe.mean(dim=0)
-            for k in range(pi_mean.numel()):
-                diag[f"pi_mean_expert_{k}"] = float(pi_mean[k].item())
+            if self.head_type in ("multiscale_lowrank_resmoe", "multiscale_linear"):
+                pi_std = pi_safe.std(dim=0, unbiased=False)
+                for idx, s_len in enumerate(self.scale_lengths):
+                    if idx < pi_mean.numel():
+                        diag[f"pi_mean_scale_{s_len}"] = float(pi_mean[idx].item())
+                        diag[f"pi_std_scale_{s_len}"] = float(pi_std[idx].item())
+            else:
+                for k in range(pi_mean.numel()):
+                    diag[f"pi_mean_expert_{k}"] = float(pi_mean[k].item())
 
         return diag
 
@@ -2386,6 +3198,66 @@ class TimeXerQR(nn.Module):
             f"Expected x_endo [B, {self.seq_len}, {self.d_endo}], got {tuple(x_endo.shape)}"
         )
         resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
+
+        if self.head_type == "multiscale_lowrank_resmoe":
+            h_scales = self._encode_multiscale_summaries(
+                x_endo,
+                x_exo,
+                x_text,
+                resolved_regime=resolved_regime,
+                revin_sigma=revin_sigma,
+                regime_stats=regime_stats,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
+            a_mu, a_sig, _, _ = self._resolve_htqf_anchors(
+                bsz=bsz,
+                device=x_endo.device,
+                dtype=x_endo.dtype,
+                revin_mu=None,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+            )
+            assert self.multiscale_lowrank_head is not None
+            return self.multiscale_lowrank_head(
+                h_scales,
+                anchor_mu=a_mu,
+                anchor_sigma=a_sig,
+                regime_stats=resolved_regime,
+                har_features=har_features,
+                panel_shape=panel_shape,
+            )
+
+        if self.head_type == "multiscale_linear":
+            h_scales = self._encode_multiscale_summaries(
+                x_endo,
+                x_exo,
+                x_text,
+                resolved_regime=resolved_regime,
+                revin_sigma=revin_sigma,
+                regime_stats=regime_stats,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
+            assert self.multiscale_linear_head is not None
+            raw_ms = self.multiscale_linear_head(
+                h_scales,
+                regime_stats=resolved_regime,
+                har_features=har_features,
+                panel_shape=panel_shape,
+            )
+            if self.linear_har_proj is not None:
+                har_in = self._prepare_linear_har_input(
+                    har_features, bsz=bsz, device=raw_ms.device, dtype=raw_ms.dtype
+                )
+                raw_ms = raw_ms + self.linear_har_proj(har_in).reshape(
+                    bsz, self.horizon, self.n_quantiles
+                )
+            return (
+                _apply_softplus_monotonicity(raw_ms)
+                if self.monotonicity_mode == "softplus"
+                else raw_ms
+            )
 
         if self.head_type in ("iqf_resmoe", "lowrank_resmoe"):
             h_enc = self._encode_pooled_iqf_summary(
@@ -2553,6 +3425,46 @@ class TimeXerQR(nn.Module):
 
         resolved_regime = self._resolve_regime_stats(x_endo, revin_sigma, regime_stats)
 
+        if self.head_type == "multiscale_lowrank_resmoe":
+            h_scales = self._encode_multiscale_summaries(
+                x_endo,
+                x_exo,
+                x_text,
+                resolved_regime=resolved_regime,
+                revin_sigma=revin_sigma,
+                regime_stats=regime_stats,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
+            eff_anchor_mu = anchor_gjr_mu if anchor_gjr_mu is not None else anchor_mu
+            eff_anchor_sigma = (
+                gjr_cum_sigma
+                if (anchor_gjr_mu is not None and gjr_cum_sigma is not None)
+                else anchor_sigma
+            )
+            a_mu, a_sig, _, _ = self._resolve_htqf_anchors(
+                bsz=bsz,
+                device=x_endo.device,
+                dtype=x_endo.dtype,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                anchor_mu=eff_anchor_mu,
+                anchor_sigma=eff_anchor_sigma,
+            )
+            assert self.multiscale_lowrank_head is not None
+            q_hat = self.multiscale_lowrank_head(
+                h_scales,
+                anchor_mu=a_mu,
+                anchor_sigma=a_sig,
+                regime_stats=resolved_regime,
+                har_features=har_features,
+                anchor_z_q=anchor_z_q,
+                panel_shape=panel_shape,
+            )
+            assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
+            return q_hat
+
         if self.head_type in ("iqf_resmoe", "lowrank_resmoe"):
             h_enc = self._encode_pooled_iqf_summary(
                 x_endo,
@@ -2643,7 +3555,9 @@ class TimeXerQR(nn.Module):
             x_exo=x_exo,
             x_text=x_text,
             gjr_cum_sigma=gjr_cum_sigma,
-            regime_stats=resolved_regime,
+            regime_stats=(
+                regime_stats if self.head_type == "multiscale_linear" else resolved_regime
+            ),
             har_features=har_features,
             revin_sigma=revin_sigma,
             panel_shape=panel_shape,
