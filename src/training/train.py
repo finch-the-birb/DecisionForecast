@@ -117,6 +117,8 @@ def _resolve_model_spec(cfg: DictConfig) -> tuple[str, str]:
         "timexer_qr_iqf",
         "timexer_qr_lowrank",
         "timexer_qr_m1_1",
+        "timexer_qr_lowrank_ms",
+        "timexer_qr_m1_1_ms",
     ) or raw_variant in (
         "timexer_qr",
         "m0",
@@ -197,15 +199,32 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     use_destat_conditioning = bool(cfg.model.get("use_destat_conditioning", False))
     rollout_step_clip = float(cfg.model.get("rollout_step_clip", 6.0))
     head_type_raw = str(cfg.model.get("head_type", "linear")).strip().lower()
-    if head_type_raw not in ("linear", "htqf_residual", "iqf_resmoe", "lowrank_resmoe"):
+    if head_type_raw not in (
+        "linear",
+        "htqf_residual",
+        "iqf_resmoe",
+        "lowrank_resmoe",
+        "multiscale_lowrank_resmoe",
+        "multiscale_linear",
+    ):
         raise ValueError(
             f"Unsupported head_type {head_type_raw!r}; "
-            "expected 'linear', 'htqf_residual', 'iqf_resmoe', or 'lowrank_resmoe'"
+            "expected 'linear', 'htqf_residual', 'iqf_resmoe', 'lowrank_resmoe', "
+            "'multiscale_lowrank_resmoe', or 'multiscale_linear'"
         )
     head_type = cast(
-        Literal["linear", "htqf_residual", "iqf_resmoe", "lowrank_resmoe"],
+        Literal[
+            "linear",
+            "htqf_residual",
+            "iqf_resmoe",
+            "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
+            "multiscale_linear",
+        ],
         head_type_raw,
     )
+    raw_scales = cfg.model.get("scale_lengths", (20, 60, 120))
+    scale_lengths = tuple(int(s) for s in raw_scales)
     htqf_a = float(cfg.model.get("htqf_a", 4.0))
     htqf_hidden = int(cfg.model.get("htqf_hidden", 32))
     htqf_max_delta_mu = float(cfg.model.get("htqf_max_delta_mu", 0.5))
@@ -236,11 +255,18 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
         cfg.model.get("max_delta_med", cfg.model.get("iqf_max_delta_med", 0.5))
     )
     max_log_inc = float(cfg.model.get("max_log_inc", cfg.model.get("iqf_max_log_inc", 0.6)))
-    default_alpha_res = 0.25 if head_type == "lowrank_resmoe" else 0.01
+    default_alpha_res = (
+        0.25 if head_type in ("lowrank_resmoe", "multiscale_lowrank_resmoe") else 0.01
+    )
     alpha_res = float(
         cfg.model.get("alpha_res", cfg.model.get("iqf_alpha_res", default_alpha_res))
     )
-    lambda_lb = float(cfg.model.get("lambda_lb", cfg.model.get("iqf_lambda_lb", 0.05)))
+    default_lambda_lb = (
+        0.01 if head_type in ("multiscale_lowrank_resmoe", "multiscale_linear") else 0.05
+    )
+    lambda_lb = float(
+        cfg.model.get("lambda_lb", cfg.model.get("iqf_lambda_lb", default_lambda_lb))
+    )
     lowrank_modes = int(cfg.model.get("lowrank_modes", 3))
     lowrank_init_std = float(cfg.model.get("lowrank_init_std", 1e-3))
     beta_smooth = float(cfg.model.get("beta_smooth", 0.05))
@@ -271,6 +297,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             use_destat_conditioning=use_destat_conditioning,
             rollout_step_clip=rollout_step_clip,
             head_type=head_type,
+            scale_lengths=scale_lengths,
             htqf_a=htqf_a,
             htqf_hidden=htqf_hidden,
             htqf_max_delta_mu=htqf_max_delta_mu,
@@ -448,6 +475,8 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
         str(text_cfg.get("layer_mode", "layer11")),
     )
     use_temporal_decay = bool(text_cfg.get("use_temporal_decay", True))
+    alpha_age_init = float(text_cfg.get("alpha_age_init", -1.5))
+    carryover_threshold_hours = float(text_cfg.get("carryover_threshold_hours", 24.0))
 
     if aggregation == "gated_mil":
         return GatedAttentionMILTextEncoder(
@@ -458,6 +487,8 @@ def build_text_encoder(cfg: DictConfig) -> TextEncoder | None:
             dropout=dropout,
             layer_mode=layer_mode,
             use_temporal_decay=use_temporal_decay,
+            alpha_age_init=alpha_age_init,
+            carryover_threshold_hours=carryover_threshold_hours,
         )
     if aggregation == "naive_mean":
         return NaiveMeanTextEncoder(
@@ -827,6 +858,13 @@ def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
                     continue
                 seen.add(id(p))
                 sq_sum += float(p.grad.detach().float().pow(2).sum().item())
+        if (
+            isinstance(model.scale_emb, torch.nn.Parameter)
+            and model.scale_emb.grad is not None
+            and id(model.scale_emb) not in seen
+        ):
+            seen.add(id(model.scale_emb))
+            sq_sum += float(model.scale_emb.grad.detach().float().pow(2).sum().item())
     else:
         for p in model.parameters():
             if id(p) in seen or p.grad is None:
@@ -834,6 +872,27 @@ def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
             seen.add(id(p))
             sq_sum += float(p.grad.detach().float().pow(2).sum().item())
     return math.sqrt(sq_sum)
+
+
+def _clear_timexer_aux_cache(model: torch.nn.Module) -> None:
+    """Clear cached routing/residual tensors on active TimeXerQR MoE and multi-scale heads."""
+    if not isinstance(model, TimeXerQR):
+        return
+    if model.head_type not in (
+        "iqf_resmoe",
+        "lowrank_resmoe",
+        "multiscale_lowrank_resmoe",
+        "multiscale_linear",
+    ):
+        return
+    for subhead in (
+        model.iqf_head,
+        model.lowrank_head,
+        model.multiscale_lowrank_head,
+        model.multiscale_linear_head,
+    ):
+        if subhead is not None and hasattr(subhead, "clear_aux_cache"):
+            subhead.clear_aux_cache()
 
 
 def _resolve_loader_sample_indices(loader: DataLoader) -> torch.Tensor:
@@ -941,6 +1000,7 @@ def train_stage1_epoch(
             text_bag_store=resolved_store,
         )
         optimizer.zero_grad(set_to_none=True)
+        _clear_timexer_aux_cache(model)
         preds = _panel_forward(model, unpacked)  # [B_dates, N, H, Q]
         assert preds.shape[:3] == unpacked.y.shape, (
             f"Expected preds leading shape {tuple(unpacked.y.shape)}, got {tuple(preds.shape[:3])}"
@@ -1017,7 +1077,12 @@ def train_stage1_epoch(
                 valid_mask=unpacked.is_tradable,
                 scale_sigma=scale_sigma,
             )
-        if isinstance(model, TimeXerQR):
+        if isinstance(model, TimeXerQR) and model.head_type in (
+            "iqf_resmoe",
+            "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
+            "multiscale_linear",
+        ):
             aux_loss, aux_metrics = model.compute_aux_loss(valid_mask=unpacked.is_tradable)
             total_loss = loss + aux_loss
             step_aux_total = float(aux_metrics["l_aux_total"])
@@ -1032,9 +1097,11 @@ def train_stage1_epoch(
             step_aux_smooth = 0.0
 
         if not torch.isfinite(total_loss):
+            _clear_timexer_aux_cache(model)
             raise FloatingPointError(f"Non-finite training loss encountered: {total_loss.item()}")
 
         total_loss.backward()
+        _clear_timexer_aux_cache(model)
         if n_batches == 0:
             step0_backbone_grad_norm = _compute_backbone_grad_norm(model)
         if grad_clip > 0.0:
@@ -1802,11 +1869,13 @@ def _build_stage1_optimizer(
     if isinstance(model, TimeXerQR):
         if model.head_type in (
             "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
             "iqf_resmoe",
             "htqf_residual",
         ):
             for submod in (
                 model.lowrank_head,
+                model.multiscale_lowrank_head,
                 model.iqf_head,
                 model.htqf_head,
                 model.enc_pool_proj,
@@ -1815,9 +1884,15 @@ def _build_stage1_optimizer(
                     for p in submod.parameters():
                         if p.requires_grad:
                             head_param_ids.add(id(p))
-        elif model.head_type == "linear" and loss_kind == "crps_norm":
+            if (
+                isinstance(model.scale_emb, torch.nn.Parameter)
+                and model.scale_emb.requires_grad
+            ):
+                head_param_ids.add(id(model.scale_emb))
+        elif model.head_type in ("linear", "multiscale_linear") and loss_kind == "crps_norm":
             lin_submods: tuple[torch.nn.Module | None, ...] = (
                 model.head,
+                model.multiscale_linear_head,
                 model.linear_har_proj,
                 model.horizon_scale_head,
             )
@@ -1971,15 +2046,37 @@ def _average_state_dicts(
     return averaged
 
 
+def _extract_head_diagnostics(model: torch.nn.Module) -> dict[str, float]:
+    if not isinstance(model, TimeXerQR):
+        return {}
+    out: dict[str, float] = {}
+    for diag_key, diag_val in model.get_head_diagnostics().items():
+        f_val = float(diag_val)
+        if math.isfinite(f_val):
+            out[str(diag_key)] = f_val
+    return out
+
+
 def _extract_hawkes_text_diagnostics(text_encoder: TextEncoder | None) -> dict[str, float]:
     if text_encoder is None:
         return {}
+    if hasattr(text_encoder, "get_text_diagnostics"):
+        raw_diag = text_encoder.get_text_diagnostics()
+        if isinstance(raw_diag, Mapping):
+            return {
+                str(diag_key): float(diag_val)
+                for diag_key, diag_val in raw_diag.items()
+                if math.isfinite(float(diag_val))
+            }
     out: dict[str, float] = {}
     alpha_age = getattr(text_encoder, "alpha_age", None)
     if isinstance(alpha_age, torch.Tensor):
         out["text_hawkes_alpha"] = float(
             torch.nn.functional.softplus(alpha_age.detach()).item()
         )
+    beta_carryover = getattr(text_encoder, "beta_carryover", None)
+    if isinstance(beta_carryover, torch.Tensor):
+        out["text_hawkes_beta_carryover"] = float(beta_carryover.detach().item())
     beta_offhours = getattr(text_encoder, "beta_offhours", None)
     if isinstance(beta_offhours, torch.Tensor):
         out["text_hawkes_beta_offhours"] = float(beta_offhours.detach().item())
@@ -2074,6 +2171,7 @@ def run_stage1_training(
             "htqf_residual",
             "iqf_resmoe",
             "lowrank_resmoe",
+            "multiscale_lowrank_resmoe",
         )
         raw_allow_ep0 = cfg.train.get("allow_epoch0_checkpoint", None)
         allow_epoch0_checkpoint = (
@@ -2142,6 +2240,7 @@ def run_stage1_training(
                 _save_stage1_checkpoint(best_path, model, text_encoder)
                 if not _has_non_finite_metric(val1_epoch0):
                     _record_swa_candidate(best_val, 0)
+            last_metrics.update(_extract_head_diagnostics(model))
             last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
             log.info(
                 "Epoch 0 — val1_%s=%.5f val1_crps=%.5f val1_crps_norm=%.5f (allow_epoch0_checkpoint=%s)",
@@ -2198,6 +2297,8 @@ def run_stage1_training(
                 if _has_non_finite_metric(val1_metrics):
                     nan_detected = True
                 last_metrics.update({f"val1_{k}": float(v) for k, v in val1_metrics.items()})
+                last_metrics.update(_extract_head_diagnostics(model))
+                last_metrics.update(_extract_hawkes_text_diagnostics(text_encoder))
                 if val_metric_name not in val1_metrics:
                     raise KeyError(
                         f"val_metric={val_metric_name!r} missing from Val-1 metrics {sorted(val1_metrics)}"
@@ -2353,9 +2454,7 @@ def run_stage1_training(
                 "grad_norm_backbone_step0": step0_backbone_grad_norm,
             }
 
-            if isinstance(model, TimeXerQR):
-                for diag_key, diag_val in model.get_head_diagnostics().items():
-                    combined[diag_key] = float(diag_val)
+            combined.update(_extract_head_diagnostics(model))
 
             if isinstance(model, TimeMMDLateFusionWrapper):
                 combined["timemmd_weight_num_mean"] = float(
