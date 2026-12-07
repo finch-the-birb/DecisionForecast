@@ -1638,7 +1638,7 @@ class TimeMMDLateFusionWrapper(nn.Module):
 
 
 try:
-    from src.models.multimodal_fusion import (  # type: ignore[import-not-found,import-untyped,no-redef]
+    from src.models.multimodal_fusion import (  # type: ignore[import-not-found,import-untyped,no-redef,assignment]
         TimeMMDLateFusionWrapper as TimeMMDLateFusionWrapper,  # noqa: PLC0414
     )
 except ImportError:
