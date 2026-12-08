@@ -495,10 +495,11 @@ class NeuralHorizonScaleHead(nn.Module):
         *,
         scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
         d_enc: int = 0,
-        enc_gate_init: float = 0.05,
+        enc_gate_init: float = 0.5,
         use_news_scale: bool = False,
         d_news_scale: int = NEWS_SCALE_FEAT_DIM,
-        news_gate_init: float = 0.05,
+        news_gate_init: float = 0.5,
+        scale_gate_init: float = 0.0,
     ) -> None:
         super().__init__()
         if int(horizon) < 1 or int(hidden_dim) < 1:
@@ -527,6 +528,8 @@ class NeuralHorizonScaleHead(nn.Module):
             raise ValueError(f"enc_gate_init must be finite, got {enc_gate_init}")
         if not math.isfinite(float(news_gate_init)):
             raise ValueError(f"news_gate_init must be finite, got {news_gate_init}")
+        if not math.isfinite(float(scale_gate_init)):
+            raise ValueError(f"scale_gate_init must be finite, got {scale_gate_init}")
 
         self.horizon = int(horizon)
         self.hidden_dim = int(hidden_dim)
@@ -545,6 +548,7 @@ class NeuralHorizonScaleHead(nn.Module):
         self.horizon_emb: nn.Parameter | None = None
         self.regime_proj: nn.Linear | None = None
         self.out_proj: nn.Linear | None = None
+        self.scale_gate: nn.Parameter | None = None
         self.enc_norm: nn.LayerNorm | None = None
         self.enc_proj: nn.Linear | None = None
         self.alpha_enc: nn.Parameter | None = None
@@ -558,8 +562,11 @@ class NeuralHorizonScaleHead(nn.Module):
             self.horizon_emb = nn.Parameter(torch.randn(self.horizon, self.hidden_dim) * 0.02)
             self.regime_proj = nn.Linear(regime_in_dim, self.hidden_dim)
             self.out_proj = nn.Linear(self.hidden_dim, 1)
-            nn.init.zeros_(self.out_proj.weight)
+            nn.init.xavier_uniform_(self.out_proj.weight, gain=1.0)
             nn.init.zeros_(self.out_proj.bias)
+            self.scale_gate = nn.Parameter(
+                torch.full((1,), float(scale_gate_init), dtype=torch.float32)
+            )
 
             if self.d_enc > 0:
                 self.enc_norm = nn.LayerNorm(self.d_enc)
@@ -571,6 +578,7 @@ class NeuralHorizonScaleHead(nn.Module):
                 self.news_scale_mlp = nn.Sequential(
                     nn.Linear(self.d_news_scale, self.hidden_dim),
                     nn.GELU(),
+                    nn.LayerNorm(self.hidden_dim),
                     nn.Linear(self.hidden_dim, self.hidden_dim),
                 )
                 self.alpha_news = nn.Parameter(
@@ -636,7 +644,7 @@ class NeuralHorizonScaleHead(nn.Module):
         else:
             base_scale = sqrt_h.expand(bsz, self.horizon)
 
-        if self.scale_source == "revin_sqrt_h" or self.out_proj is None:
+        if self.scale_source == "revin_sqrt_h" or self.out_proj is None or self.scale_gate is None:
             assert base_scale.shape == (bsz, self.horizon)
             return base_scale
 
@@ -777,7 +785,8 @@ class NeuralHorizonScaleHead(nn.Module):
             )
             h_total = h_total + news_term.unsqueeze(1)
 
-        raw = self.out_proj(self.act(h_total)).squeeze(-1)  # [B, H]
+        raw_unscaled = self.out_proj(self.act(h_total)).squeeze(-1)  # [B, H]
+        raw = self.scale_gate.to(device=device, dtype=dtype) * raw_unscaled  # [B, H]
         log_mult = self.max_log_scale * torch.tanh(raw / self.max_log_scale)  # [B, H]
         sigma_h = base_scale * torch.exp(log_mult)  # [B, H]
         assert sigma_h.shape == (bsz, self.horizon)
