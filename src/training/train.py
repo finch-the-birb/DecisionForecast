@@ -306,6 +306,19 @@ def _filter_init_kwargs(cls: type[Any], extra: dict[str, Any]) -> dict[str, Any]
     return {k: v for k, v in extra.items() if k in sig_params}
 
 
+def _resolve_multimodal_knob(cfg: DictConfig, key: str, default: float = 0.0) -> float:
+    """Resolve multimodal training knob with None-aware ``cfg.train -> cfg.model -> default`` precedence."""
+    train_cfg = cfg.get("train", None)
+    raw_train = train_cfg.get(key, None) if train_cfg is not None else None
+    if raw_train is not None:
+        return float(raw_train)
+    model_cfg = cfg.get("model", None)
+    raw_model = model_cfg.get(key, None) if model_cfg is not None else None
+    if raw_model is not None:
+        return float(raw_model)
+    return float(default)
+
+
 def build_model(cfg: DictConfig) -> torch.nn.Module:
     """Instantiate a Stage 1 quantile model, clean TSLib Direct model, or fusion wrapper."""
     model_key, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct = (
@@ -337,11 +350,8 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     fusion_n_heads = int(cfg.model.get("fusion_n_heads", n_heads))
     weight_text_init = float(cfg.model.get("weight_text_init", 0.05 if is_s415 else 0.0))
     msgca_gate_init = float(cfg.model.get("msgca_gate_init", 0.05 if is_s415 else 0.0))
-    train_cfg = cfg.get("train", {})
-    lambda_text_aux = float(
-        train_cfg.get("lambda_text_aux", cfg.model.get("lambda_text_aux", 0.0))
-    )
-    ogm_alpha = float(train_cfg.get("ogm_alpha", cfg.model.get("ogm_alpha", 0.0)))
+    lambda_text_aux = _resolve_multimodal_knob(cfg, "lambda_text_aux", 0.0)
+    ogm_alpha = _resolve_multimodal_knob(cfg, "ogm_alpha", 0.0)
     enable_text_aux = bool(
         cfg.model.get("enable_text_aux", (lambda_text_aux > 0.0) or (ogm_alpha > 0.0))
     )
@@ -689,6 +699,19 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
     if fusion_mode == "none":
         return backbone
     if fusion_mode == "timemmd":
+        pooling_mode_raw = (
+            str(cfg.model.get("pooling_mode", "masked_recency" if is_s415 else "linear"))
+            .strip()
+            .lower()
+        )
+        if pooling_mode_raw not in ("masked_recency", "linear"):
+            raise ValueError(
+                f"Unsupported pooling_mode {pooling_mode_raw!r}; "
+                "expected 'masked_recency' or 'linear'"
+            )
+        pooling_mode: Literal["masked_recency", "linear"] = (
+            "masked_recency" if pooling_mode_raw == "masked_recency" else "linear"
+        )
         return TimeMMDLateFusionWrapper(
             backbone=backbone,
             seq_len=seq_len,
@@ -699,6 +722,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             quantiles=quantiles,
             weight_text_init=weight_text_init,
             use_news_scale=use_news_scale,
+            pooling_mode=pooling_mode,
         )
     if fusion_mode == "msgca":
         return MSGCACrossModalFusionWrapper(
@@ -1965,8 +1989,11 @@ def evaluate_stage1_panel(
             valid_mask=valid_cat,
             scale_sigma=sigma_panel_cat,
         )
+        exact_loss = float(winkler_norm_val.detach().item())
+        metrics["loss"] = exact_loss
+        metrics["loss_total"] = exact_loss
         metrics["winkler_norm"] = float(winkler_metrics["winkler_norm"])
-        metrics["crps_winkler"] = float(winkler_norm_val.detach().item())
+        metrics["crps_winkler"] = exact_loss
     if isinstance(criterion, TailRobustDirectQuantileLoss):
         metrics["l_qwcrps"] = sum_huber / denom
         metrics["l_es"] = sum_es / denom
@@ -2376,18 +2403,20 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
         gamma_lev=float(cfg.data.get("gjr_gamma", 0.08)),
         beta_garch=float(cfg.data.get("gjr_beta", 0.90)),
     )
+    use_frozen_gjr_anchor = bool(cfg.data.get("use_frozen_gjr_anchor", False)) or (
+        revin_vol_mode == "gjr_garch_frozen"
+    )
+    need_gjr_fit = (revin_vol_mode in ("gjr_ewma", "gjr_garch_frozen")) or use_frozen_gjr_anchor
+    fit_gjr_params = bool(cfg.data.get("fit_gjr_params", True)) and need_gjr_fit
     sigma_train_per_ticker, gjr_params = fit_train_gjr_ewma_baselines(
         endo_panel,
         is_tradable_panel,
         train_mask,
-        fit_gjr_params=bool(cfg.data.get("fit_gjr_params", True)),
+        fit_gjr_params=fit_gjr_params,
         default_params=default_gjr,
     )
 
     quantiles = _resolve_quantiles(cfg)
-    use_frozen_gjr_anchor = bool(cfg.data.get("use_frozen_gjr_anchor", False)) or (
-        revin_vol_mode == "gjr_garch_frozen"
-    )
     anchor_panel: FrozenGJRAnchorPanel | None = None
     if use_frozen_gjr_anchor:
         anchor_htqf_a = float(cfg.data.get("anchor_htqf_a", 4.0))
@@ -2572,7 +2601,7 @@ def _build_stage1_optimizer(
             and core_backbone.scale_emb.requires_grad
         ):
             head_param_ids.add(id(core_backbone.scale_emb))
-    elif loss_kind in ("crps_norm", "qwcrps_es"):
+    elif loss_kind in ("crps_norm", "crps_winkler", "qwcrps_es"):
         candidate_head_mods: list[torch.nn.Module | None] = [
             getattr(core_backbone, "direct_head", None),
             getattr(core_backbone, "horizon_scale_head", None),
@@ -2900,11 +2929,9 @@ def run_stage1_training(
         allow_epoch0_checkpoint = (
             is_anchor_residual_head if raw_allow_ep0 is None else bool(raw_allow_ep0)
         )
-        lambda_text_aux = float(
-            cfg.train.get("lambda_text_aux", cfg.model.get("lambda_text_aux", 0.0))
-        )
-        ogm_alpha = float(cfg.train.get("ogm_alpha", cfg.model.get("ogm_alpha", 0.0)))
-        ogm_ge_std = float(cfg.train.get("ogm_ge_std", cfg.model.get("ogm_ge_std", 0.0)))
+        lambda_text_aux = _resolve_multimodal_knob(cfg, "lambda_text_aux", 0.0)
+        ogm_alpha = _resolve_multimodal_knob(cfg, "ogm_alpha", 0.0)
+        ogm_ge_std = _resolve_multimodal_knob(cfg, "ogm_ge_std", 0.0)
         best_val = float("inf")
         best_epoch = 0
         epochs_trained = 0

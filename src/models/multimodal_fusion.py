@@ -15,9 +15,10 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Sequence
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from src.models.direct_quantile_heads import (
@@ -121,29 +122,29 @@ def compute_causal_news_scale_feats(
     news activity and text representation magnitude complement historical volatility without
     perturbing empty-news windows (all 4 slots are multiplied by ``win_has_news_2d``).
     """
+    del day_has_news
     bsz = x_text_clean.size(0)
     dtype = x_text_clean.dtype
     device = x_text_clean.device
 
-    win_mask = win_has_news_2d.to(device=device, dtype=dtype)
+    win_mask = (win_has_news_2d > 0.0).to(device=device, dtype=dtype)
     if win_mask.ndim == 1:
         win_mask = win_mask.unsqueeze(-1)
     assert win_mask.shape == (bsz, 1), f"Expected win_has_news_2d {(bsz, 1)}, got {tuple(win_mask.shape)}"
 
-    log1p_msg_vol = torch.log1p(
-        x_text_clean[:, :, -1].clamp_min(0.0).sum(dim=1, keepdim=True)
-    ).clamp_max(10.0)  # [B, 1]
+    last_day_msg_vol = x_text_clean[:, -1:, -1].clamp(0.0, 10.0)  # [B, 1]
     txt_l2_norm = (
         txt_repr.to(device=device, dtype=dtype).norm(dim=-1, keepdim=True)
-        / math.sqrt(max(txt_repr.size(-1), 1))
-    ).clamp_max(10.0)  # [B, 1]
-    if day_has_news.ndim == 3:
-        last_day_has_news = day_has_news[:, -1, :].to(device=device, dtype=dtype)  # [B, 1]
-    else:
-        last_day_has_news = day_has_news[:, -1:].to(device=device, dtype=dtype)  # [B, 1]
+        / math.sqrt(max(int(txt_repr.size(-1)), 1))
+    ).clamp(0.0, 10.0)  # [B, 1]
+    recent_5d_msg_vol = (
+        x_text_clean[:, -min(int(x_text_clean.size(1)), 5) :, -1]
+        .clamp(0.0, 10.0)
+        .mean(dim=1, keepdim=True)
+    )  # [B, 1]
 
     feats = torch.cat(
-        [log1p_msg_vol, win_mask, txt_l2_norm, last_day_has_news],
+        [last_day_msg_vol, win_mask, txt_l2_norm, recent_5d_msg_vol],
         dim=-1,
     ) * win_mask  # [B, 4]
     assert feats.shape == (bsz, NEWS_SCALE_FEAT_DIM)
@@ -418,6 +419,7 @@ class TimeMMDLateFusionWrapper(nn.Module):
         weight_text_init: float = 0.0,
         *,
         use_news_scale: bool = False,
+        pooling_mode: Literal["masked_recency", "linear"] = "linear",
     ) -> None:
         super().__init__()
         if int(seq_len) < 1 or int(horizon) < 1 or int(d_text) < 1 or int(hidden_dim) < 1:
@@ -426,6 +428,10 @@ class TimeMMDLateFusionWrapper(nn.Module):
             raise ValueError(f"dropout must lie in [0, 1), got {dropout}")
         if not math.isfinite(float(weight_text_init)):
             raise ValueError(f"weight_text_init must be finite, got {weight_text_init!r}")
+        if pooling_mode not in ("masked_recency", "linear"):
+            raise ValueError(
+                f"Unsupported pooling_mode {pooling_mode!r}; expected 'masked_recency' or 'linear'"
+            )
 
         self.backbone = backbone
         self.seq_len = int(seq_len)
@@ -436,6 +442,7 @@ class TimeMMDLateFusionWrapper(nn.Module):
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
         self.use_news_scale = bool(use_news_scale)
+        self.pooling_mode: Literal["masked_recency", "linear"] = pooling_mode
         self._latest_branch_preds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
         backbone_horizon = getattr(backbone, "horizon", None)
@@ -464,7 +471,16 @@ class TimeMMDLateFusionWrapper(nn.Module):
             nn.GELU(),
             nn.Dropout(self.dropout_p),
         )
-        self.temporal_pool = nn.Linear(self.seq_len, 1)
+        self.temporal_pool: nn.Linear | None
+        self.recency_decay_raw: nn.Parameter | None
+        if self.pooling_mode == "linear":
+            self.temporal_pool = nn.Linear(self.seq_len, 1)
+            self.recency_decay_raw = None
+        else:
+            self.temporal_pool = None
+            self.recency_decay_raw = nn.Parameter(
+                torch.tensor(math.log(math.expm1(math.log(2.0) / 5.0)), dtype=torch.float32)
+            )
         self.text_head = nn.Sequential(
             nn.Dropout(self.dropout_p),
             nn.Linear(self.hidden_dim, text_out_dim),
@@ -477,10 +493,15 @@ class TimeMMDLateFusionWrapper(nn.Module):
 
     def get_fusion_diagnostics(self) -> dict[str, float]:
         """Return detached linear fusion weights for run telemetry."""
-        return {
+        diag: dict[str, float] = {
             "timemmd_weight_num_mean": float(self.weight_num.detach().float().mean().item()),
             "timemmd_weight_text_mean": float(self.weight_text.detach().float().mean().item()),
         }
+        if self.recency_decay_raw is not None:
+            diag["timemmd_recency_decay"] = float(
+                F.softplus(self.recency_decay_raw.detach().float()).item()
+            )
+        return diag
 
     def get_latest_branch_predictions(
         self,
@@ -553,7 +574,20 @@ class TimeMMDLateFusionWrapper(nn.Module):
         txt_feat = self.text_proj(x_text_clean) * day_has_news.to(
             dtype=x_text_clean.dtype
         )  # [B, L, hidden_dim]
-        txt_pooled = self.temporal_pool(txt_feat.transpose(1, 2)).squeeze(-1)  # [B, hidden_dim]
+        if self.pooling_mode == "masked_recency":
+            assert self.recency_decay_raw is not None
+            lags = torch.arange(
+                self.seq_len - 1, -1, -1, device=x_text_clean.device, dtype=x_text_clean.dtype
+            ).view(1, self.seq_len, 1)
+            decay = F.softplus(
+                self.recency_decay_raw.to(device=x_text_clean.device, dtype=x_text_clean.dtype)
+            )
+            weights = day_has_news.to(dtype=x_text_clean.dtype) * torch.exp(-decay * lags)
+            weight_sum = weights.sum(dim=1).clamp_min(1e-6)  # [B, 1]
+            txt_pooled = (txt_feat * weights).sum(dim=1) / weight_sum  # [B, hidden_dim]
+        else:
+            assert self.temporal_pool is not None
+            txt_pooled = self.temporal_pool(txt_feat.transpose(1, 2)).squeeze(-1)  # [B, hidden_dim]
         txt_out = self.text_head(txt_pooled)  # [B, H * Q] or [B, H * 4]
 
         resolved_regime = _resolve_backbone_regime_stats(
@@ -639,15 +673,23 @@ class TimeMMDLateFusionWrapper(nn.Module):
         )
 
         if torch.is_grad_enabled() and not bool(day_has_news.any()):
+            zero_touch_mods: tuple[nn.Module | None, ...] = (
+                self.text_proj,
+                self.temporal_pool,
+                self.text_head,
+            )
             zero_touch = 0.0 * sum(
                 (
                     p.sum()
-                    for mod in (self.text_proj, self.temporal_pool, self.text_head)
+                    for mod in zero_touch_mods
+                    if mod is not None
                     for p in mod.parameters()
                     if p.requires_grad
                 ),
                 start=self.weight_text.sum() * 0.0,
             )
+            if self.recency_decay_raw is not None and self.recency_decay_raw.requires_grad:
+                zero_touch = zero_touch + 0.0 * self.recency_decay_raw.sum()
             q_tilde = q_tilde + zero_touch.to(device=q_tilde.device, dtype=q_tilde.dtype)
 
         q_hat = _denormalize_with_context(

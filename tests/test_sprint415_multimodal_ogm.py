@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
@@ -25,9 +27,12 @@ from src.models.quantile_losses import STAGE1_QUANTILES, ScaleNormalizedCRPSWink
 from src.models.text_mil import GatedAttentionMILTextEncoder
 from src.models.timexer_qr import TimeXerQR
 from src.training.train import (
+    _build_stage1_optimizer,
     _compute_backbone_grad_norm,
     _compute_direct_head_grad_norm,
     _iter_ts_backbone_encoder_params,
+    _resolve_multimodal_knob,
+    build_model,
     build_stage1_loss,
     compute_ogm_k_ts,
     evaluate_stage1_panel,
@@ -450,3 +455,178 @@ def test_crps_winkler_and_causal_prefix_vol_modes_smoke(vol_mode: str) -> None:
     assert "winkler_norm" in val_metrics
     assert math.isfinite(val_metrics["loss_total"])
     assert math.isfinite(val_metrics["winkler_norm"])
+
+
+def test_compute_causal_news_scale_feats_single_log1p_and_recent_5d() -> None:
+    """Slot 0 is raw last-day msg_vol (no double log1p), slot 3 is 5-day mean, empty is exact 0."""
+    x_text = torch.zeros(2, SEQ_LEN, D_TEXT)
+    # Active window: populate last 5 days with known msg_vol values in channel -1
+    recent_vals = torch.tensor([0.5, 1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    x_text[0, -5:, 0] = 1.0
+    x_text[0, -5:, -1] = recent_vals
+    txt_repr = torch.ones(2, 16)
+    day_has_news = x_text.abs().sum(dim=-1, keepdim=True) > 0
+    win_has_news_2d = day_has_news.any(dim=1).to(dtype=x_text.dtype)
+
+    feats = compute_causal_news_scale_feats(x_text, txt_repr, day_has_news, win_has_news_2d)
+    assert feats.shape == (2, 4)
+    assert math.isclose(float(feats[0, 0].item()), 4.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(float(feats[0, 1].item()), 1.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(float(feats[0, 2].item()), 1.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(float(feats[0, 3].item()), float(recent_vals.mean().item()), rel_tol=1e-6, abs_tol=1e-6)
+    assert torch.equal(feats[1], torch.zeros(4))
+
+
+def test_timemmd_masked_recency_sparsity_invariance_parity_and_grad() -> None:
+    """masked_recency pooling is sparsity-invariant, bit-exact on empty news, and trains decay."""
+    torch.manual_seed(77)
+    bb = _make_backbone("patchtst")
+    _attach_news_scale_head(bb)
+    wrapper = TimeMMDLateFusionWrapper(
+        bb,
+        seq_len=SEQ_LEN,
+        horizon=HORIZON,
+        d_text=D_TEXT,
+        hidden_dim=16,
+        dropout=0.0,
+        quantiles=QUANTILES,
+        weight_text_init=0.05,
+        use_news_scale=True,
+        pooling_mode="masked_recency",
+    )
+    assert wrapper.temporal_pool is None
+    assert wrapper.recency_decay_raw is not None
+    diag = wrapper.get_fusion_diagnostics()
+    assert math.isclose(diag["timemmd_recency_decay"], math.log(2.0) / 5.0, rel_tol=1e-5)
+
+    # 1. Sparsity invariance: identical constant news vector on 1 day vs 15 days -> identical pooled repr.
+    wrapper.eval()
+    v = torch.randn(1, 1, D_TEXT)
+    v[0, 0, -1] = 1.5
+    x_1day = torch.zeros(1, SEQ_LEN, D_TEXT)
+    x_1day[0, -1, :] = v[0, 0]
+    x_15day = torch.zeros(1, SEQ_LEN, D_TEXT)
+    x_15day[0, -15:, :] = v[0, 0]
+
+    pooled_outputs: list[torch.Tensor] = []
+
+    def _capture_pooled(_mod: torch.nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
+        pooled_outputs.append(inp[0].detach().clone())
+
+    hook = wrapper.text_head.register_forward_pre_hook(_capture_pooled)
+    x_endo = torch.randn(1, SEQ_LEN, D_ENDO)
+    x_exo = torch.randn(1, SEQ_LEN, D_EXO)
+    revin_mu = torch.zeros(1)
+    revin_sigma = torch.full((1,), 0.02)
+    try:
+        with torch.no_grad():
+            _ = wrapper(x_endo, x_exo=x_exo, x_text=x_1day, revin_mu=revin_mu, revin_sigma=revin_sigma)
+            _ = wrapper(x_endo, x_exo=x_exo, x_text=x_15day, revin_mu=revin_mu, revin_sigma=revin_sigma)
+    finally:
+        hook.remove()
+    assert len(pooled_outputs) == 2
+    assert torch.allclose(pooled_outputs[0], pooled_outputs[1], atol=1e-6, rtol=1e-5)
+
+    # 2. Empty-news bit-exact parity even with weight_text_init=0.05 & use_news_scale=True.
+    bb_unimodal = copy.deepcopy(wrapper.backbone)
+    bb_unimodal.eval()
+    x_zero = torch.zeros(1, SEQ_LEN, D_TEXT)
+    with torch.no_grad():
+        q_fused_zero = wrapper(x_endo, x_exo=x_exo, x_text=x_zero, revin_mu=revin_mu, revin_sigma=revin_sigma)
+        q_ts_only = bb_unimodal(x_endo, x_exo=x_exo, revin_mu=revin_mu, revin_sigma=revin_sigma)
+    assert torch.equal(q_fused_zero, q_ts_only)
+
+    # 3. Non-zero gradient on recency_decay_raw when >=2 active days have distinct features.
+    wrapper.train()
+    wrapper.zero_grad()
+    x_distinct = torch.zeros(2, SEQ_LEN, D_TEXT)
+    x_distinct[:, -1, :] = torch.randn(2, D_TEXT)
+    x_distinct[:, -6, :] = torch.randn(2, D_TEXT)
+    out = wrapper(
+        x_endo.expand(2, -1, -1),
+        x_exo=x_exo.expand(2, -1, -1),
+        x_text=x_distinct,
+        revin_mu=revin_mu.expand(2),
+        revin_sigma=revin_sigma.expand(2),
+    )
+    out.pow(2).mean().backward()
+    assert wrapper.recency_decay_raw.grad is not None
+    assert float(wrapper.recency_decay_raw.grad.abs().item()) > 0.0
+
+
+def test_hydra_multimodal_knob_precedence_and_timemmd_pooling() -> None:
+    """Hydra null defaults let cfg.model knobs win unless overridden on CLI; s415 timemmd uses masked_recency."""
+    config_dir = str((Path(__file__).resolve().parents[1] / "configs").resolve())
+    with initialize_config_dir(version_base=None, config_dir=config_dir):
+        cfg_msgca = compose(config_name="config", overrides=["model=patchtst_s415_msgca"])
+        assert _resolve_multimodal_knob(cfg_msgca, "lambda_text_aux", 0.0) == pytest.approx(0.15)
+        assert _resolve_multimodal_knob(cfg_msgca, "ogm_alpha", 0.0) == pytest.approx(0.5)
+
+        cfg_override = compose(
+            config_name="config",
+            overrides=["model=patchtst_s415_msgca", "train.ogm_alpha=0.25"],
+        )
+        assert _resolve_multimodal_knob(cfg_override, "ogm_alpha", 0.0) == pytest.approx(0.25)
+
+        cfg_timemmd = compose(config_name="config", overrides=["model=patchtst_s415_timemmd"])
+        model = build_model(cfg_timemmd)
+        assert isinstance(model, TimeMMDLateFusionWrapper)
+        assert model.pooling_mode == "masked_recency"
+
+
+def test_crps_winkler_optimizer_head_groups_and_exact_panel_loss_total() -> None:
+    """_build_stage1_optimizer splits head/backbone for crps_winkler; evaluate_stage1_panel is batch-size invariant."""
+    torch.manual_seed(99)
+    model = _make_backbone("patchtst")
+    cfg = OmegaConf.create(
+        {
+            "model": {"loss": {"kind": "crps_winkler", "lambda_winkler": 0.05, "lambda_sym_tail": 0.1}},
+            "train": {
+                "lr": 1e-3,
+                "head_lr_mult": 0.5,
+                "weight_decay": 1e-4,
+                "text_lr_mult": 0.5,
+                "text_weight_decay": 1e-2,
+            },
+        }
+    )
+    opt, _ = _build_stage1_optimizer(cfg, model, None)
+    lrs = sorted({float(g["lr"]) for g in opt.param_groups})
+    assert lrs == pytest.approx([5e-4, 1e-3])
+
+    criterion = build_stage1_loss(cfg)
+    assert isinstance(criterion, ScaleNormalizedCRPSWinklerLoss)
+
+    rng = np.random.default_rng(321)
+    t_len, n_assets = 44, 2
+    calendar = pd.date_range("2022-01-03", periods=t_len, freq="B")
+    endo_panel = rng.normal(0.0, 0.015, size=(t_len, n_assets, D_ENDO)).astype(np.float32)
+    exo_panel = rng.normal(0.0, 1.0, size=(t_len, n_assets, D_EXO)).astype(np.float32)
+    close_panel = np.exp(np.cumsum(endo_panel[:, :, 0], axis=0)).astype(np.float32) * 100.0
+    is_tradable = np.ones((t_len, n_assets), dtype=bool)
+    sample_indices = np.arange(SEQ_LEN, t_len - HORIZON, dtype=np.int64)[:8]
+
+    ds = SynchronizedPanelDataset(
+        calendar=calendar,
+        tickers=["AAPL", "MSFT"],
+        endo_panel=endo_panel,
+        exo_panel=exo_panel,
+        close_panel=close_panel,
+        is_tradable_panel=is_tradable,
+        sample_indices=sample_indices,
+        lookback=SEQ_LEN,
+        horizon=HORIZON,
+        quantiles=QUANTILES,
+        revin_vol_mode="ewma_full",
+    )
+    loader_partial = DataLoader(ds, batch_size=3, shuffle=False, num_workers=0)
+    loader_full = DataLoader(ds, batch_size=8, shuffle=False, num_workers=0)
+
+    m_partial = evaluate_stage1_panel(
+        model, None, loader_partial, criterion, torch.device("cpu"), quantiles=QUANTILES, return_tensors=False
+    )
+    m_full = evaluate_stage1_panel(
+        model, None, loader_full, criterion, torch.device("cpu"), quantiles=QUANTILES, return_tensors=False
+    )
+    assert m_partial["loss_total"] == pytest.approx(m_full["loss_total"], rel=1e-6, abs=1e-6)
+    assert m_partial["loss_total"] == pytest.approx(m_partial["crps_winkler"], rel=1e-7, abs=1e-7)
