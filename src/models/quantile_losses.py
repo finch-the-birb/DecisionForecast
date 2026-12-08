@@ -829,3 +829,240 @@ class TailRobustDirectQuantileLoss(nn.Module):
             "crossing_rate": float(crossing_rate),
         }
         return l_total, metrics
+
+
+class ScaleNormalizedCRPSWinklerLoss(nn.Module):
+    """Scale-normalized trapezoidal CRPS + centered Winkler interval + symmetric two-tail qwCRPS.
+
+    Grounded in:
+    - [models/TSmodels/Chung_2021_Beyond_Pinball_Loss.pdf | p. 7 | Sec. 3.3]
+      (Strictly proper centered Interval/Winkler score S_alpha for sharpness + coverage)
+    - [models/probabilistic_finance/Gneiting_Ranjan_2011_Quantile_Weighted_CRPS.pdf | p. 5 | Eq. (8), Table 2]
+      (Strictly proper quantile-weighted CRPS with symmetric two-tail weight v_2(tau) = (2*tau - 1)^2)
+    - [models/TSmodels/Gasthaus_2019_Spline_Quantile_RNN.pdf | p. 3, 5 & 8 | Eq. (5)]
+      (Composite trapezoidal CRPS quadrature over [0, 1] and smooth Quantile Huber loss)
+    - [models/probabilistic_finance/Zhao_2024_GARCH_NN_Volatility.pdf | p. 4 | Eqs. (4)-(6)]
+      (Detached scale normalization by sigma_hat for balanced horizon/regime gradients)
+    """
+
+    _taus: torch.Tensor
+    _w_trap: torch.Tensor
+    _w_sym_tail: torch.Tensor
+
+    def __init__(
+        self,
+        quantiles: Sequence[float] = STAGE1_QUANTILES,
+        delta: float = 1e-3,
+        alpha_interval: float = 0.10,
+        lambda_winkler: float = 0.05,
+        lambda_sym_tail: float = 0.0,
+        lambda_cross: float = 0.0,
+        scale_cross_by_delta_tau: bool = True,
+        sigma_floor: float = 1e-4,
+        use_huber: bool = True,
+    ) -> None:
+        super().__init__()
+        self.quantiles = _validate_quantiles(quantiles, strict=True)
+        if len(self.quantiles) < 2:
+            raise ValueError(f"quantiles must contain at least 2 levels, got {len(self.quantiles)}")
+
+        delta_f = float(delta)
+        alpha_interval_f = float(alpha_interval)
+        lambda_winkler_f = float(lambda_winkler)
+        lambda_sym_tail_f = float(lambda_sym_tail)
+        lambda_cross_f = float(lambda_cross)
+        sigma_floor_f = float(sigma_floor)
+        use_huber_b = bool(use_huber)
+
+        if use_huber_b and (not math.isfinite(delta_f) or delta_f <= 0.0):
+            raise ValueError(f"delta must be finite and positive when use_huber=True, got {delta}")
+        if not math.isfinite(alpha_interval_f) or not (0.0 < alpha_interval_f < 1.0):
+            raise ValueError(f"alpha_interval must lie in (0, 1), got {alpha_interval}")
+        if not math.isfinite(lambda_winkler_f) or lambda_winkler_f < 0.0:
+            raise ValueError(f"lambda_winkler must be finite and >= 0.0, got {lambda_winkler}")
+        if not math.isfinite(lambda_sym_tail_f) or lambda_sym_tail_f < 0.0:
+            raise ValueError(f"lambda_sym_tail must be finite and >= 0.0, got {lambda_sym_tail}")
+        if not math.isfinite(lambda_cross_f) or lambda_cross_f < 0.0:
+            raise ValueError(f"lambda_cross must be finite and >= 0.0, got {lambda_cross}")
+        if not math.isfinite(sigma_floor_f) or sigma_floor_f <= 0.0:
+            raise ValueError(f"sigma_floor must be finite and positive, got {sigma_floor}")
+
+        tau_low = 0.5 * alpha_interval_f
+        tau_high = 1.0 - 0.5 * alpha_interval_f
+        idx_low = min(range(len(self.quantiles)), key=lambda i: abs(self.quantiles[i] - tau_low))
+        idx_high = min(range(len(self.quantiles)), key=lambda i: abs(self.quantiles[i] - tau_high))
+        if idx_low >= idx_high:
+            raise ValueError(
+                f"Interval endpoint indices must satisfy idx_low < idx_high, "
+                f"got idx_low={idx_low} (tau={self.quantiles[idx_low]}), "
+                f"idx_high={idx_high} (tau={self.quantiles[idx_high]})"
+            )
+
+        w_trap = trapezoidal_quantile_weights(self.quantiles, tail_weight=0.0)
+        v_sym_tail = tuple((2.0 * tau - 1.0) ** 2 for tau in self.quantiles)
+        w_sym_tail = tuple(w * v for w, v in zip(w_trap, v_sym_tail, strict=True))
+
+        self.delta = delta_f
+        self.alpha_interval = alpha_interval_f
+        self.lambda_winkler = lambda_winkler_f
+        self.lambda_sym_tail = lambda_sym_tail_f
+        self.lambda_cross = lambda_cross_f
+        self.scale_cross_by_delta_tau = bool(scale_cross_by_delta_tau)
+        self.sigma_floor = sigma_floor_f
+        self.use_huber = use_huber_b
+        self.idx_low: int = idx_low
+        self.idx_high: int = idx_high
+        self.w_trap = w_trap
+        self.v_sym_tail = v_sym_tail
+        self.w_sym_tail = w_sym_tail
+
+        self.register_buffer("_taus", torch.tensor(self.quantiles, dtype=torch.float64))
+        self.register_buffer("_w_trap", torch.tensor(w_trap, dtype=torch.float64))
+        self.register_buffer("_w_sym_tail", torch.tensor(w_sym_tail, dtype=torch.float64))
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        scale_sigma: torch.Tensor | None = None,
+        center_mu: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Evaluate scale-normalized CRPS + centered Winkler + symmetric two-tail qwCRPS loss."""
+        del center_mu  # Accepted for drop-in call-site parity with TailRobustDirectQuantileLoss.
+
+        if target.ndim < 1:
+            raise ValueError(
+                f"target must have at least 1 dim [..., H], got {tuple(target.shape)}"
+            )
+        n_q = len(self.quantiles)
+        if pred.ndim != target.ndim + 1 or pred.shape != (*target.shape, n_q):
+            raise ValueError(
+                f"Expected pred shape {(*target.shape, n_q)}, got {tuple(pred.shape)}"
+            )
+        if scale_sigma is not None and scale_sigma.shape != target.shape:
+            raise ValueError(
+                f"Expected scale_sigma shape {tuple(target.shape)}, got {tuple(scale_sigma.shape)}"
+            )
+
+        sample_shape = target.shape[:-1]
+        if valid_mask is None:
+            elem_mask = torch.ones_like(target, dtype=torch.bool, device=pred.device)
+        elif valid_mask.shape == sample_shape:
+            elem_mask = (
+                valid_mask.to(device=pred.device, dtype=torch.bool)
+                .unsqueeze(-1)
+                .expand_as(target)
+            )
+        elif valid_mask.shape == target.shape:
+            elem_mask = valid_mask.to(device=pred.device, dtype=torch.bool)
+        else:
+            raise ValueError(
+                f"Expected valid_mask shape {tuple(sample_shape)} or {tuple(target.shape)}, "
+                f"got {tuple(valid_mask.shape)}"
+            )
+
+        work_dtype = torch.float64 if pred.dtype == torch.float64 else torch.float32
+        target_w = target.to(device=pred.device, dtype=work_dtype)  # [..., H]
+        pred_w = pred.to(dtype=work_dtype)  # [..., H, Q]
+
+        active_mask = elem_mask & torch.isfinite(target_w)  # [..., H]
+        zero_elem = torch.zeros_like(target_w)
+        one_elem = torch.ones_like(target_w)
+
+        target_safe = torch.where(active_mask, target_w, zero_elem)
+        pred_safe = torch.where(
+            active_mask.unsqueeze(-1) & torch.isfinite(pred_w),
+            pred_w,
+            torch.zeros_like(pred_w),
+        )
+
+        if not bool(active_mask.any()):
+            zero_loss = pred_safe.sum() * 0.0
+            return zero_loss, {
+                "crps_norm": 0.0,
+                "winkler_norm": 0.0,
+                "sym_tail_qwcrps": 0.0,
+                "crossing_penalty": 0.0,
+                "loss_total": 0.0,
+            }
+
+        if scale_sigma is not None:
+            sigma_w = scale_sigma.detach().to(device=pred.device, dtype=work_dtype)
+            denom = torch.where(
+                active_mask & torch.isfinite(sigma_w),
+                sigma_w,
+                one_elem,
+            ).clamp_min(self.sigma_floor)
+        else:
+            denom = one_elem
+
+        # Term 1: Scale-normalized trapezoidal CRPS [Gasthaus_2019 | Eq. (5)]
+        u = (target_safe.unsqueeze(-1) - pred_safe) / denom.unsqueeze(-1)  # [..., H, Q]
+        abs_u = u.abs()
+        if self.use_huber:
+            huber = torch.where(
+                abs_u <= self.delta,
+                0.5 * (u * u) / self.delta,
+                abs_u - 0.5 * self.delta,
+            )
+        else:
+            huber = abs_u
+
+        view_shape = (*((1,) * target.ndim), n_q)
+        taus = self._taus.to(device=pred.device, dtype=work_dtype).view(view_shape)
+        w_trap = self._w_trap.to(device=pred.device, dtype=work_dtype).view(view_shape)
+        asym = torch.abs(taus - (u < 0).to(dtype=work_dtype))
+        pinball_elem = asym * huber  # [..., H, Q]
+
+        crps_per_elem = (pinball_elem * w_trap).sum(dim=-1)  # [..., H]
+        crps_norm = _masked_mean(crps_per_elem, active_mask)
+
+        # Term 2: Centered Interval / Winkler score [Chung_2021_Beyond_Pinball_Loss.pdf | p. 7 | Sec. 3.3]
+        q_low = pred_safe[..., self.idx_low]  # [..., H]
+        q_high = pred_safe[..., self.idx_high]  # [..., H]
+        inv_alpha_2 = 2.0 / self.alpha_interval
+        winkler_raw = (
+            (q_high - q_low)
+            + inv_alpha_2 * F.relu(q_low - target_safe)
+            + inv_alpha_2 * F.relu(target_safe - q_high)
+        )
+        winkler_norm = _masked_mean(winkler_raw / denom, active_mask)
+
+        # Term 3: Symmetric two-tail qwCRPS [Gneiting_Ranjan_2011_Quantile_Weighted_CRPS.pdf | p. 5 | Eq. (8), Table 2]
+        w_sym_tail = self._w_sym_tail.to(device=pred.device, dtype=work_dtype).view(view_shape)
+        sym_tail_per_elem = (pinball_elem * w_sym_tail).sum(dim=-1)  # [..., H]
+        sym_tail_qwcrps = _masked_mean(sym_tail_per_elem, active_mask)
+
+        # Term 4: Optional non-crossing penalty on scale-normalized quantiles
+        if self.lambda_cross > 0.0:
+            p_tilde = pred_safe / denom.unsqueeze(-1)
+            diffs = F.relu(p_tilde[..., :-1] - p_tilde[..., 1:])  # [..., H, Q - 1]
+            if self.scale_cross_by_delta_tau:
+                tau_1d = self._taus.to(device=pred.device, dtype=work_dtype)
+                dt = tau_1d[1:] - tau_1d[:-1]
+                w_cross = dt / max(float(self.quantiles[-1] - self.quantiles[0]), 1e-8)
+                diffs_h = (diffs * w_cross.view(*((1,) * target.ndim), -1)).sum(dim=-1)
+            else:
+                diffs_h = diffs.sum(dim=-1)
+            crossing_penalty = _masked_mean(diffs_h, active_mask)
+        else:
+            crossing_penalty = crps_norm.new_zeros(())
+
+        total = crps_norm
+        if self.lambda_winkler > 0.0:
+            total = total + self.lambda_winkler * winkler_norm
+        if self.lambda_sym_tail > 0.0:
+            total = total + self.lambda_sym_tail * sym_tail_qwcrps
+        if self.lambda_cross > 0.0:
+            total = total + self.lambda_cross * crossing_penalty
+
+        metrics: dict[str, float] = {
+            "crps_norm": float(crps_norm.detach().item()),
+            "winkler_norm": float(winkler_norm.detach().item()),
+            "sym_tail_qwcrps": float(sym_tail_qwcrps.detach().item()),
+            "crossing_penalty": float(crossing_penalty.detach().item()),
+            "loss_total": float(total.detach().item()),
+        }
+        return total, metrics
