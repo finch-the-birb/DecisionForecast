@@ -1653,11 +1653,28 @@ STAGE1_MATRIX_SPECS = (*STAGE1_MATRIX_SPECS, *_S415_SPECS)
 
 S415_GATE_A_MODELS: tuple[str, ...] = tuple(spec.name for spec in _S415_SPECS[:12])
 S415_GATE_B_MODELS: tuple[str, ...] = tuple(spec.name for spec in _S415_SPECS[12:])
+S415_GATE_A_CORE_MODELS: tuple[str, ...] = (
+    "patchtst_s415_L60_ewma_full",
+    "patchtst_s415_L60_pdv_asym",
+    "dlinear_s415_L60_ewma_full",
+    "dlinear_s415_L60_pdv_asym",
+    "timexer_s415_L60_volmacro",
+    "itransformer_s415_L60_volmacro",
+)
+S415_GATE_B_TOP2_MODELS: tuple[str, ...] = (
+    "patchtst_s415_timemmd_L60_t3",
+    "dlinear_s415_timemmd_L60_t3",
+    "patchtst_s415_msgca_L60_t3",
+    "dlinear_s415_msgca_L60_t3",
+)
 S415_MATRIX_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
     "s415_gateA_c100": ("paper_clean", S415_GATE_A_MODELS),
     "s415_gateA_c300": ("paper_clean_300", S415_GATE_A_MODELS),
+    "s415_gateA_core_c300": ("paper_clean_300", S415_GATE_A_CORE_MODELS),
     "s415_gateB_c100": ("paper_clean", S415_GATE_B_MODELS),
     "s415_gateB_c300": ("paper_clean_300", S415_GATE_B_MODELS),
+    "s415_gateB_top2_c100": ("paper_clean", S415_GATE_B_TOP2_MODELS),
+    "s415_gateB_top2_c300": ("paper_clean_300", S415_GATE_B_TOP2_MODELS),
 }
 
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}

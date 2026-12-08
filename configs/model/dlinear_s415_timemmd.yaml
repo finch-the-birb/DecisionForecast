@@ -21,6 +21,7 @@ norm_scope: all
 enable_token_repr: false
 
 fusion_mode: timemmd
+pooling_mode: masked_recency
 d_text: 17
 fusion_hidden_dim: 64
 fusion_dropout: 0.2

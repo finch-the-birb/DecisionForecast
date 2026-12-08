@@ -15,8 +15,10 @@ import torch
 from hydra import compose, initialize_config_dir
 
 from scripts.run_stage1_matrix import (
+    S415_GATE_A_CORE_MODELS,
     S415_GATE_A_MODELS,
     S415_GATE_B_MODELS,
+    S415_GATE_B_TOP2_MODELS,
     S415_MATRIX_GROUPS,
     build_stage1_matrix_jobs,
 )
@@ -160,9 +162,9 @@ def test_itransformer_and_timexer_volmacro_dropout_and_vargate() -> None:
             if isinstance(model, TimeXerQR)
             else model.horizon_scale_head
         )
-        assert scale_head is not None
+        assert scale_head is not None and scale_head.scale_gate is not None
         with torch.no_grad():
-            scale_head.out_proj.weight.fill_(0.05)
+            scale_head.scale_gate.fill_(1.0)
             x_exo_pert = batch["x_exo"].clone()
             x_exo_pert[:, -1, EXO_IDX_VIX_LOG_LEVEL] += 3.0
             x_exo_pert[:, -1, EXO_IDX_VIX_LOG_DELTA] += 2.0
@@ -180,7 +182,7 @@ def test_itransformer_and_timexer_volmacro_dropout_and_vargate() -> None:
                 h_enc=torch.zeros((4, model.d_repr)),
             )
             assert not torch.allclose(s_base, s_pert, atol=1e-6)
-            scale_head.out_proj.weight.zero_()
+            scale_head.scale_gate.zero_()
 
         # 3. Train mode: variate_dropout active + finite non-zero gradients on var_gate_net
         model.train()
@@ -381,14 +383,21 @@ def test_hydra_compose_all_s415_data_model_and_matrix_configs() -> None:
                     assert cfg.model.use_news_scale is True
                     assert cfg.model.lambda_text_aux == pytest.approx(0.15)
                     assert cfg.model.ogm_alpha == pytest.approx(0.5)
+                    if mode == "timemmd":
+                        assert cfg.model.pooling_mode == "masked_recency"
 
         assert len(S415_GATE_A_MODELS) == 12
         assert len(S415_GATE_B_MODELS) == 16
+        assert len(S415_GATE_A_CORE_MODELS) == 6
+        assert len(S415_GATE_B_TOP2_MODELS) == 4
         assert set(S415_MATRIX_GROUPS.keys()) == {
             "s415_gateA_c100",
             "s415_gateA_c300",
+            "s415_gateA_core_c300",
             "s415_gateB_c100",
             "s415_gateB_c300",
+            "s415_gateB_top2_c100",
+            "s415_gateB_top2_c300",
         }
         for group_name in ("s415_gateA_c100", "s415_gateB_c100"):
             jobs = build_stage1_matrix_jobs(group=group_name, folds=(1,), seeds=(42,))
@@ -398,3 +407,16 @@ def test_hydra_compose_all_s415_data_model_and_matrix_configs() -> None:
                 cfg = compose(config_name="config", overrides=hydra_overrides)
                 assert cfg.data.use_frozen_gjr_anchor is False
                 assert cfg.train.lr == pytest.approx(0.0003)
+
+        jobs_core_c300 = build_stage1_matrix_jobs(
+            group="s415_gateA_core_c300", folds=(1, 2, 3), seeds=(42,)
+        )
+        assert len(jobs_core_c300) == 18
+        jobs_top2_c100 = build_stage1_matrix_jobs(
+            group="s415_gateB_top2_c100", folds=(1, 2, 3), seeds=(42,)
+        )
+        assert len(jobs_top2_c100) == 12
+        jobs_top2_c300 = build_stage1_matrix_jobs(
+            group="s415_gateB_top2_c300", folds=(1, 2, 3), seeds=(42,)
+        )
+        assert len(jobs_top2_c300) == 12

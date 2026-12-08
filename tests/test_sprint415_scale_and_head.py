@@ -30,7 +30,7 @@ from src.models.direct_quantile_heads import (
     DirectIQFHead,
     NeuralHorizonScaleHead,
 )
-from src.models.quantile_losses import STAGE1_QUANTILES
+from src.models.quantile_losses import STAGE1_QUANTILES, ScaleNormalizedCRPSWinklerLoss
 
 pytestmark = pytest.mark.smoke
 
@@ -185,9 +185,10 @@ def test_neural_horizon_scale_head_asym_har_v2_and_empty_news_parity() -> None:
     assert x_endo.grad is not None and torch.isfinite(x_endo.grad).all()
     assert h_enc.grad is not None and torch.isfinite(h_enc.grad).all()
 
-    # After training out_proj to non-zero weights, empty-news samples keep bit-exact unimodal parity
-    assert head.out_proj is not None
+    # After training scale_gate to non-zero, empty-news samples keep bit-exact unimodal parity
+    assert head.out_proj is not None and head.scale_gate is not None
     with torch.no_grad():
+        head.scale_gate.fill_(0.5)
         head.out_proj.weight.fill_(0.25)
         head.out_proj.bias.fill_(0.05)
 
@@ -206,6 +207,121 @@ def test_neural_horizon_scale_head_asym_har_v2_and_empty_news_parity() -> None:
         news_scale_feats=news_zero,
     )
     torch.testing.assert_close(sigma_no_news, sigma_zero_news, rtol=0.0, atol=0.0)
+
+
+def test_neural_horizon_scale_head_rezero_scale_gate_step0_and_step1_grad_flow() -> None:
+    """Verify outer ReZero scale_gate: Step-0 exact parity + Step-1 gn_enc/gn_nsc > 1e-3."""
+    torch.manual_seed(17)
+    bsz, seq_len, d_endo, c_exo, horizon, d_enc = 8, 32, 3, 19, 10, 32
+
+    head = NeuralHorizonScaleHead(
+        horizon=horizon,
+        hidden_dim=32,
+        max_log_scale=1.25,
+        scale_feature_mode="asym_har_v2",
+        d_enc=d_enc,
+        use_news_scale=True,
+    )
+    assert head.scale_gate is not None
+    assert float(head.scale_gate.item()) == 0.0
+    assert head.alpha_enc is not None and float(head.alpha_enc.item()) == pytest.approx(0.5)
+    assert head.alpha_news is not None and float(head.alpha_news.item()) == pytest.approx(0.5)
+
+    iqf = DirectIQFHead(
+        d_in=d_enc,
+        horizon=horizon,
+        quantiles=STAGE1_QUANTILES,
+        student_t_df=5.0,
+        student_t_df_end=12.0,
+        init_residual_scale=0.1,
+    )
+    loss_fn = ScaleNormalizedCRPSWinklerLoss(lambda_winkler=0.05)
+    optimizer = torch.optim.AdamW(head.parameters(), lr=3e-4)
+
+    x_endo = torch.randn(bsz, seq_len, d_endo) * 0.5
+    x_endo[:, :, 1:] = x_endo[:, :, 1:].abs() + 0.1
+    x_exo = torch.randn(bsz, seq_len, c_exo) * 0.5
+    revin_sigma = torch.full((bsz,), 0.02)
+    h_enc = torch.randn(bsz, d_enc)
+    news_active = torch.randn(bsz, NEWS_SCALE_FEAT_DIM)
+    news_active[:, 1] = 1.0  # all samples have news for gradient probe
+
+    with torch.no_grad():
+        q_norm = iqf(h_enc)  # [B, H, Q]
+    base_scale = (
+        torch.arange(1, horizon + 1, dtype=torch.float32).sqrt().view(1, horizon)
+        * revin_sigma.view(bsz, 1)
+    )
+    y = torch.randn(bsz, horizon) * base_scale * 3.5  # volatility shock for strong scale gradient
+    scale_sigma_bh = revin_sigma.unsqueeze(-1).expand(bsz, horizon)
+
+    # Step 0: exact base_scale parity and O(1) scale_gate.grad
+    optimizer.zero_grad(set_to_none=True)
+    sigma_h0 = head(
+        x_endo=x_endo,
+        x_exo=x_exo,
+        revin_sigma=revin_sigma,
+        h_enc=h_enc,
+        news_scale_feats=news_active,
+    )
+    assert torch.allclose(sigma_h0, base_scale, atol=1e-7)
+    q_hat0 = q_norm * sigma_h0.unsqueeze(-1)
+    loss0, _ = loss_fn(q_hat0, y, scale_sigma=scale_sigma_bh)
+    loss0.backward()
+    assert head.scale_gate.grad is not None
+    assert float(head.scale_gate.grad.abs().item()) > 1e-3
+
+    # Step 1: after 1 AdamW step (lr=3e-4), gn_enc > 1e-3 AND gn_nsc > 1e-3
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    sigma_h1 = head(
+        x_endo=x_endo,
+        x_exo=x_exo,
+        revin_sigma=revin_sigma,
+        h_enc=h_enc,
+        news_scale_feats=news_active,
+    )
+    q_hat1 = q_norm * sigma_h1.unsqueeze(-1)
+    loss1, _ = loss_fn(q_hat1, y, scale_sigma=scale_sigma_bh)
+    loss1.backward()
+
+    assert head.enc_proj is not None and head.enc_norm is not None and head.alpha_enc is not None
+    assert head.news_scale_mlp is not None and head.alpha_news is not None
+    enc_params = [
+        *head.enc_proj.parameters(),
+        *head.enc_norm.parameters(),
+        head.alpha_enc,
+    ]
+    nsc_params = [
+        *head.news_scale_mlp.parameters(),
+        head.alpha_news,
+    ]
+    gn_enc = math.sqrt(
+        sum(float(p.grad.detach().pow(2).sum().item()) for p in enc_params if p.grad is not None)
+    )
+    gn_nsc = math.sqrt(
+        sum(float(p.grad.detach().pow(2).sum().item()) for p in nsc_params if p.grad is not None)
+    )
+    assert gn_enc > 1e-3, f"Expected gn_enc > 1e-3 after 1 AdamW step, got {gn_enc:.6g}"
+    assert gn_nsc > 1e-3, f"Expected gn_nsc > 1e-3 after 1 AdamW step, got {gn_nsc:.6g}"
+
+    # Empty-news samples still match news_scale_feats=None bit-for-bit after optimizer step
+    with torch.no_grad():
+        sigma_none = head(
+            x_endo=x_endo,
+            x_exo=x_exo,
+            revin_sigma=revin_sigma,
+            h_enc=h_enc,
+            news_scale_feats=None,
+        )
+        sigma_zero = head(
+            x_endo=x_endo,
+            x_exo=x_exo,
+            revin_sigma=revin_sigma,
+            h_enc=h_enc,
+            news_scale_feats=torch.zeros(bsz, NEWS_SCALE_FEAT_DIM),
+        )
+    assert torch.equal(sigma_none, sigma_zero)
 
 
 def test_direct_iqf_head_horizon_adaptive_and_rezero_gradient() -> None:
