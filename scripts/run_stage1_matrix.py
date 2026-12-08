@@ -1406,6 +1406,260 @@ STAGE1_MATRIX_SPECS: tuple[Stage1ModelSpec, ...] = (
     ),
 )
 
+_S415_COMMON_OVERRIDES: tuple[str, ...] = (
+    "data.use_frozen_gjr_anchor=false",
+    "train.lr=0.0003",
+    "train.head_lr_mult=1.0",
+    "train.patience=7",
+    "train.epochs=25",
+    "train.val_metric=loss_total",
+    "train.calibration.score_scale_mode=sigma",
+    "train.calibration.tail_mode=endpoint_only",
+    "train.calibration.gamma=0.0",
+)
+
+_S415_GATE_B_MULTIMODAL_OVERRIDES: tuple[str, ...] = (
+    "data.revin_vol_mode=ewma_full",
+    "train.text_lr_mult=1.0",
+    "train.lambda_text_aux=0.15",
+    "train.ogm_alpha=0.5",
+)
+
+_S415_SPECS: tuple[Stage1ModelSpec, ...] = (
+    # --- Sprint 4.15 Gate A: Pure-TS Scale, Loss & Variate Screening ---
+    Stage1ModelSpec(
+        name="patchtst_s415_L20_ewma_full",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=20",
+            "data.patch_len=10",
+            "data.patch_stride=10",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=20 (P=10, S=10) with ewma_full",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s415_L60_ewma_full",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=60 (P=12, S=12) with ewma_full",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s415_L60_pdv_asym",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=pdv_asym",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=60 (P=12, S=12) with pdv_asym",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s415_L60_crps_only",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+            "model.loss.kind=crps_norm",
+            "train.val_metric=crps_norm",
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=60 with pure crps_norm loss",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s415_L60_winkler10",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+            "model.loss.lambda_winkler=0.10",
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=60 with lambda_winkler=0.10",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s415_L60_symtail25",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+            "model.loss.lambda_sym_tail=0.25",
+        ),
+        description="Sprint 4.15 Gate A: PatchTST direct at L=60 with lambda_sym_tail=0.25",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_s415_L60_ewma_full",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: DLinear direct at L=60 with ewma_full",
+    ),
+    Stage1ModelSpec(
+        name="dlinear_s415_L60_pdv_asym",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=dlinear_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=pdv_asym",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: DLinear direct at L=60 with pdv_asym",
+    ),
+    Stage1ModelSpec(
+        name="timexer_s415_L60_volmacro",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            "model.exo_subset=vol_macro",
+            "model.variate_dropout=0.15",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: TimeXer direct at L=60 with vol_macro + variate_dropout=0.15",
+    ),
+    Stage1ModelSpec(
+        name="timexer_s415_L60_all",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            "model.exo_subset=all",
+            "model.variate_dropout=0.0",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: TimeXer direct at L=60 with all exogenous channels",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_s415_L60_volmacro",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            "model.exo_subset=vol_macro",
+            "model.variate_dropout=0.15",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: iTransformer direct at L=60 with vol_macro + variate_dropout=0.15",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_s415_L60_vargate",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s415_direct",
+            "data.lookback_T=60",
+            "data.patch_len=12",
+            "data.patch_stride=12",
+            "data.revin_vol_mode=ewma_full",
+            "model.exo_subset=vol_macro",
+            "model.variate_dropout=0.15",
+            "model.use_var_gate=true",
+            *_S415_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.15 Gate A: iTransformer direct at L=60 with vol_macro + variate_dropout=0.15 + var_gate",
+    ),
+    # --- Sprint 4.15 Gate B: Multimodal L=60 (TimeMMD & MSGCA x T2/T3) ---
+    *(
+        Stage1ModelSpec(
+            name=f"{backbone}_s415_{fusion}_L60_{text_tag}",
+            suite="ablations",
+            runner="neural",
+            overrides=(
+                f"model={backbone}_s415_{fusion}",
+                "data.lookback_T=60",
+                "data.patch_len=12",
+                "data.patch_stride=12",
+                *(
+                    ("model.patch_len=12", "model.patch_stride=12")
+                    if backbone in ("patchtst", "timexer")
+                    else ()
+                ),
+                *(
+                    ("data.text.aggregation=gated_mil",)
+                    if text_tag == "t2"
+                    else (
+                        "data.text.aggregation=set_transformer",
+                        "data.text.dedup_intra_bag_cos_threshold=0.9",
+                    )
+                ),
+                *_S415_GATE_B_MULTIMODAL_OVERRIDES,
+                *_S415_COMMON_OVERRIDES,
+            ),
+            description=(
+                f"Sprint 4.15 Gate B: {backbone} + {fusion} + {text_tag.upper()} at L=60 (P=12, S=12)"
+            ),
+        )
+        for fusion in ("timemmd", "msgca")
+        for backbone in ("patchtst", "dlinear", "timexer", "itransformer")
+        for text_tag in ("t2", "t3")
+    ),
+)
+
+STAGE1_MATRIX_SPECS = (*STAGE1_MATRIX_SPECS, *_S415_SPECS)
+
+S415_GATE_A_MODELS: tuple[str, ...] = tuple(spec.name for spec in _S415_SPECS[:12])
+S415_GATE_B_MODELS: tuple[str, ...] = tuple(spec.name for spec in _S415_SPECS[12:])
+S415_MATRIX_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "s415_gateA_c100": ("paper_clean", S415_GATE_A_MODELS),
+    "s415_gateA_c300": ("paper_clean_300", S415_GATE_A_MODELS),
+    "s415_gateB_c100": ("paper_clean", S415_GATE_B_MODELS),
+    "s415_gateB_c300": ("paper_clean_300", S415_GATE_B_MODELS),
+}
+
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
 _SPECS_BY_LOWER: dict[str, str] = {spec.name.lower(): spec.name for spec in STAGE1_MATRIX_SPECS}
 
@@ -1599,9 +1853,10 @@ def build_stage1_matrix_jobs(
     *,
     suite: Literal["core", "ablations", "econometric", "all"] = "all",
     models: Sequence[str] | None = None,
+    group: str | None = None,
     folds: Sequence[int] = DEFAULT_FOLDS,
     seeds: Sequence[int] = DEFAULT_SEEDS,
-    ticker_set: str = "paper",
+    ticker_set: str | None = None,
     data_root: Path | str = Path("Data/FNSPID"),
     runs_dir: Path | str = Path("artifacts/runs"),
     outputs_root: Path | str = Path("outputs/stage1_matrix"),
@@ -1610,6 +1865,20 @@ def build_stage1_matrix_jobs(
     extra_econometric_args: Sequence[str] = (),
 ) -> list[Stage1Job]:
     """Generate deterministic ``Stage1Job`` specs for the requested Stage 1 matrix slice."""
+    if group is not None:
+        if group not in S415_MATRIX_GROUPS:
+            raise ValueError(
+                f"Unsupported group {group!r}; expected one of {tuple(S415_MATRIX_GROUPS.keys())}"
+            )
+        group_ticker_set, group_models = S415_MATRIX_GROUPS[group]
+        if models is None:
+            models = group_models
+            suite = "all"
+        if ticker_set is None:
+            ticker_set = group_ticker_set
+    if ticker_set is None:
+        ticker_set = "paper"
+
     if suite not in ("core", "ablations", "econometric", "all"):
         raise ValueError(f"Unsupported suite {suite!r}")
     if ticker_set not in ("dev", "paper", "paper_clean", "paper_clean_300"):
@@ -1774,6 +2043,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional model/ablation spec names (comma- or space-separated).",
     )
     parser.add_argument(
+        "--group",
+        choices=tuple(S415_MATRIX_GROUPS.keys()),
+        default=None,
+        help="Named Sprint 4.15 matrix group (auto-sets models and default ticker_set).",
+    )
+    parser.add_argument(
         "--folds",
         nargs="+",
         default=None,
@@ -1788,8 +2063,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ticker-set",
         choices=("dev", "paper", "paper_clean", "paper_clean_300"),
-        default="paper",
-        help="Ticker universe cache key (default: paper).",
+        default=None,
+        help="Ticker universe cache key (default: paper, or group default when --group is set).",
     )
     parser.add_argument(
         "--data-root",
@@ -1862,6 +2137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     jobs = build_stage1_matrix_jobs(
         suite=args.suite,
         models=models,
+        group=args.group,
         folds=folds,
         seeds=seeds,
         ticker_set=args.ticker_set,

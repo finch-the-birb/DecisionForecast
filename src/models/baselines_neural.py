@@ -7,7 +7,10 @@ Grounded in:
 - [models/TSmodels/SOTA/Moirai_2024.pdf | p. 4 | Sec. 3.1.2] (Variate identity disambiguation)
 - [models/multimodal/Time-MMD.pdf | p. 6-7, 26 | Sec. 3.1-3.2 & Fig. 5] (Late fusion)
 - [models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | p. 5 | Eq. (2.1)-(2.2)]
+- [models/TSmodels/TFT_2021.pdf | pp. 7-8 | Eqs. (6)-(8)] (Gated variate selection)
+- [models/TSmodels/Bachlechner_2021_ReZero.pdf | p. 3 | Eq. (4)] (ReZero residual scaling)
 - [docs/specs/SPEC-SPRINT-4.14-TSLIB-PARITY-DIRECT-TIMEMMD.md | Sec. 2-4]
+- [docs/specs/SPEC-SPRINT-4.15-SCALE-DYNAMICS-AND-MULTIMODAL-REMEDIATION.md | Sec. 3.2, 3.3, 3.5]
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from typing import Literal, cast
 import torch
 from torch import nn
 
+from src.features.orthogonal_basis import EXO_VOL_MACRO_INDICES
 from src.models.direct_quantile_heads import (
     DirectHTQFHead,
     DirectIQFHead,
@@ -131,6 +135,10 @@ def _build_optional_direct_head(
     hidden_dim: int,
     dropout: float,
     htqf_a: float,
+    student_t_df: float = 5.0,
+    student_t_df_end: float | None = None,
+    init_residual_scale: float | None = 0.1,
+    out_proj_init_std: float | None = None,
 ) -> DirectIQFHead | DirectHTQFHead | None:
     if head_type == "linear":
         return None
@@ -141,6 +149,10 @@ def _build_optional_direct_head(
             quantiles=quantiles,
             hidden_dim=hidden_dim,
             dropout=dropout,
+            student_t_df=student_t_df,
+            student_t_df_end=student_t_df_end,
+            init_residual_scale=init_residual_scale,
+            out_proj_init_std=out_proj_init_std,
         )
     if head_type == "direct_htqf":
         return DirectHTQFHead(
@@ -154,6 +166,14 @@ def _build_optional_direct_head(
     raise ValueError(
         f"Unsupported head_type {head_type!r}; expected 'linear', 'direct_iqf', or 'direct_htqf'"
     )
+
+
+def _build_var_gate_net(d_model: int) -> nn.Sequential:
+    """Lightweight TFT-style variate selection gate [models/TSmodels/TFT_2021.pdf | p. 8 | Eqs. (6)-(8)]."""
+    fc1 = nn.Linear(d_model, d_model)
+    fc2 = nn.Linear(d_model, d_model)
+    nn.init.constant_(fc2.bias, 1.0)
+    return nn.Sequential(fc1, nn.GELU(), fc2)
 
 
 def _denormalize_baseline_quantiles(
@@ -172,6 +192,8 @@ def _denormalize_baseline_quantiles(
     head_type: Literal["linear", "direct_iqf", "direct_htqf"],
     is_training: bool,
     apply_eval_sort: bool,
+    h_enc: torch.Tensor | None = None,
+    news_scale_feats: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if (revin_mu is None) != (revin_sigma is None):
         raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
@@ -197,6 +219,8 @@ def _denormalize_baseline_quantiles(
             revin_sigma=revin_sigma,
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=regime_stats,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         ).to(device=q_tilde.device, dtype=q_tilde.dtype)  # [B, H]
         q_hat = h_steps * mu + sigma_h.unsqueeze(-1) * q_tilde
     elif scale_source == "gjr" and gjr_cum_sigma is not None:
@@ -375,6 +399,14 @@ class DLinearQR(nn.Module):
         max_log_scale: float = 1.0,
         enable_token_repr: bool = False,
         htqf_a: float = 4.0,
+        *,
+        student_t_df: float = 5.0,
+        student_t_df_end: float | None = None,
+        init_residual_scale: float | None = 0.1,
+        out_proj_init_std: float | None = None,
+        scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
+        scale_use_enc_repr: bool = False,
+        use_news_scale: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
@@ -421,6 +453,15 @@ class DLinearQR(nn.Module):
         self.max_log_scale = float(max_log_scale)
         self.enable_token_repr = bool(enable_token_repr)
         self.htqf_a = float(htqf_a)
+        self.student_t_df = float(student_t_df)
+        self.student_t_df_end = None if student_t_df_end is None else float(student_t_df_end)
+        self.init_residual_scale = (
+            None if init_residual_scale is None else float(init_residual_scale)
+        )
+        self.out_proj_init_std = None if out_proj_init_std is None else float(out_proj_init_std)
+        self.scale_feature_mode: Literal["legacy4", "asym_har_v2"] = scale_feature_mode
+        self.scale_use_enc_repr = bool(scale_use_enc_repr)
+        self.use_news_scale = bool(use_news_scale)
 
         self.decomp = _SeriesDecomp(self.eff_kernel)
         out_features = self.horizon * self.n_quantiles
@@ -455,6 +496,10 @@ class DLinearQR(nn.Module):
                     hidden_dim=self.direct_head_hidden,
                     dropout=self.dropout_p,
                     htqf_a=self.htqf_a,
+                    student_t_df=self.student_t_df,
+                    student_t_df_end=self.student_t_df_end,
+                    init_residual_scale=self.init_residual_scale,
+                    out_proj_init_std=self.out_proj_init_std,
                 )
         else:
             self.d_token = out_features
@@ -496,6 +541,9 @@ class DLinearQR(nn.Module):
                 hidden_dim=self.scale_head_hidden,
                 max_log_scale=self.max_log_scale,
                 scale_source=self.scale_source,
+                scale_feature_mode=self.scale_feature_mode,
+                d_enc=(self.d_repr if self.scale_use_enc_repr else 0),
+                use_news_scale=self.use_news_scale,
             )
             if self.use_horizon_scale_head
             else None
@@ -666,6 +714,8 @@ class DLinearQR(nn.Module):
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
         apply_eval_sort: bool = True,
+        h_enc: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Denormalize standardized quantiles ``q_tilde [B, H, Q]`` into return units."""
         return _denormalize_baseline_quantiles(
@@ -683,6 +733,8 @@ class DLinearQR(nn.Module):
             head_type=self.head_type,
             is_training=self.training,
             apply_eval_sort=apply_eval_sort,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward(
@@ -695,13 +747,30 @@ class DLinearQR(nn.Module):
         *,
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
         **_unused_kwargs: object,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] (+ optional x_exo) -> [B, H, Q]."""
         del x_text, _unused_kwargs
-        q_tilde = self.forward_standardized(
-            x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
-        )
+        h_enc: torch.Tensor | None = None
+        if self.scale_use_enc_repr:
+            resolved_regime = (
+                compute_causal_revin_regime_stats(
+                    x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats
+                )
+                if self.direct_head is not None
+                else regime_stats
+            )
+            h_enc = self.encode_repr(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=resolved_regime
+            )
+            q_tilde = self.project_repr_to_standardized_quantiles(
+                h_enc, regime_stats=resolved_regime
+            )
+        else:
+            q_tilde = self.forward_standardized(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
+            )
         return self.denormalize_standardized(
             q_tilde,
             x_endo=x_endo,
@@ -711,6 +780,8 @@ class DLinearQR(nn.Module):
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=regime_stats,
             apply_eval_sort=True,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward_panel(
@@ -774,6 +845,14 @@ class PatchTSTQR(nn.Module):
         scale_head_hidden: int = 32,
         max_log_scale: float = 1.0,
         htqf_a: float = 4.0,
+        *,
+        student_t_df: float = 5.0,
+        student_t_df_end: float | None = None,
+        init_residual_scale: float | None = 0.1,
+        out_proj_init_std: float | None = None,
+        scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
+        scale_use_enc_repr: bool = False,
+        use_news_scale: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < patch_len or patch_len < 1 or patch_stride < 1:
@@ -832,6 +911,15 @@ class PatchTSTQR(nn.Module):
         self.scale_head_hidden = int(scale_head_hidden)
         self.max_log_scale = float(max_log_scale)
         self.htqf_a = float(htqf_a)
+        self.student_t_df = float(student_t_df)
+        self.student_t_df_end = None if student_t_df_end is None else float(student_t_df_end)
+        self.init_residual_scale = (
+            None if init_residual_scale is None else float(init_residual_scale)
+        )
+        self.out_proj_init_std = None if out_proj_init_std is None else float(out_proj_init_std)
+        self.scale_feature_mode: Literal["legacy4", "asym_har_v2"] = scale_feature_mode
+        self.scale_use_enc_repr = bool(scale_use_enc_repr)
+        self.use_news_scale = bool(use_news_scale)
 
         self.d_token = self.d_model
         self.d_repr = self.n_patches * self.d_model
@@ -873,6 +961,10 @@ class PatchTSTQR(nn.Module):
                 hidden_dim=self.direct_head_hidden,
                 dropout=dropout,
                 htqf_a=self.htqf_a,
+                student_t_df=self.student_t_df,
+                student_t_df_end=self.student_t_df_end,
+                init_residual_scale=self.init_residual_scale,
+                out_proj_init_std=self.out_proj_init_std,
             )
 
         self.channel_agg: nn.Linear | None = None
@@ -904,6 +996,9 @@ class PatchTSTQR(nn.Module):
                 hidden_dim=self.scale_head_hidden,
                 max_log_scale=self.max_log_scale,
                 scale_source=self.scale_source,
+                scale_feature_mode=self.scale_feature_mode,
+                d_enc=(self.d_repr if self.scale_use_enc_repr else 0),
+                use_news_scale=self.use_news_scale,
             )
             if self.use_horizon_scale_head
             else None
@@ -1075,6 +1170,8 @@ class PatchTSTQR(nn.Module):
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
         apply_eval_sort: bool = True,
+        h_enc: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Denormalize standardized quantiles ``q_tilde [B, H, Q]`` into return units."""
         return _denormalize_baseline_quantiles(
@@ -1092,6 +1189,8 @@ class PatchTSTQR(nn.Module):
             head_type=self.head_type,
             is_training=self.training,
             apply_eval_sort=apply_eval_sort,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward(
@@ -1104,13 +1203,30 @@ class PatchTSTQR(nn.Module):
         *,
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
         **_unused_kwargs: object,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] (+ optional x_exo) -> [B, H, Q]."""
         del x_text, _unused_kwargs
-        q_tilde = self.forward_standardized(
-            x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
-        )
+        h_enc: torch.Tensor | None = None
+        if self.scale_use_enc_repr:
+            resolved_regime = (
+                compute_causal_revin_regime_stats(
+                    x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats
+                )
+                if self.direct_head is not None
+                else regime_stats
+            )
+            h_enc = self.encode_repr(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=resolved_regime
+            )
+            q_tilde = self.project_repr_to_standardized_quantiles(
+                h_enc, regime_stats=resolved_regime
+            )
+        else:
+            q_tilde = self.forward_standardized(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
+            )
         return self.denormalize_standardized(
             q_tilde,
             x_endo=x_endo,
@@ -1120,6 +1236,8 @@ class PatchTSTQR(nn.Module):
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=regime_stats,
             apply_eval_sort=True,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward_panel(
@@ -1179,12 +1297,29 @@ class iTransformerQR(nn.Module):
         scale_head_hidden: int = 32,
         max_log_scale: float = 1.0,
         htqf_a: float = 4.0,
+        *,
+        student_t_df: float = 5.0,
+        student_t_df_end: float | None = None,
+        init_residual_scale: float | None = 0.1,
+        out_proj_init_std: float | None = None,
+        scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
+        scale_use_enc_repr: bool = False,
+        use_news_scale: bool = False,
+        exo_subset: Literal["all", "vol_macro"] = "all",
+        variate_dropout: float = 0.0,
+        use_var_gate: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or horizon < 1 or d_endo < 1 or d_exo < 0:
             raise ValueError("seq_len, horizon, d_endo must be >= 1 and d_exo >= 0")
         if d_model < 1 or e_layers < 1 or d_ff < 1 or d_model % n_heads != 0:
             raise ValueError("Invalid Transformer dimensions or n_heads divisibility")
+        if exo_subset not in ("all", "vol_macro"):
+            raise ValueError(
+                f"Unsupported exo_subset {exo_subset!r}; expected 'all' or 'vol_macro'"
+            )
+        if not (0.0 <= float(variate_dropout) < 1.0):
+            raise ValueError(f"variate_dropout must lie in [0, 1), got {variate_dropout}")
         if norm_scope not in ("all", "non_target_only"):
             raise ValueError(
                 f"Unsupported norm_scope {norm_scope!r}; expected 'all' or 'non_target_only'"
@@ -1202,7 +1337,19 @@ class iTransformerQR(nn.Module):
         self.horizon = int(horizon)
         self.d_endo = int(d_endo)
         self.d_exo = int(d_exo)
-        self.total_channels = self.d_endo + self.d_exo
+        self.exo_subset: Literal["all", "vol_macro"] = exo_subset
+        self.variate_dropout = float(variate_dropout)
+        self.use_var_gate = bool(use_var_gate)
+        self._exo_indices: tuple[int, ...] | None = (
+            EXO_VOL_MACRO_INDICES
+            if (self.exo_subset == "vol_macro" and self.d_exo > max(EXO_VOL_MACRO_INDICES))
+            else None
+        )
+        self.eff_d_exo = (
+            len(self._exo_indices) if self._exo_indices is not None else self.d_exo
+        )
+        self.n_vars = self.d_endo + self.eff_d_exo
+        self.total_channels = self.n_vars
         self.d_model = int(d_model)
         self.d_token = self.d_model
         self.d_repr = self.d_model
@@ -1219,6 +1366,15 @@ class iTransformerQR(nn.Module):
         self.scale_head_hidden = int(scale_head_hidden)
         self.max_log_scale = float(max_log_scale)
         self.htqf_a = float(htqf_a)
+        self.student_t_df = float(student_t_df)
+        self.student_t_df_end = None if student_t_df_end is None else float(student_t_df_end)
+        self.init_residual_scale = (
+            None if init_residual_scale is None else float(init_residual_scale)
+        )
+        self.out_proj_init_std = None if out_proj_init_std is None else float(out_proj_init_std)
+        self.scale_feature_mode: Literal["legacy4", "asym_har_v2"] = scale_feature_mode
+        self.scale_use_enc_repr = bool(scale_use_enc_repr)
+        self.use_news_scale = bool(use_news_scale)
 
         # [iTransformer_2024.pdf | p. 4 | Eq. (1)] Variate tokenization + optional variate ID
         self.variate_embed = nn.Linear(self.seq_len, self.d_model)
@@ -1226,6 +1382,9 @@ class iTransformerQR(nn.Module):
             nn.Parameter(torch.randn(1, self.total_channels, self.d_model) * 0.02)
             if self.use_variate_emb
             else None
+        )
+        self.var_gate_net: nn.Sequential | None = (
+            _build_var_gate_net(self.d_model) if self.use_var_gate else None
         )
         self.embed_dropout = nn.Dropout(dropout)
 
@@ -1260,6 +1419,10 @@ class iTransformerQR(nn.Module):
                 hidden_dim=self.direct_head_hidden,
                 dropout=dropout,
                 htqf_a=self.htqf_a,
+                student_t_df=self.student_t_df,
+                student_t_df_end=self.student_t_df_end,
+                init_residual_scale=self.init_residual_scale,
+                out_proj_init_std=self.out_proj_init_std,
             )
 
         self.horizon_scale_head: NeuralHorizonScaleHead | None = (
@@ -1268,6 +1431,9 @@ class iTransformerQR(nn.Module):
                 hidden_dim=self.scale_head_hidden,
                 max_log_scale=self.max_log_scale,
                 scale_source=self.scale_source,
+                scale_feature_mode=self.scale_feature_mode,
+                d_enc=(self.d_repr if self.scale_use_enc_repr else 0),
+                use_news_scale=self.use_news_scale,
             )
             if self.use_horizon_scale_head
             else None
@@ -1284,7 +1450,14 @@ class iTransformerQR(nn.Module):
     ) -> torch.Tensor:
         """Encode numerical lookback into target variate token ``[B, 1, d_model]``."""
         del revin_sigma, regime_stats
-        x_num = _prepare_numerical_input(x_endo, x_exo, self.seq_len, self.d_endo, self.d_exo)
+        x_exo_enc = x_exo
+        if x_exo_enc is not None and self._exo_indices is not None:
+            assert x_exo_enc.shape == (x_endo.size(0), self.seq_len, self.d_exo), (
+                f"Expected x_exo shape {(x_endo.size(0), self.seq_len, self.d_exo)}, "
+                f"got {tuple(x_exo_enc.shape)}"
+            )
+            x_exo_enc = x_exo_enc[:, :, list(self._exo_indices)]
+        x_num = _prepare_numerical_input(x_endo, x_exo_enc, self.seq_len, self.d_endo, self.eff_d_exo)
         if self.use_instance_norm:
             x_num = _channel_instance_norm(x_num, norm_scope=self.norm_scope)
         raw_tokens = self.variate_embed(x_num.transpose(1, 2))  # [B, C, D]
@@ -1293,6 +1466,23 @@ class iTransformerQR(nn.Module):
                 device=raw_tokens.device, dtype=raw_tokens.dtype
             )
         variate_tokens = self.embed_dropout(raw_tokens)  # [B, C, D]
+        if variate_tokens.size(1) > 1:
+            target_tok_in = variate_tokens[:, 0:1, :]
+            exo_tok_in = variate_tokens[:, 1:, :]
+            if self.var_gate_net is not None:
+                gate = torch.sigmoid(self.var_gate_net(exo_tok_in))
+                exo_tok_in = gate * exo_tok_in
+            if self.training and self.variate_dropout > 0.0:
+                keep_prob = 1.0 - self.variate_dropout
+                drop_mask = (
+                    torch.rand(
+                        (variate_tokens.size(0), exo_tok_in.size(1), 1),
+                        device=variate_tokens.device,
+                    )
+                    < keep_prob
+                ).to(dtype=exo_tok_in.dtype) / keep_prob
+                exo_tok_in = exo_tok_in * drop_mask
+            variate_tokens = torch.cat([target_tok_in, exo_tok_in], dim=1)
         encoded = self.encoder(variate_tokens)  # [B, C, D]
         target_tok = encoded[:, 0:1, :]  # [B, 1, D]
         assert target_tok.shape == (x_endo.size(0), 1, self.d_token)
@@ -1376,6 +1566,8 @@ class iTransformerQR(nn.Module):
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
         apply_eval_sort: bool = True,
+        h_enc: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Denormalize standardized quantiles ``q_tilde [B, H, Q]`` into return units."""
         return _denormalize_baseline_quantiles(
@@ -1393,6 +1585,8 @@ class iTransformerQR(nn.Module):
             head_type=self.head_type,
             is_training=self.training,
             apply_eval_sort=apply_eval_sort,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward(
@@ -1405,13 +1599,30 @@ class iTransformerQR(nn.Module):
         *,
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
         **_unused_kwargs: object,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] (+ optional x_exo) -> [B, H, Q]."""
         del x_text, _unused_kwargs
-        q_tilde = self.forward_standardized(
-            x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
-        )
+        h_enc: torch.Tensor | None = None
+        if self.scale_use_enc_repr:
+            resolved_regime = (
+                compute_causal_revin_regime_stats(
+                    x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats
+                )
+                if self.direct_head is not None
+                else regime_stats
+            )
+            h_enc = self.encode_repr(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=resolved_regime
+            )
+            q_tilde = self.project_repr_to_standardized_quantiles(
+                h_enc, regime_stats=resolved_regime
+            )
+        else:
+            q_tilde = self.forward_standardized(
+                x_endo, x_exo=x_exo, revin_sigma=revin_sigma, regime_stats=regime_stats
+            )
         return self.denormalize_standardized(
             q_tilde,
             x_endo=x_endo,
@@ -1421,6 +1632,8 @@ class iTransformerQR(nn.Module):
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=regime_stats,
             apply_eval_sort=True,
+            h_enc=h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward_panel(

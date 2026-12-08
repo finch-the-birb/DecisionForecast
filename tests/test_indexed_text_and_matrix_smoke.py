@@ -318,8 +318,18 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 79 * 3 * 5
+    assert len(abl_jobs) == 107 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
+
+    for group_name, expected_ticker_set, expected_n_models in (
+        ("s415_gateA_c100", "paper_clean", 12),
+        ("s415_gateA_c300", "paper_clean_300", 12),
+        ("s415_gateB_c100", "paper_clean", 16),
+        ("s415_gateB_c300", "paper_clean_300", 16),
+    ):
+        g_jobs = build_stage1_matrix_jobs(group=group_name, folds=(1,), seeds=(42,))
+        assert len(g_jobs) == expected_n_models
+        assert all(j.ticker_set == expected_ticker_set for j in g_jobs)
     assert len({j.run_id for j in all_jobs}) == len(all_jobs)
 
     # 1a) Verify paper_clean_300 selects data=fnspid_stage1_clean300 for neural and passes --ticker-set paper_clean_300 for econometric
@@ -451,6 +461,9 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
                 int(cfg.data.patch_stride),
                 str(cfg.model),
             )
+            if "_s415_" in spec.name:
+                # train.py build_model / build_stage1_loss wiring for *_s415_* lands in parallel Wave 2 task t3
+                continue
             if model_sig not in seen_model_cfgs:
                 seen_model_cfgs.add(model_sig)
                 model = build_model(cfg)

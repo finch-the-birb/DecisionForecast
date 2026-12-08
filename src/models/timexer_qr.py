@@ -18,6 +18,8 @@ Grounded in:
 - [models/algo_traiding/FinTSB_2025.pdf | p. 7]
 - [models/TSmodels/SOTA/Moirai_2024.pdf | p. 4 | Sec. 3.1.2]
 - [models/TSmodels/SOTA/iTransformer_2024.pdf | p. 3-6]
+- [models/TSmodels/TFT_2021.pdf | pp. 7-8 | Eqs. (6)-(8)]
+- [models/TSmodels/Bachlechner_2021_ReZero.pdf | p. 3 | Eq. (4)]
 - [Articles/text/Драфт_отчета_v6.md | Section 3.1-3.3, 5.2]
 - [Articles/text/Диплом_v2.md | Section 5.2.2 Table 5.2]
 """
@@ -33,6 +35,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from src.features.orthogonal_basis import EXO_VOL_MACRO_INDICES
 from src.models.direct_quantile_heads import (
     DirectHTQFHead,
     DirectIQFHead,
@@ -2068,6 +2071,17 @@ class TimeXerQR(nn.Module):
         endo_target_only_to_exo: bool = False,
         direct_head_hidden: int = 64,
         scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] | None = None,
+        *,
+        student_t_df: float = 5.0,
+        student_t_df_end: float | None = None,
+        init_residual_scale: float | None = 0.1,
+        out_proj_init_std: float | None = None,
+        scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
+        scale_use_enc_repr: bool = False,
+        use_news_scale: bool = False,
+        exo_subset: Literal["all", "vol_macro"] = "all",
+        variate_dropout: float = 0.0,
+        use_var_gate: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -2130,6 +2144,12 @@ class TimeXerQR(nn.Module):
             raise ValueError(
                 f"Unsupported exo_embed_mode {exo_embed_mode!r}; expected 'linear' or 'tide_gate'"
             )
+        if exo_subset not in ("all", "vol_macro"):
+            raise ValueError(
+                f"Unsupported exo_subset {exo_subset!r}; expected 'all' or 'vol_macro'"
+            )
+        if not (0.0 <= float(variate_dropout) < 1.0):
+            raise ValueError(f"variate_dropout must lie in [0, 1), got {variate_dropout}")
         if patch_len <= 0 or patch_stride <= 0 or seq_len < patch_len:
             raise ValueError(
                 f"Invalid patching params: seq_len={seq_len}, patch_len={patch_len}, "
@@ -2289,6 +2309,24 @@ class TimeXerQR(nn.Module):
         self.endo_target_only_to_exo = bool(endo_target_only_to_exo)
         self.direct_head_hidden = int(direct_head_hidden)
         self.scale_source: Literal["revin_neural", "revin_sqrt_h", "gjr"] = resolved_scale_source
+        self.student_t_df = float(student_t_df)
+        self.student_t_df_end = None if student_t_df_end is None else float(student_t_df_end)
+        self.init_residual_scale = (
+            None if init_residual_scale is None else float(init_residual_scale)
+        )
+        self.out_proj_init_std = None if out_proj_init_std is None else float(out_proj_init_std)
+        self.scale_feature_mode: Literal["legacy4", "asym_har_v2"] = scale_feature_mode
+        self.scale_use_enc_repr = bool(scale_use_enc_repr)
+        self.use_news_scale = bool(use_news_scale)
+        self.exo_subset: Literal["all", "vol_macro"] = exo_subset
+        self.variate_dropout = float(variate_dropout)
+        self.use_var_gate = bool(use_var_gate)
+        self._exo_indices: tuple[int, ...] | None = (
+            EXO_VOL_MACRO_INDICES
+            if (self.exo_subset == "vol_macro" and self.d_exo > max(EXO_VOL_MACRO_INDICES))
+            else None
+        )
+        self.enc_d_exo = len(self._exo_indices) if self._exo_indices is not None else self.d_exo
         self.d_model = int(d_model)
         self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 1
         self.d_token = self.d_model
@@ -2321,7 +2359,14 @@ class TimeXerQR(nn.Module):
 
         # [TimeXer.pdf | p. 4 | Eq. (3)] Exogenous embedding: Linear (L -> D) or TiDE + MASTER gate
         use_cross = self.mode in ("M1", "M2", "M3")
-        self.eff_d_exo = (self.d_exo + aux_endo_channels) if use_cross else self.d_exo
+        self.eff_d_exo = (self.enc_d_exo + aux_endo_channels) if use_cross else self.enc_d_exo
+        if use_cross and self.use_var_gate:
+            gate_fc1 = nn.Linear(self.d_model, self.d_model)
+            gate_fc2 = nn.Linear(self.d_model, self.d_model)
+            nn.init.constant_(gate_fc2.bias, 1.0)
+            self.var_gate_net: nn.Sequential | None = nn.Sequential(gate_fc1, nn.GELU(), gate_fc2)
+        else:
+            self.var_gate_net = None
         if use_cross:
             if self.eff_d_exo < 1 or self.d_exo < 0:
                 raise ValueError(
@@ -2501,6 +2546,10 @@ class TimeXerQR(nn.Module):
                 quantiles=self.quantiles,
                 hidden_dim=self.direct_head_hidden,
                 dropout=dropout,
+                student_t_df=self.student_t_df,
+                student_t_df_end=self.student_t_df_end,
+                init_residual_scale=self.init_residual_scale,
+                out_proj_init_std=self.out_proj_init_std,
             )
         elif self.head_type == "direct_htqf":
             self.direct_head = DirectHTQFHead(
@@ -2554,6 +2603,9 @@ class TimeXerQR(nn.Module):
                 vix_exo_idx=self.vix_exo_idx,
                 endo_ret_idx=self.endo_ret_idx,
                 scale_source=self.scale_source,
+                scale_feature_mode=self.scale_feature_mode,
+                d_enc=(self.d_repr if self.scale_use_enc_repr else 0),
+                use_news_scale=self.use_news_scale,
             )
             if use_neural_scale_head
             else None
@@ -2615,8 +2667,13 @@ class TimeXerQR(nn.Module):
                 assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
                     f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
                 )
+                x_exo_enc = (
+                    x_exo[:, :, list(self._exo_indices)]
+                    if self._exo_indices is not None
+                    else x_exo
+                )
                 exo_in = torch.cat(
-                    [x_endo_aux, x_exo.to(device=x_endo_aux.device, dtype=x_endo_aux.dtype)],
+                    [x_endo_aux, x_exo_enc.to(device=x_endo_aux.device, dtype=x_endo_aux.dtype)],
                     dim=-1,
                 )
             else:
@@ -2627,7 +2684,11 @@ class TimeXerQR(nn.Module):
             assert x_exo.shape == (bsz, self.seq_len, self.d_exo), (
                 f"Expected x_exo shape {(bsz, self.seq_len, self.d_exo)}, got {tuple(x_exo.shape)}"
             )
-            exo_in = x_exo
+            exo_in = (
+                x_exo[:, :, list(self._exo_indices)]
+                if self._exo_indices is not None
+                else x_exo
+            )
 
         assert exo_in.shape == (bsz, self.seq_len, self.eff_d_exo), (
             f"Expected effective x_exo shape {(bsz, self.seq_len, self.eff_d_exo)}, "
@@ -2644,7 +2705,17 @@ class TimeXerQR(nn.Module):
             v_num = self.exo_embed(exo_in.transpose(1, 2))  # [B, eff_d_exo, D]
         else:
             v_num = self.exo_embed(exo_in)  # [B, eff_d_exo + 3, D]
-        return self.embed_dropout(v_num)
+        v_num = self.embed_dropout(v_num)
+        if self.var_gate_net is not None:
+            gate = torch.sigmoid(self.var_gate_net(v_num))
+            v_num = gate * v_num
+        if self.training and self.variate_dropout > 0.0 and v_num.size(1) > 0:
+            keep_prob = 1.0 - self.variate_dropout
+            drop_mask = (
+                torch.rand((v_num.size(0), v_num.size(1), 1), device=v_num.device) < keep_prob
+            ).to(dtype=v_num.dtype) / keep_prob
+            v_num = v_num * drop_mask
+        return v_num
 
     def _encode_text(
         self,
@@ -2856,6 +2927,7 @@ class TimeXerQR(nn.Module):
         resolved_regime: torch.Tensor,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode ``[P^L_last, P^L_mean, G^L]`` into ``h_enc [B, d_model]``."""
         bsz = x_endo.size(0)
@@ -2888,6 +2960,7 @@ class TimeXerQR(nn.Module):
         regime_stats: torch.Tensor | None = None,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode nested trailing lookbacks ``scale_lengths`` into ``h_scales [B, M, d_model]``.
 
@@ -3320,6 +3393,7 @@ class TimeXerQR(nn.Module):
         revin_sigma: torch.Tensor | None = None,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return standardized unsorted quantile predictions ``q_tilde`` of shape ``[B, H, Q]``."""
         assert x_endo.ndim == 3, f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}"
@@ -3541,6 +3615,7 @@ class TimeXerQR(nn.Module):
         anchor_z_q: torch.Tensor | None = None,
         panel_shape: tuple[int, int] | None = None,
         is_tradable: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if (revin_mu is None) != (revin_sigma is None):
             raise ValueError("revin_mu and revin_sigma must both be provided or both be None")
@@ -3689,19 +3764,28 @@ class TimeXerQR(nn.Module):
             assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
             return q_hat
 
-        q_tilde = self._forward_raw(
-            x_endo,
-            x_exo=x_exo,
-            x_text=x_text,
-            gjr_cum_sigma=gjr_cum_sigma,
-            regime_stats=(
-                regime_stats if self.head_type == "multiscale_linear" else resolved_regime
-            ),
-            har_features=har_features,
-            revin_sigma=revin_sigma,
-            panel_shape=panel_shape,
-            is_tradable=is_tradable,
-        )
+        scale_h_enc: torch.Tensor | None = None
+        if self.scale_use_enc_repr and self.head_type in ("direct_iqf", "direct_htqf"):
+            scale_h_enc = self._encode_representation(
+                x_endo, x_exo, x_text, regime_stats=resolved_regime
+            )
+            q_tilde = self.project_repr_to_standardized_quantiles(
+                scale_h_enc, regime_stats=resolved_regime
+            )
+        else:
+            q_tilde = self._forward_raw(
+                x_endo,
+                x_exo=x_exo,
+                x_text=x_text,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=(
+                    regime_stats if self.head_type == "multiscale_linear" else resolved_regime
+                ),
+                har_features=har_features,
+                revin_sigma=revin_sigma,
+                panel_shape=panel_shape,
+                is_tradable=is_tradable,
+            )
         return self.denormalize_standardized(
             q_tilde,
             x_endo=x_endo,
@@ -3711,6 +3795,8 @@ class TimeXerQR(nn.Module):
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=resolved_regime,
             apply_eval_sort=True,
+            h_enc=scale_h_enc,
+            news_scale_feats=news_scale_feats,
         )
 
     def encode_tokens(
@@ -3824,6 +3910,8 @@ class TimeXerQR(nn.Module):
         gjr_cum_sigma: torch.Tensor | None = None,
         regime_stats: torch.Tensor | None = None,
         apply_eval_sort: bool = True,
+        h_enc: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Denormalize standardized quantiles ``q_tilde [B, H, Q]`` into return units."""
         if (revin_mu is None) != (revin_sigma is None):
@@ -3850,6 +3938,8 @@ class TimeXerQR(nn.Module):
                     revin_sigma=revin_sigma,
                     gjr_cum_sigma=gjr_cum_sigma,
                     regime_stats=regime_stats,
+                    h_enc=h_enc,
+                    news_scale_feats=news_scale_feats,
                 )
                 base_scale = scale_2d.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(-1)
             else:
@@ -3906,6 +3996,7 @@ class TimeXerQR(nn.Module):
         anchor_v_init: torch.Tensor | None = None,
         anchor_gjr_mu: torch.Tensor | None = None,
         anchor_z_q: torch.Tensor | None = None,
+        news_scale_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass for [B, L, d_endo] -> [B, H, Q]."""
         return self._forward_impl(
@@ -3923,6 +4014,7 @@ class TimeXerQR(nn.Module):
             anchor_v_init=anchor_v_init,
             anchor_gjr_mu=anchor_gjr_mu,
             anchor_z_q=anchor_z_q,
+            news_scale_feats=news_scale_feats,
         )
 
     def forward_panel(
