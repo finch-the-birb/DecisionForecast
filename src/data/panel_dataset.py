@@ -19,12 +19,22 @@ from src.data.selective_norm import (
     GJRParams,
     _validate_quantiles_array,
     build_regime_stats,
+    compute_causal_prefix_vol_panel,
     compute_gjr_ewma_window_stats,
     compute_har_range_vol_panel,
     compute_stationary_har_features_panel,
     normalize_endo_with_sigma,
     selective_revin_stage1,
 )
+
+RevINVolMode = Literal[
+    "window_std",
+    "ewma",
+    "gjr_ewma",
+    "gjr_garch_frozen",
+    "ewma_full",
+    "pdv_asym",
+]
 
 
 class SynchronizedPanelDataset(Dataset):
@@ -55,7 +65,7 @@ class SynchronizedPanelDataset(Dataset):
         quantiles: Sequence[float] = _DEFAULT_STAGE1_QUANTILES,
         endo_ret_idx: int = 0,
         std_floor: float = 1e-6,
-        revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"] = "window_std",
+        revin_vol_mode: RevINVolMode = "window_std",
         revin_ewma_span: int = 20,
         zero_drift_denorm: bool = False,
         sigma_train_per_ticker: Sequence[float] | np.ndarray | None = None,
@@ -76,16 +86,22 @@ class SynchronizedPanelDataset(Dataset):
         self.horizon = int(horizon)
         self.endo_ret_idx = int(endo_ret_idx)
         self.std_floor = float(std_floor)
-        if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"):
+        if revin_vol_mode not in (
+            "window_std",
+            "ewma",
+            "gjr_ewma",
+            "gjr_garch_frozen",
+            "ewma_full",
+            "pdv_asym",
+        ):
             raise ValueError(
-                "revin_vol_mode must be 'window_std', 'ewma', 'gjr_ewma', or 'gjr_garch_frozen', "
+                "revin_vol_mode must be 'window_std', 'ewma', 'gjr_ewma', "
+                "'gjr_garch_frozen', 'ewma_full', or 'pdv_asym', "
                 f"got {revin_vol_mode!r}"
             )
         if int(revin_ewma_span) < 1:
             raise ValueError(f"revin_ewma_span must be >= 1, got {revin_ewma_span}")
-        self.revin_vol_mode: Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"] = (
-            revin_vol_mode
-        )
+        self.revin_vol_mode: RevINVolMode = revin_vol_mode
         self.revin_ewma_span = int(revin_ewma_span)
         self.zero_drift_denorm = bool(zero_drift_denorm)
 
@@ -161,6 +177,20 @@ class SynchronizedPanelDataset(Dataset):
             raise ValueError(
                 f"endo_ret_idx {self.endo_ret_idx} out of bounds for d_endo={self.endo_panel.shape[2]}"
             )
+
+        self.causal_vol_panel: np.ndarray | None
+        if self.revin_vol_mode in ("ewma_full", "pdv_asym"):
+            causal_mode: Literal["ewma_full", "pdv_asym"] = self.revin_vol_mode
+            self.causal_vol_panel = compute_causal_prefix_vol_panel(
+                self.endo_panel,
+                self.is_tradable_panel,
+                mode=causal_mode,
+                ewma_span=self.revin_ewma_span,
+                std_floor=self.std_floor,
+                endo_ret_idx=self.endo_ret_idx,
+            )
+        else:
+            self.causal_vol_panel = None
 
         idx_arr = np.asarray(sample_indices, dtype=np.int64)
         if idx_arr.ndim != 1:
@@ -427,6 +457,24 @@ class SynchronizedPanelDataset(Dataset):
                     zero_drift_denorm=self.zero_drift_denorm,
                 )
                 exo_pass = np.array(raw_exo, dtype=np.float32, copy=True)
+            elif vol_mode in ("ewma_full", "pdv_asym"):
+                assert self.causal_vol_panel is not None
+                sigma = float(self.causal_vol_panel[t_origin, k])
+                sigma_prev = float(self.causal_vol_panel[max(t_origin - 1, 0), k])
+                endo_norm, mu = normalize_endo_with_sigma(
+                    raw_endo,
+                    endo_ret_idx=self.endo_ret_idx,
+                    sigma=sigma,
+                    zero_drift_denorm=self.zero_drift_denorm,
+                )
+                exo_pass = np.array(raw_exo, dtype=np.float32, copy=True)
+                gjr_cum = (sigma * h_sqrt).astype(np.float32)
+                reg_stats = build_regime_stats(
+                    sigma_t=sigma,
+                    sigma_prev=sigma_prev,
+                    sigma_train=sigma_train_k if sigma_train_k is not None else sigma,
+                    last_ret=float(raw_endo[-1, self.endo_ret_idx]),
+                )
             elif vol_mode in ("window_std", "ewma"):
                 revin_mode: Literal["window_std", "ewma"] = vol_mode
                 endo_norm, exo_pass, mu, sigma = selective_revin_stage1(

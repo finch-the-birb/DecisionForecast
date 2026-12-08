@@ -39,6 +39,19 @@ EXO_MACRO_COLUMNS: tuple[str, ...] = (
     "vix_sma20_ratio",
 )
 
+EXO_COLUMNS: tuple[str, ...] = (*EXO_TECH_COLUMNS, *EXO_MACRO_COLUMNS)
+
+EXO_IDX_PARKINSON_20D: int = 3
+EXO_IDX_GK_20D: int = 4
+EXO_IDX_DOWNSIDE_SEMIVAR_20D: int = 5
+EXO_IDX_NEG_RET_EWMA_VOL: int = 6
+EXO_IDX_SPY_RV_20D: int = 15
+EXO_IDX_VIX_LOG_LEVEL: int = 16
+EXO_IDX_VIX_LOG_DELTA: int = 17
+EXO_IDX_VIX_SMA20_RATIO: int = 18
+
+EXO_VOL_MACRO_INDICES: tuple[int, ...] = (3, 4, 5, 6, 12, 13, 14, 15, 16, 17, 18)
+
 _OHLCV_REQUIRED = ("open", "high", "low", "close", "volume")
 _PRICE_REQUIRED = ("open", "high", "low", "close")
 _MACD_FAST = 12

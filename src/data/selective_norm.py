@@ -1245,3 +1245,94 @@ def compute_stationary_har_features_panel(
     assert feats.shape == (t_len, n_tickers, HAR_FEATURE_DIM)
     out = np.clip(feats, -clip_hi, clip_hi)
     return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def compute_causal_prefix_vol_panel(
+    endo_panel: np.ndarray,
+    is_tradable_panel: np.ndarray | None = None,
+    *,
+    mode: Literal["ewma_full", "pdv_asym"] = "ewma_full",
+    ewma_span: int = 20,
+    std_floor: float = 1e-6,
+    endo_ret_idx: int = 0,
+    asym_w0: float = 0.70,
+    asym_w_neg: float = 0.60,
+) -> np.ndarray:
+    """Compute strictly causal full-history prefix volatility ``[T, N]`` (``float64``).
+
+    Grounded in:
+    - [models/probabilistic_finance/Liu_2025_Path_Dependent_Realized_Volatility_HAR_PD.pdf | pp. 5-6 | Eqs. (5)-(6)]
+    - [models/architecture_audit/Liu_Luger_2026_Quantile_Scale_Dynamics_VaR_ES.pdf | pp. 9-10 | Eqs. (12)-(13)]
+
+    Computes ``sigma_{t, k} = max(sqrt(v_hat_{t, k}), std_floor)`` over ``t = 0 .. T - 1``
+    with ``alpha = 2 / (ewma_span + 1)``. Before a ticker's first valid (tradable and finite)
+    bar, outputs ``std_floor``. Non-tradable or non-finite bars carry forward ``v_hat_{t-1, k}``
+    without updating on synthetic zeros.
+    """
+    endo_arr = np.asarray(endo_panel)
+    if endo_arr.ndim != 3:
+        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
+    t_len, n_tickers, d_endo = endo_arr.shape
+    if t_len < 1 or n_tickers < 1 or d_endo < 1:
+        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
+    ret_idx = int(endo_ret_idx)
+    if not 0 <= ret_idx < d_endo:
+        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
+
+    if is_tradable_panel is None:
+        tradable_arr = np.ones((t_len, n_tickers), dtype=bool)
+    else:
+        tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
+        if tradable_arr.shape != (t_len, n_tickers):
+            raise ValueError(
+                f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
+            )
+
+    if mode not in ("ewma_full", "pdv_asym"):
+        raise ValueError(f"mode must be 'ewma_full' or 'pdv_asym', got {mode!r}")
+    span = int(ewma_span)
+    if span < 1:
+        raise ValueError(f"ewma_span must be >= 1, got {ewma_span}")
+    floor = float(std_floor)
+    if not np.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
+    w0 = float(asym_w0)
+    if not np.isfinite(w0) or w0 <= 0.0:
+        raise ValueError(f"asym_w0 must be finite and positive, got {asym_w0}")
+    w_neg = float(asym_w_neg)
+    if not np.isfinite(w_neg) or w_neg < 0.0:
+        raise ValueError(f"asym_w_neg must be finite and >= 0.0, got {asym_w_neg}")
+
+    alpha = 2.0 / (float(span) + 1.0)
+    one_minus_alpha = 1.0 - alpha
+
+    returns = np.asarray(endo_arr[:, :, ret_idx], dtype=np.float64)
+    valid = tradable_arr & np.isfinite(returns)
+
+    initialized = np.zeros(n_tickers, dtype=bool)
+    v_curr = np.zeros(n_tickers, dtype=np.float64)
+    out = np.full((t_len, n_tickers), floor, dtype=np.float64)
+
+    for t in range(t_len):
+        v_mask = valid[t]
+        if v_mask.any():
+            r_t = np.where(v_mask, returns[t], 0.0)
+            r_sq = r_t * r_t
+            if mode == "pdv_asym":
+                r_sq = (w0 + w_neg * (r_t < 0.0)) * r_sq
+            first_mask = v_mask & (~initialized)
+            update_mask = v_mask & initialized
+            v_curr = np.where(
+                first_mask,
+                r_sq,
+                np.where(update_mask, one_minus_alpha * v_curr + alpha * r_sq, v_curr),
+            )
+            initialized = initialized | first_mask
+        out[t] = np.where(
+            initialized,
+            np.maximum(np.sqrt(np.maximum(v_curr, 0.0)), floor),
+            floor,
+        )
+
+    assert out.shape == (t_len, n_tickers)
+    return np.ascontiguousarray(out, dtype=np.float64)
