@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -63,6 +64,7 @@ from src.models.multimodal_fusion import (
 from src.models.quantile_losses import (
     STAGE1_QUANTILES,
     ESLossKind,
+    ScaleNormalizedCRPSWinklerLoss,
     ScaleNormalizedTrapezoidalCRPSLoss,
     Stage1QuantileHuberLoss,
     TailRobustDirectQuantileLoss,
@@ -138,6 +140,18 @@ STAGE1_MODEL_NAMES = frozenset(
         "itransformer_qr_msgca",
         "itransformer_tslib_msgca",
         "itransformer_tslib_direct_msgca",
+        "dlinear_s415_direct",
+        "dlinear_s415_timemmd",
+        "dlinear_s415_msgca",
+        "patchtst_s415_direct",
+        "patchtst_s415_timemmd",
+        "patchtst_s415_msgca",
+        "itransformer_s415_direct",
+        "itransformer_s415_timemmd",
+        "itransformer_s415_msgca",
+        "timexer_s415_direct",
+        "timexer_s415_timemmd",
+        "timexer_s415_msgca",
     }
 )
 _TEXT_MODEL_NAMES = frozenset(
@@ -149,6 +163,7 @@ TextEncoder = GatedAttentionMILTextEncoder | NaiveMeanTextEncoder | SetTransform
 Stage1Loss = (
     Stage1QuantileHuberLoss
     | ScaleNormalizedTrapezoidalCRPSLoss
+    | ScaleNormalizedCRPSWinklerLoss
     | TailRobustDirectQuantileLoss
 )
 
@@ -243,8 +258,8 @@ def _parse_stage1_architecture(
     else:
         fusion_mode = "none"
 
-    is_tslib_profile = "_tslib" in model_key
-    implies_direct = "_direct" in model_key
+    is_tslib_profile = ("_tslib" in model_key) or ("_s415" in model_key)
+    implies_direct = ("_direct" in model_key) or ("_s415" in model_key)
 
     if backbone_family == "timexer":
         raw_bb_mode = str(
@@ -285,11 +300,18 @@ def _model_uses_text(cfg: DictConfig) -> bool:
     return False
 
 
+def _filter_init_kwargs(cls: type[Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Filter optional constructor kwargs to those accepted by ``cls.__init__``."""
+    sig_params = inspect.signature(cls.__init__).parameters
+    return {k: v for k, v in extra.items() if k in sig_params}
+
+
 def build_model(cfg: DictConfig) -> torch.nn.Module:
     """Instantiate a Stage 1 quantile model, clean TSLib Direct model, or fusion wrapper."""
-    _, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct = (
+    model_key, backbone_family, mode, fusion_mode, is_tslib_profile, implies_direct = (
         _parse_stage1_architecture(cfg)
     )
+    is_s415 = "_s415" in model_key
     seq_len = int(cfg.data.lookback_T)
     horizon = int(cfg.data.horizon)
     quantiles = _resolve_quantiles(cfg)
@@ -313,7 +335,47 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
         cfg.model.get("fusion_dropout", 0.1 if fusion_mode == "msgca" else 0.2)
     )
     fusion_n_heads = int(cfg.model.get("fusion_n_heads", n_heads))
-    weight_text_init = float(cfg.model.get("weight_text_init", 0.0))
+    weight_text_init = float(cfg.model.get("weight_text_init", 0.05 if is_s415 else 0.0))
+    msgca_gate_init = float(cfg.model.get("msgca_gate_init", 0.05 if is_s415 else 0.0))
+    train_cfg = cfg.get("train", {})
+    lambda_text_aux = float(
+        train_cfg.get("lambda_text_aux", cfg.model.get("lambda_text_aux", 0.0))
+    )
+    ogm_alpha = float(train_cfg.get("ogm_alpha", cfg.model.get("ogm_alpha", 0.0)))
+    enable_text_aux = bool(
+        cfg.model.get("enable_text_aux", (lambda_text_aux > 0.0) or (ogm_alpha > 0.0))
+    )
+
+    student_t_df = float(cfg.model.get("student_t_df", 5.0))
+    raw_df_end = cfg.model.get("student_t_df_end", 12.0 if is_s415 else None)
+    student_t_df_end: float | None = None if raw_df_end is None else float(raw_df_end)
+    raw_res_scale = cfg.model.get("init_residual_scale", 0.1)
+    init_residual_scale: float | None = None if raw_res_scale is None else float(raw_res_scale)
+    raw_out_std = cfg.model.get("out_proj_init_std", None)
+    out_proj_init_std: float | None = None if raw_out_std is None else float(raw_out_std)
+    scale_feature_mode = str(
+        cfg.model.get("scale_feature_mode", "asym_har_v2" if is_s415 else "legacy4")
+    )
+    scale_use_enc_repr = bool(cfg.model.get("scale_use_enc_repr", is_s415))
+    use_news_scale = bool(
+        cfg.model.get("use_news_scale", is_s415 and fusion_mode in ("timemmd", "msgca"))
+    )
+    exo_subset = str(cfg.model.get("exo_subset", "all"))
+    variate_dropout = float(cfg.model.get("variate_dropout", 0.0))
+    use_var_gate = bool(cfg.model.get("use_var_gate", False))
+
+    s415_extra_kwargs: dict[str, Any] = {
+        "student_t_df": student_t_df,
+        "student_t_df_end": student_t_df_end,
+        "init_residual_scale": init_residual_scale,
+        "out_proj_init_std": out_proj_init_std,
+        "scale_feature_mode": scale_feature_mode,
+        "scale_use_enc_repr": scale_use_enc_repr,
+        "use_news_scale": use_news_scale,
+        "exo_subset": exo_subset,
+        "variate_dropout": variate_dropout,
+        "use_var_gate": use_var_gate,
+    }
 
     monotonicity_mode = str(cfg.model.get("monotonicity_mode", "chernozhukov")).strip().lower()
     if monotonicity_mode not in ("none", "softplus", "pava", "chernozhukov"):
@@ -505,6 +567,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             endo_target_only_to_exo=endo_target_only_to_exo,
             direct_head_hidden=direct_head_hidden,
             scale_source=parsed_scale_source,
+            **_filter_init_kwargs(TimeXerQR, s415_extra_kwargs),
         )
     else:
         if head_type_raw not in ("linear", "direct_iqf", "direct_htqf"):
@@ -546,6 +609,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
                 max_log_scale=max_log_scale,
                 enable_token_repr=enable_token_repr,
                 htqf_a=htqf_a,
+                **_filter_init_kwargs(DLinearQR, s415_extra_kwargs),
             )
         elif backbone_family == "patchtst":
             patchtst_use_in = bool(cfg.model.get("use_instance_norm", is_tslib_profile))
@@ -591,6 +655,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
                 scale_head_hidden=scale_head_hidden,
                 max_log_scale=max_log_scale,
                 htqf_a=htqf_a,
+                **_filter_init_kwargs(PatchTSTQR, s415_extra_kwargs),
             )
         elif backbone_family == "itransformer":
             itrans_use_in = bool(cfg.model.get("use_instance_norm", is_tslib_profile))
@@ -616,6 +681,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
                 scale_head_hidden=scale_head_hidden,
                 max_log_scale=max_log_scale,
                 htqf_a=htqf_a,
+                **_filter_init_kwargs(iTransformerQR, s415_extra_kwargs),
             )
         else:
             raise ValueError(f"Unhandled Stage 1 backbone family {backbone_family!r}")
@@ -632,6 +698,7 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             dropout=fusion_dropout,
             quantiles=quantiles,
             weight_text_init=weight_text_init,
+            use_news_scale=use_news_scale,
         )
     if fusion_mode == "msgca":
         return MSGCACrossModalFusionWrapper(
@@ -642,6 +709,9 @@ def build_model(cfg: DictConfig) -> torch.nn.Module:
             n_heads=fusion_n_heads,
             dropout=fusion_dropout,
             quantiles=quantiles,
+            msgca_gate_init=msgca_gate_init,
+            enable_text_aux=enable_text_aux,
+            use_news_scale=use_news_scale,
         )
     raise ValueError(f"Unhandled fusion_mode {fusion_mode!r}")
 
@@ -755,6 +825,18 @@ def build_stage1_loss(cfg: DictConfig) -> Stage1Loss:
             sigma_floor=float(loss_cfg.get("sigma_floor", 1e-4)),
             use_huber=bool(loss_cfg.get("use_huber", True)),
         )
+    if kind == "crps_winkler":
+        return ScaleNormalizedCRPSWinklerLoss(
+            quantiles=quantiles,
+            delta=delta,
+            alpha_interval=float(loss_cfg.get("alpha_interval", 0.10)),
+            lambda_winkler=float(loss_cfg.get("lambda_winkler", 0.05)),
+            lambda_sym_tail=float(loss_cfg.get("lambda_sym_tail", 0.0)),
+            lambda_cross=float(loss_cfg.get("lambda_cross", 0.0)),
+            scale_cross_by_delta_tau=scale_cross_by_delta_tau,
+            sigma_floor=float(loss_cfg.get("sigma_floor", 1e-4)),
+            use_huber=bool(loss_cfg.get("use_huber", True)),
+        )
     if kind == "qwcrps_es":
         es_kind_raw = str(loss_cfg.get("es_kind", "fz_sigmoid")).strip().lower()
         return TailRobustDirectQuantileLoss(
@@ -774,7 +856,8 @@ def build_stage1_loss(cfg: DictConfig) -> Stage1Loss:
             use_huber=bool(loss_cfg.get("use_huber", True)),
         )
     raise ValueError(
-        f"Stage 1 requires loss.kind in ('quantile_huber', 'crps_norm', 'qwcrps_es'), got {kind!r}"
+        "Stage 1 requires loss.kind in ('quantile_huber', 'crps_norm', 'crps_winkler', 'qwcrps_es'), "
+        f"got {kind!r}"
     )
 
 
@@ -1107,37 +1190,134 @@ def _panel_forward(
     )
 
 
-def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
-    """Compute L2 gradient norm over backbone parameters prior to gradient clipping."""
-    seen: set[int] = set()
-    sq_sum = 0.0
+_READOUT_AND_SCALE_HEAD_ATTRS: tuple[str, ...] = (
+    "direct_head",
+    "head",
+    "horizon_scale_head",
+    "neural_horizon_scale_head",
+    "htqf_head",
+    "iqf_resmoe_head",
+    "lowrank_resmoe_head",
+    "multiscale_lowrank_head",
+    "multiscale_linear_head",
+)
+
+
+def _iter_ts_backbone_encoder_params(model: torch.nn.Module) -> list[torch.nn.Parameter]:
+    """Return TS backbone encoder parameters excluding all readout/scale heads and fusion/text layers."""
     core = (
         model.backbone
         if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
         else model
     )
-    if isinstance(core, TimeXerQR):
-        for submod in (core.patch_proj, core.layers, core.exo_embed, core.enc_pool_proj):
-            if submod is None:
-                continue
+    excluded_ids: set[int] = set()
+    for attr in (
+        *_READOUT_AND_SCALE_HEAD_ATTRS,
+        "text_encoder",
+        "text_proj",
+        "text_cross_attn",
+        "text_gate",
+    ):
+        submod = getattr(core, attr, None)
+        if isinstance(submod, torch.nn.Module):
             for p in submod.parameters():
-                if id(p) in seen or p.grad is None:
-                    continue
-                seen.add(id(p))
-                sq_sum += float(p.grad.detach().float().pow(2).sum().item())
-        if (
-            isinstance(core.scale_emb, torch.nn.Parameter)
-            and core.scale_emb.grad is not None
-            and id(core.scale_emb) not in seen
-        ):
-            seen.add(id(core.scale_emb))
-            sq_sum += float(core.scale_emb.grad.detach().float().pow(2).sum().item())
-    else:
-        for p in core.parameters():
-            if id(p) in seen or p.grad is None:
-                continue
-            seen.add(id(p))
+                excluded_ids.add(id(p))
+        elif isinstance(submod, torch.nn.Parameter):
+            excluded_ids.add(id(submod))
+
+    seen: set[int] = set()
+    out: list[torch.nn.Parameter] = []
+    for p in core.parameters():
+        pid = id(p)
+        if pid in excluded_ids or pid in seen:
+            continue
+        seen.add(pid)
+        out.append(p)
+    return out
+
+
+def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
+    """Compute symmetric L2 gradient norm over TS backbone encoder parameters across all 4 backbones."""
+    sq_sum = 0.0
+    for p in _iter_ts_backbone_encoder_params(model):
+        if p.grad is not None:
             sq_sum += float(p.grad.detach().float().pow(2).sum().item())
+    return math.sqrt(sq_sum)
+
+
+def _compute_direct_head_grad_norm(model: torch.nn.Module) -> float:
+    """Compute L2 gradient norm over readout and horizon-scale head parameters."""
+    core = (
+        model.backbone
+        if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
+        else model
+    )
+    seen: set[int] = set()
+    sq_sum = 0.0
+    for attr in _READOUT_AND_SCALE_HEAD_ATTRS:
+        submod = getattr(core, attr, None)
+        if isinstance(submod, torch.nn.Module):
+            for p in submod.parameters():
+                pid = id(p)
+                if pid in seen or p.grad is None:
+                    continue
+                seen.add(pid)
+                sq_sum += float(p.grad.detach().float().pow(2).sum().item())
+    return math.sqrt(sq_sum)
+
+
+def _compute_text_grad_norm(
+    model: torch.nn.Module,
+    text_encoder: TextEncoder | None = None,
+) -> float:
+    """Compute L2 gradient norm over text encoder, fusion layers, and news-to-scale parameters."""
+    seen: set[int] = set()
+    sq_sum = 0.0
+
+    def _accum_module(mod: object) -> None:
+        nonlocal sq_sum
+        if isinstance(mod, torch.nn.Parameter):
+            pid = id(mod)
+            if pid not in seen and mod.grad is not None:
+                seen.add(pid)
+                sq_sum += float(mod.grad.detach().float().pow(2).sum().item())
+        elif isinstance(mod, torch.nn.Module):
+            for p in mod.parameters():
+                pid = id(p)
+                if pid in seen or p.grad is None:
+                    continue
+                seen.add(pid)
+                sq_sum += float(p.grad.detach().float().pow(2).sum().item())
+
+    if text_encoder is not None:
+        _accum_module(text_encoder)
+
+    if isinstance(model, TimeMMDLateFusionWrapper):
+        for attr in ("text_proj", "temporal_pool", "text_head", "weight_text"):
+            _accum_module(getattr(model, attr, None))
+    elif isinstance(model, MSGCACrossModalFusionWrapper):
+        for attr in (
+            "text_in_proj",
+            "cross_attn",
+            "attn_norm",
+            "proj_a",
+            "proj_b",
+            "msgca_gate",
+            "text_aux_head",
+        ):
+            _accum_module(getattr(model, attr, None))
+
+    core = (
+        model.backbone
+        if isinstance(model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper))
+        else model
+    )
+    for scale_attr in ("horizon_scale_head", "neural_horizon_scale_head"):
+        scale_head = getattr(core, scale_attr, None)
+        if isinstance(scale_head, torch.nn.Module):
+            _accum_module(getattr(scale_head, "news_scale_mlp", None))
+            _accum_module(getattr(scale_head, "alpha_news", None))
+
     return math.sqrt(sq_sum)
 
 
@@ -1193,6 +1373,22 @@ def _evaluate_criterion(
     scale_sigma: torch.Tensor | None,
     center_mu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
+    if isinstance(criterion, ScaleNormalizedCRPSWinklerLoss):
+        loss_val, raw_metrics = criterion(
+            preds,
+            target,
+            valid_mask=valid_mask,
+            scale_sigma=scale_sigma,
+            center_mu=center_mu,
+        )
+        metrics: dict[str, float] = {
+            **raw_metrics,
+            "l_total": float(raw_metrics["loss_total"]),
+            "l_huber": float(raw_metrics["crps_norm"]),
+            "l_cross": float(raw_metrics["crossing_penalty"]),
+            "crossing_rate": 0.0,
+        }
+        return loss_val, metrics
     if isinstance(criterion, TailRobustDirectQuantileLoss):
         return criterion(
             preds,
@@ -1277,6 +1473,28 @@ def compute_causal_train_recency_weights(
     return raw_w / mean_raw_w
 
 
+def _clear_fusion_branch_cache(model: torch.nn.Module) -> None:
+    clear_fn = getattr(model, "clear_branch_cache", None)
+    if callable(clear_fn):
+        clear_fn()
+
+
+def compute_ogm_k_ts(loss_txt: float, loss_ts: float, ogm_alpha: float) -> float:
+    """Compute OGM-GE TS-backbone gradient modulation coefficient ``k_t^ts`` in ``(0, 1]``.
+
+    Grounded in [models/multimodal/Peng_2022_OGM_GE_Balanced_Multimodal.pdf | p. 4 | Eqs. (8)-(11)]:
+    adapts modality discrepancy ratio ``rho_ts = (L_txt + eps) / (L_ts + eps)`` for quantile
+    regression; when TS dominates (``rho_ts > 1``), attenuates TS encoder gradients by
+    ``1 - tanh(alpha * clip(rho_ts - 1, 0, 2))``.
+    """
+    if ogm_alpha <= 0.0:
+        return 1.0
+    rho_ts = float((float(loss_txt) + 1e-6) / (float(loss_ts) + 1e-6))
+    if rho_ts <= 1.0:
+        return 1.0
+    return float(1.0 - math.tanh(float(ogm_alpha) * min(max(rho_ts - 1.0, 0.0), 2.0)))
+
+
 def train_stage1_epoch(
     model: torch.nn.Module,
     text_encoder: TextEncoder | None,
@@ -1290,6 +1508,9 @@ def train_stage1_epoch(
     recency_halflife_days: float | None = None,
     train_end_indices: Sequence[int] | np.ndarray | torch.Tensor | None = None,
     use_frozen_gjr_anchor: bool = True,
+    lambda_text_aux: float = 0.0,
+    ogm_alpha: float = 0.0,
+    ogm_ge_std: float = 0.0,
 ) -> dict[str, float]:
     """Run one Stage 1 panel training epoch jointly updating model and optional text_encoder."""
     model.train()
@@ -1314,6 +1535,20 @@ def train_stage1_epoch(
             else _resolve_loader_sample_indices(loader)
         )
 
+    use_multimodal_aux = isinstance(
+        model, (TimeMMDLateFusionWrapper, MSGCACrossModalFusionWrapper)
+    ) and (float(lambda_text_aux) > 0.0 or float(ogm_alpha) > 0.0)
+    aux_crps_fn: ScaleNormalizedTrapezoidalCRPSLoss | None = (
+        ScaleNormalizedTrapezoidalCRPSLoss(
+            quantiles=criterion.quantiles,
+            delta=1e-3,
+            lambda_cross=0.0,
+            tail_weight=0.0,
+        ).to(device)
+        if use_multimodal_aux
+        else None
+    )
+
     sum_total = 0.0
     sum_huber = 0.0
     sum_es = 0.0
@@ -1322,7 +1557,12 @@ def train_stage1_epoch(
     sum_aux_res = 0.0
     sum_aux_lb = 0.0
     sum_aux_smooth = 0.0
+    sum_text_aux = 0.0
+    sum_ogm_k_ts = 0.0
+    n_ogm_steps = 0
     step0_backbone_grad_norm = 0.0
+    step0_text_grad_norm = 0.0
+    step0_direct_head_grad_norm = 0.0
     n_batches = 0
 
     params: list[torch.nn.Parameter] = list(model.parameters())
@@ -1338,6 +1578,7 @@ def train_stage1_epoch(
         )
         optimizer.zero_grad(set_to_none=True)
         _clear_timexer_aux_cache(model)
+        _clear_fusion_branch_cache(model)
         preds = _panel_forward(model, unpacked)  # [B_dates, N, H, Q]
         assert preds.shape[:3] == unpacked.y.shape, (
             f"Expected preds leading shape {tuple(unpacked.y.shape)}, got {tuple(preds.shape[:3])}"
@@ -1441,14 +1682,64 @@ def train_stage1_epoch(
             step_aux_lb = 0.0
             step_aux_smooth = 0.0
 
-        if not torch.isfinite(total_loss):
-            _clear_timexer_aux_cache(model)
-            raise FloatingPointError(f"Non-finite training loss encountered: {total_loss.item()}")
+        step_text_aux = 0.0
+        k_ts = 1.0
+        try:
+            if use_multimodal_aux and aux_crps_fn is not None:
+                get_branch_fn = getattr(model, "get_latest_branch_predictions", None)
+                branch_preds = get_branch_fn() if callable(get_branch_fn) else None
+                if branch_preds is not None:
+                    q_hat_ts_det, q_hat_txt_live, win_has_news_mask = branch_preds
+                    news_valid_mask = win_has_news_mask.to(
+                        device=unpacked.is_tradable.device, dtype=torch.bool
+                    ) & unpacked.is_tradable.to(dtype=torch.bool)
+                    if bool(news_valid_mask.any()):
+                        loss_text_aux, _ = aux_crps_fn(
+                            q_hat_txt_live,
+                            unpacked.y,
+                            valid_mask=news_valid_mask,
+                            scale_sigma=scale_sigma,
+                        )
+                        step_text_aux = float(loss_text_aux.detach().item())
+                        if float(lambda_text_aux) > 0.0:
+                            total_loss = total_loss + float(lambda_text_aux) * loss_text_aux
+                        if float(ogm_alpha) > 0.0:
+                            with torch.no_grad():
+                                loss_ts_det, _ = aux_crps_fn(
+                                    q_hat_ts_det,
+                                    unpacked.y,
+                                    valid_mask=news_valid_mask,
+                                    scale_sigma=scale_sigma,
+                                )
+                            k_ts = compute_ogm_k_ts(
+                                step_text_aux,
+                                float(loss_ts_det.detach().item()),
+                                float(ogm_alpha),
+                            )
+                            sum_ogm_k_ts += k_ts
+                            n_ogm_steps += 1
 
-        total_loss.backward()
-        _clear_timexer_aux_cache(model)
+            if not torch.isfinite(total_loss):
+                raise FloatingPointError(
+                    f"Non-finite training loss encountered: {total_loss.item()}"
+                )
+
+            total_loss.backward()
+        finally:
+            _clear_timexer_aux_cache(model)
+            _clear_fusion_branch_cache(model)
+
+        if float(ogm_alpha) > 0.0 and k_ts < 1.0:
+            for p in _iter_ts_backbone_encoder_params(model):
+                if p.grad is not None:
+                    p.grad.mul_(k_ts)
+                    if float(ogm_ge_std) > 0.0:
+                        p.grad.add_(torch.randn_like(p.grad) * float(ogm_ge_std))
+
         if n_batches == 0:
             step0_backbone_grad_norm = _compute_backbone_grad_norm(model)
+            step0_text_grad_norm = _compute_text_grad_norm(model, text_encoder)
+            step0_direct_head_grad_norm = _compute_direct_head_grad_norm(model)
         if grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(params, float(grad_clip))
         optimizer.step()
@@ -1461,6 +1752,7 @@ def train_stage1_epoch(
         sum_aux_res += step_aux_res
         sum_aux_lb += step_aux_lb
         sum_aux_smooth += step_aux_smooth
+        sum_text_aux += step_text_aux
         n_batches += 1
 
     denom = max(n_batches, 1)
@@ -1474,7 +1766,15 @@ def train_stage1_epoch(
         "l_aux_lb": sum_aux_lb / denom,
         "l_aux_smooth": sum_aux_smooth / denom,
         "grad_norm_backbone_step0": step0_backbone_grad_norm,
+        "grad_norm_text_step0": step0_text_grad_norm,
+        "grad_norm_direct_head_step0": step0_direct_head_grad_norm,
     }
+    if use_multimodal_aux:
+        out_stats["loss_text_aux_mean"] = sum_text_aux / denom
+        if float(ogm_alpha) > 0.0:
+            out_stats["ogm_k_ts_mean"] = (
+                sum_ogm_k_ts / float(n_ogm_steps) if n_ogm_steps > 0 else 1.0
+            )
     if isinstance(criterion, TailRobustDirectQuantileLoss):
         out_stats["l_qwcrps"] = sum_huber / denom
         out_stats["l_es"] = sum_es / denom
@@ -1649,6 +1949,8 @@ def evaluate_stage1_panel(
     denom = max(n_batches, 1)
     metrics: dict[str, float] = {
         "loss": sum_total / denom,
+        "loss_total": sum_total / denom,
+        "crps_winkler": sum_total / denom,
         "l_total": sum_total / denom,
         "l_huber": sum_huber / denom,
         "l_cross": sum_cross / denom,
@@ -1656,6 +1958,15 @@ def evaluate_stage1_panel(
         "crps_norm": float(crps_norm_val.detach().item()),
         **scores,
     }
+    if isinstance(criterion, ScaleNormalizedCRPSWinklerLoss):
+        winkler_norm_val, winkler_metrics = criterion(
+            preds_cat,
+            targets_cat,
+            valid_mask=valid_cat,
+            scale_sigma=sigma_panel_cat,
+        )
+        metrics["winkler_norm"] = float(winkler_metrics["winkler_norm"])
+        metrics["crps_winkler"] = float(winkler_norm_val.detach().item())
     if isinstance(criterion, TailRobustDirectQuantileLoss):
         metrics["l_qwcrps"] = sum_huber / denom
         metrics["l_es"] = sum_es / denom
@@ -2036,10 +2347,17 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
     raw_exo_clip = cfg.data.get("exo_clip", 10.0)
     exo_clip = None if raw_exo_clip is None else float(raw_exo_clip)
     revin_vol_mode = str(cfg.data.get("revin_vol_mode", "window_std")).strip().lower()
-    if revin_vol_mode not in ("window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"):
+    if revin_vol_mode not in (
+        "window_std",
+        "ewma",
+        "gjr_ewma",
+        "gjr_garch_frozen",
+        "ewma_full",
+        "pdv_asym",
+    ):
         raise ValueError(
             f"Unsupported data.revin_vol_mode {revin_vol_mode!r}; "
-            "expected 'window_std', 'ewma', 'gjr_ewma', or 'gjr_garch_frozen'"
+            "expected 'window_std', 'ewma', 'gjr_ewma', 'gjr_garch_frozen', 'ewma_full', or 'pdv_asym'"
         )
     revin_ewma_span = int(cfg.data.get("revin_ewma_span", 20))
     zero_drift_denorm = bool(cfg.data.get("zero_drift_denorm", False))
@@ -2117,7 +2435,15 @@ def build_stage1_panel_loaders(cfg: DictConfig) -> tuple[DataLoader, DataLoader,
             horizon=horizon,
             quantiles=quantiles,
             revin_vol_mode=cast(
-                Literal["window_std", "ewma", "gjr_ewma", "gjr_garch_frozen"], revin_vol_mode
+                Literal[
+                    "window_std",
+                    "ewma",
+                    "gjr_ewma",
+                    "gjr_garch_frozen",
+                    "ewma_full",
+                    "pdv_asym",
+                ],
+                revin_vol_mode,
             ),
             revin_ewma_span=revin_ewma_span,
             zero_drift_denorm=zero_drift_denorm,
@@ -2574,10 +2900,19 @@ def run_stage1_training(
         allow_epoch0_checkpoint = (
             is_anchor_residual_head if raw_allow_ep0 is None else bool(raw_allow_ep0)
         )
+        lambda_text_aux = float(
+            cfg.train.get("lambda_text_aux", cfg.model.get("lambda_text_aux", 0.0))
+        )
+        ogm_alpha = float(cfg.train.get("ogm_alpha", cfg.model.get("ogm_alpha", 0.0)))
+        ogm_ge_std = float(cfg.train.get("ogm_ge_std", cfg.model.get("ogm_ge_std", 0.0)))
         best_val = float("inf")
         best_epoch = 0
         epochs_trained = 0
         step0_backbone_grad_norm = 0.0
+        step0_text_grad_norm = 0.0
+        step0_direct_head_grad_norm = 0.0
+        last_ogm_k_ts_mean: float | None = None
+        last_loss_text_aux_mean: float | None = None
         patience_left = patience
         top_k_states: list[
             tuple[float, int, dict[str, torch.Tensor], dict[str, torch.Tensor] | None]
@@ -2667,12 +3002,25 @@ def run_stage1_training(
                     text_bag_store=text_bag_store,
                     recency_halflife_days=recency_halflife_days,
                     use_frozen_gjr_anchor=use_frozen_gjr_anchor,
+                    lambda_text_aux=lambda_text_aux,
+                    ogm_alpha=ogm_alpha,
+                    ogm_ge_std=ogm_ge_std,
                 )
                 epochs_trained = epoch
                 if epoch == 1:
                     step0_backbone_grad_norm = float(
                         train_stats.get("grad_norm_backbone_step0", 0.0)
                     )
+                    step0_text_grad_norm = float(
+                        train_stats.get("grad_norm_text_step0", 0.0)
+                    )
+                    step0_direct_head_grad_norm = float(
+                        train_stats.get("grad_norm_direct_head_step0", 0.0)
+                    )
+                if "ogm_k_ts_mean" in train_stats:
+                    last_ogm_k_ts_mean = float(train_stats["ogm_k_ts_mean"])
+                if "loss_text_aux_mean" in train_stats:
+                    last_loss_text_aux_mean = float(train_stats["loss_text_aux_mean"])
                 if scheduler is not None:
                     scheduler.step()
                 if _has_non_finite_metric(train_stats):
@@ -2859,7 +3207,13 @@ def run_stage1_training(
                 "epoch_0_val1_crps": epoch_0_val1_crps,
                 "epoch_0_val1_crps_norm": epoch_0_val1_crps_norm,
                 "grad_norm_backbone_step0": step0_backbone_grad_norm,
+                "grad_norm_text_step0": step0_text_grad_norm,
+                "grad_norm_direct_head_step0": step0_direct_head_grad_norm,
             }
+            if last_ogm_k_ts_mean is not None:
+                combined["ogm_k_ts_mean"] = last_ogm_k_ts_mean
+            if last_loss_text_aux_mean is not None:
+                combined["loss_text_aux_mean"] = last_loss_text_aux_mean
 
             combined.update(_extract_head_diagnostics(model))
             combined.update(_extract_fusion_diagnostics(model))

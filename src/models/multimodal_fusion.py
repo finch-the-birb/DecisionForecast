@@ -3,11 +3,16 @@
 Grounded in:
 - [models/multimodal/Time-MMD.pdf | pp. 7, 26 | Sec. 3, Fig. 5, App. J]
 - [models/multimodal/MSGCA_2024_Multimodal_Gated_Cross_Attention.pdf | pp. 6-7 | Eqs. (10)-(14)]
+- [models/multimodal/Peng_2022_OGM_GE_Balanced_Multimodal.pdf | p. 4 | Eqs. (8)-(11)]
+- [models/multimodal/Rahimikia_2024_Realised_Volatility_Word_Embedding.pdf | pp. 1, 6 | Sec. 1-2]
+- [models/TSmodels/Bachlechner_2021_ReZero.pdf | p. 3 | Eq. (4)]
 - [docs/specs/SPEC-SPRINT-4.14-TSLIB-PARITY-DIRECT-TIMEMMD.md | Sec. 4.1-4.2]
+- [docs/specs/SPEC-SPRINT-4.15-SCALE-DYNAMICS-AND-MULTIMODAL-REMEDIATION.md | Sec. 3.4]
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Sequence
 from typing import Any, Protocol, cast
@@ -16,8 +21,10 @@ import torch
 from torch import nn
 
 from src.models.direct_quantile_heads import (
+    NEWS_SCALE_FEAT_DIM,
     DirectHTQFHead,
     DirectIQFHead,
+    NeuralHorizonScaleHead,
     compute_causal_revin_regime_stats,
 )
 from src.models.quantile_losses import STAGE1_QUANTILES, _validate_quantiles
@@ -100,6 +107,181 @@ def _sinusoidal_pos_encoding(seq_len: int, d_model: int) -> torch.Tensor:
     if d_model > 1:
         pe[:, 1::2] = torch.cos(position * div_term[: d_model // 2])
     return pe.unsqueeze(0)
+
+
+def compute_causal_news_scale_feats(
+    x_text_clean: torch.Tensor,
+    txt_repr: torch.Tensor,
+    day_has_news: torch.Tensor,
+    win_has_news_2d: torch.Tensor,
+) -> torch.Tensor:
+    """Build 4D causal news-volatility features ``[B, 4]`` for ``NeuralHorizonScaleHead``.
+
+    Grounded in [models/multimodal/Rahimikia_2024_Realised_Volatility_Word_Embedding.pdf | pp. 1, 6 | Sec. 1-2]:
+    news activity and text representation magnitude complement historical volatility without
+    perturbing empty-news windows (all 4 slots are multiplied by ``win_has_news_2d``).
+    """
+    bsz = x_text_clean.size(0)
+    dtype = x_text_clean.dtype
+    device = x_text_clean.device
+
+    win_mask = win_has_news_2d.to(device=device, dtype=dtype)
+    if win_mask.ndim == 1:
+        win_mask = win_mask.unsqueeze(-1)
+    assert win_mask.shape == (bsz, 1), f"Expected win_has_news_2d {(bsz, 1)}, got {tuple(win_mask.shape)}"
+
+    log1p_msg_vol = torch.log1p(
+        x_text_clean[:, :, -1].clamp_min(0.0).sum(dim=1, keepdim=True)
+    ).clamp_max(10.0)  # [B, 1]
+    txt_l2_norm = (
+        txt_repr.to(device=device, dtype=dtype).norm(dim=-1, keepdim=True)
+        / math.sqrt(max(txt_repr.size(-1), 1))
+    ).clamp_max(10.0)  # [B, 1]
+    if day_has_news.ndim == 3:
+        last_day_has_news = day_has_news[:, -1, :].to(device=device, dtype=dtype)  # [B, 1]
+    else:
+        last_day_has_news = day_has_news[:, -1:].to(device=device, dtype=dtype)  # [B, 1]
+
+    feats = torch.cat(
+        [log1p_msg_vol, win_mask, txt_l2_norm, last_day_has_news],
+        dim=-1,
+    ) * win_mask  # [B, 4]
+    assert feats.shape == (bsz, NEWS_SCALE_FEAT_DIM)
+    return feats
+
+
+def _get_backbone_scale_head(backbone: nn.Module) -> NeuralHorizonScaleHead | None:
+    scale_head = getattr(backbone, "horizon_scale_head", None)
+    if isinstance(scale_head, NeuralHorizonScaleHead):
+        return scale_head
+    scale_head = getattr(backbone, "neural_horizon_scale_head", None)
+    if isinstance(scale_head, NeuralHorizonScaleHead):
+        return scale_head
+    return None
+
+
+def _denormalize_with_context(
+    backbone: nn.Module,
+    q_tilde: torch.Tensor,
+    *,
+    x_endo: torch.Tensor,
+    x_exo: torch.Tensor | None,
+    revin_mu: torch.Tensor | None,
+    revin_sigma: torch.Tensor | None,
+    gjr_cum_sigma: torch.Tensor | None,
+    regime_stats: torch.Tensor | None,
+    h_enc: torch.Tensor | None,
+    news_scale_feats: torch.Tensor | None,
+    h_steps_buf: torch.Tensor,
+    sqrt_h_buf: torch.Tensor,
+    is_training: bool,
+    apply_eval_sort: bool = True,
+) -> torch.Tensor:
+    """Denormalize ``q_tilde [B, H, Q]`` passing ``h_enc`` & ``news_scale_feats`` when supported."""
+    denorm_fn = getattr(backbone, "denormalize_standardized", None)
+    if callable(denorm_fn):
+        params = inspect.signature(denorm_fn).parameters
+        if "news_scale_feats" in params:
+            return cast(
+                torch.Tensor,
+                denorm_fn(
+                    q_tilde,
+                    x_endo=x_endo,
+                    x_exo=x_exo,
+                    revin_mu=revin_mu,
+                    revin_sigma=revin_sigma,
+                    gjr_cum_sigma=gjr_cum_sigma,
+                    regime_stats=regime_stats,
+                    h_enc=h_enc,
+                    news_scale_feats=news_scale_feats,
+                    apply_eval_sort=apply_eval_sort,
+                ),
+            )
+        if (news_scale_feats is not None or h_enc is not None) and (
+            revin_mu is not None and revin_sigma is not None
+        ):
+            scale_head = _get_backbone_scale_head(backbone)
+            if scale_head is not None:
+                bsz = q_tilde.size(0)
+                sigma_h = scale_head(
+                    x_endo=x_endo,
+                    x_exo=x_exo,
+                    revin_sigma=revin_sigma,
+                    gjr_cum_sigma=gjr_cum_sigma,
+                    regime_stats=regime_stats,
+                    h_enc=h_enc,
+                    news_scale_feats=news_scale_feats,
+                )  # [B, H]
+                mu = revin_mu.to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
+                h_steps = h_steps_buf.to(device=q_tilde.device, dtype=q_tilde.dtype)
+                q_hat = h_steps * mu + sigma_h.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(
+                    -1
+                ) * q_tilde
+                if apply_eval_sort and not is_training:
+                    q_hat = torch.sort(q_hat, dim=-1).values
+                return q_hat
+        return cast(
+            torch.Tensor,
+            denorm_fn(
+                q_tilde,
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=regime_stats,
+                apply_eval_sort=apply_eval_sort,
+            ),
+        )
+    q_hat = _diffusion_denormalize(q_tilde, revin_mu, revin_sigma, h_steps_buf, sqrt_h_buf)
+    if apply_eval_sort and not is_training:
+        q_hat = torch.sort(q_hat, dim=-1).values
+    return q_hat
+
+
+def _denormalize_detached_scale(
+    backbone: nn.Module,
+    q_tilde: torch.Tensor,
+    *,
+    x_endo: torch.Tensor,
+    x_exo: torch.Tensor | None,
+    revin_mu: torch.Tensor | None,
+    revin_sigma: torch.Tensor | None,
+    gjr_cum_sigma: torch.Tensor | None,
+    regime_stats: torch.Tensor | None,
+    h_enc: torch.Tensor | None,
+    news_scale_feats: torch.Tensor | None,
+    h_steps_buf: torch.Tensor,
+    sqrt_h_buf: torch.Tensor,
+) -> torch.Tensor:
+    """Denormalize branch quantiles using strictly detached scale so gradients stay in the branch."""
+    if revin_mu is None or revin_sigma is None:
+        return q_tilde
+    scale_head = _get_backbone_scale_head(backbone)
+    if scale_head is not None:
+        bsz = q_tilde.size(0)
+        with torch.no_grad():
+            sigma_h_det = scale_head(
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=regime_stats,
+                h_enc=None if h_enc is None else h_enc.detach(),
+                news_scale_feats=None if news_scale_feats is None else news_scale_feats.detach(),
+            ).detach()
+        mu = revin_mu.detach().to(device=q_tilde.device, dtype=q_tilde.dtype).view(bsz, 1, 1)
+        h_steps = h_steps_buf.to(device=q_tilde.device, dtype=q_tilde.dtype)
+        return h_steps * mu + sigma_h_det.to(device=q_tilde.device, dtype=q_tilde.dtype).unsqueeze(
+            -1
+        ) * q_tilde
+    return _diffusion_denormalize(
+        q_tilde,
+        revin_mu.detach(),
+        revin_sigma.detach(),
+        h_steps_buf,
+        sqrt_h_buf,
+    )
 
 
 def _resolve_backbone_regime_stats(
@@ -196,6 +378,14 @@ def _forward_fusion_panel_adapter(
         gjr_cum_sigma=gjr_flat,
         regime_stats=regime_flat,
     )
+    cached_branch = getattr(module, "_latest_branch_preds", None)
+    if cached_branch is not None:
+        q_ts_flat, q_txt_flat, win_news_flat = cached_branch
+        cast(Any, module)._latest_branch_preds = (
+            q_ts_flat.reshape(b_dates, n_assets, horizon, n_quantiles),
+            q_txt_flat.reshape(b_dates, n_assets, horizon, n_quantiles),
+            win_news_flat.reshape(b_dates, n_assets),
+        )
     out = out_flat.reshape(b_dates, n_assets, horizon, n_quantiles)
     assert out.shape == (b_dates, n_assets, horizon, n_quantiles)
     return out
@@ -226,6 +416,8 @@ class TimeMMDLateFusionWrapper(nn.Module):
         dropout: float = 0.2,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         weight_text_init: float = 0.0,
+        *,
+        use_news_scale: bool = False,
     ) -> None:
         super().__init__()
         if int(seq_len) < 1 or int(horizon) < 1 or int(d_text) < 1 or int(hidden_dim) < 1:
@@ -243,6 +435,8 @@ class TimeMMDLateFusionWrapper(nn.Module):
         self.dropout_p = float(dropout)
         self.quantiles = _validate_quantiles(quantiles)
         self.n_quantiles = len(self.quantiles)
+        self.use_news_scale = bool(use_news_scale)
+        self._latest_branch_preds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
         backbone_horizon = getattr(backbone, "horizon", None)
         if backbone_horizon is not None and int(backbone_horizon) != self.horizon:
@@ -287,6 +481,16 @@ class TimeMMDLateFusionWrapper(nn.Module):
             "timemmd_weight_num_mean": float(self.weight_num.detach().float().mean().item()),
             "timemmd_weight_text_mean": float(self.weight_text.detach().float().mean().item()),
         }
+
+    def get_latest_branch_predictions(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return cached ``(q_hat_ts_detached, q_hat_txt_live, win_has_news_bool)`` from train()."""
+        return self._latest_branch_preds
+
+    def clear_branch_cache(self) -> None:
+        """Clear cached unimodal branch predictions to release autograd graph references."""
+        self._latest_branch_preds = None
 
     def _forward_backbone_standardized(
         self,
@@ -360,7 +564,12 @@ class TimeMMDLateFusionWrapper(nn.Module):
 
         w_num = self.weight_num.to(device=x_endo.device, dtype=x_endo.dtype)
         w_txt = self.weight_text.to(device=x_endo.device, dtype=x_endo.dtype)
+        win_has_news_b = day_has_news.any(dim=1, keepdim=True)  # [B, 1, 1] bool
         txt_scale = w_txt * win_has_news  # [B, 1, 1]
+
+        h_repr: torch.Tensor | None = None
+        q_tilde_ts_det: torch.Tensor | None = None
+        q_tilde_txt_live: torch.Tensor | None = None
 
         if isinstance(direct_head, DirectIQFHead) and callable(encode_repr_fn):
             h_repr = cast(
@@ -376,8 +585,11 @@ class TimeMMDLateFusionWrapper(nn.Module):
             a_txt = txt_out.to(device=a_num.device, dtype=a_num.dtype).reshape(
                 bsz, self.horizon, self.n_quantiles
             )
-            a_fused = w_num * a_num + txt_scale * a_txt
+            a_fused = torch.where(win_has_news_b, w_num * a_num + txt_scale * a_txt, a_num)
             q_tilde = direct_head.reconstruct_from_logits(a_fused)  # [B, H, Q]
+            if self.training:
+                q_tilde_ts_det = direct_head.reconstruct_from_logits(a_num.detach())
+                q_tilde_txt_live = direct_head.reconstruct_from_logits(a_txt)
         elif isinstance(direct_head, DirectHTQFHead) and callable(encode_repr_fn):
             h_repr = cast(
                 torch.Tensor,
@@ -392,8 +604,11 @@ class TimeMMDLateFusionWrapper(nn.Module):
             p_txt = txt_out.to(device=p_num.device, dtype=p_num.dtype).reshape(
                 bsz, self.horizon, 4
             )
-            p_fused = w_num * p_num + txt_scale * p_txt
+            p_fused = torch.where(win_has_news_b, w_num * p_num + txt_scale * p_txt, p_num)
             q_tilde = direct_head.reconstruct_from_params(p_fused)  # [B, H, Q]
+            if self.training:
+                q_tilde_ts_det = direct_head.reconstruct_from_params(p_num.detach())
+                q_tilde_txt_live = direct_head.reconstruct_from_params(p_txt)
         else:
             q_num_tilde = self._forward_backbone_standardized(
                 x_endo,
@@ -405,7 +620,23 @@ class TimeMMDLateFusionWrapper(nn.Module):
             q_txt_tilde = txt_out.to(device=q_num_tilde.device, dtype=q_num_tilde.dtype).reshape(
                 bsz, self.horizon, self.n_quantiles
             )
-            q_tilde = w_num * q_num_tilde + txt_scale * q_txt_tilde
+            q_tilde = torch.where(
+                win_has_news_b, w_num * q_num_tilde + txt_scale * q_txt_tilde, q_num_tilde
+            )
+            if self.training:
+                q_tilde_ts_det = q_num_tilde.detach()
+                q_tilde_txt_live = q_txt_tilde
+
+        news_scale_feats: torch.Tensor | None = (
+            compute_causal_news_scale_feats(
+                x_text_clean,
+                txt_pooled,
+                day_has_news,
+                win_has_news.squeeze(-1),
+            )
+            if self.use_news_scale
+            else None
+        )
 
         if torch.is_grad_enabled() and not bool(day_has_news.any()):
             zero_touch = 0.0 * sum(
@@ -419,27 +650,56 @@ class TimeMMDLateFusionWrapper(nn.Module):
             )
             q_tilde = q_tilde + zero_touch.to(device=q_tilde.device, dtype=q_tilde.dtype)
 
-        denorm_fn = getattr(self.backbone, "denormalize_standardized", None)
-        if callable(denorm_fn):
-            q_hat = cast(
-                torch.Tensor,
-                denorm_fn(
-                    q_tilde,
-                    x_endo=x_endo,
-                    x_exo=x_exo,
-                    revin_mu=revin_mu,
-                    revin_sigma=revin_sigma,
-                    gjr_cum_sigma=gjr_cum_sigma,
-                    regime_stats=resolved_regime,
-                    apply_eval_sort=True,
-                ),
+        q_hat = _denormalize_with_context(
+            self.backbone,
+            q_tilde,
+            x_endo=x_endo,
+            x_exo=x_exo,
+            revin_mu=revin_mu,
+            revin_sigma=revin_sigma,
+            gjr_cum_sigma=gjr_cum_sigma,
+            regime_stats=resolved_regime,
+            h_enc=h_repr,
+            news_scale_feats=news_scale_feats,
+            h_steps_buf=self._h_steps,
+            sqrt_h_buf=self._sqrt_h_steps,
+            is_training=self.training,
+            apply_eval_sort=True,
+        )
+
+        if self.training and q_tilde_ts_det is not None and q_tilde_txt_live is not None:
+            q_hat_ts_det = _denormalize_detached_scale(
+                self.backbone,
+                q_tilde_ts_det,
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=resolved_regime,
+                h_enc=h_repr,
+                news_scale_feats=news_scale_feats,
+                h_steps_buf=self._h_steps,
+                sqrt_h_buf=self._sqrt_h_steps,
             )
+            q_hat_txt_live = _denormalize_detached_scale(
+                self.backbone,
+                q_tilde_txt_live,
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=resolved_regime,
+                h_enc=h_repr,
+                news_scale_feats=news_scale_feats,
+                h_steps_buf=self._h_steps,
+                sqrt_h_buf=self._sqrt_h_steps,
+            )
+            win_has_news_bool = day_has_news.any(dim=1).squeeze(-1)  # [B] bool
+            self._latest_branch_preds = (q_hat_ts_det, q_hat_txt_live, win_has_news_bool)
         else:
-            q_hat = _diffusion_denormalize(
-                q_tilde, revin_mu, revin_sigma, self._h_steps, self._sqrt_h_steps
-            )
-            if not self.training:
-                q_hat = torch.sort(q_hat, dim=-1).values
+            self._latest_branch_preds = None
 
         assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
         return q_hat
@@ -499,12 +759,18 @@ class MSGCACrossModalFusionWrapper(nn.Module):
         n_heads: int = 4,
         dropout: float = 0.1,
         quantiles: Sequence[float] = STAGE1_QUANTILES,
+        *,
+        msgca_gate_init: float = 0.0,
+        enable_text_aux: bool = False,
+        use_news_scale: bool = False,
     ) -> None:
         super().__init__()
         if int(seq_len) < 1 or int(horizon) < 1 or int(d_text) < 1 or int(n_heads) < 1:
             raise ValueError("seq_len, horizon, d_text, and n_heads must be >= 1")
         if not (0.0 <= float(dropout) < 1.0):
             raise ValueError(f"dropout must lie in [0, 1), got {dropout}")
+        if not math.isfinite(float(msgca_gate_init)):
+            raise ValueError(f"msgca_gate_init must be finite, got {msgca_gate_init!r}")
 
         for req_attr in (
             "d_token",
@@ -574,7 +840,21 @@ class MSGCACrossModalFusionWrapper(nn.Module):
         self.attn_norm = nn.LayerNorm(self.d_token)
         self.proj_a = nn.Linear(self.d_token, self.d_token)
         self.proj_b = nn.Linear(self.d_token, self.d_token)
-        self.msgca_gate = nn.Parameter(torch.zeros(1))
+        # [Bachlechner_2021_ReZero.pdf | p. 3 | Eq. (4)] Configurable gate init (0.0 legacy, 0.05 Sprint 4.15)
+        self.msgca_gate = nn.Parameter(torch.full((1,), float(msgca_gate_init)))
+        self.enable_text_aux = bool(enable_text_aux)
+        self.use_news_scale = bool(use_news_scale)
+        self._latest_branch_preds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+        direct_head = getattr(self.backbone, "direct_head", None)
+        text_out_dim = (
+            self.horizon * 4
+            if isinstance(direct_head, DirectHTQFHead)
+            else self.horizon * self.n_quantiles
+        )
+        self.text_aux_head: nn.Linear | None = (
+            nn.Linear(self.d_token, text_out_dim) if self.enable_text_aux else None
+        )
         _register_horizon_buffers(self, self.horizon)
 
     def get_fusion_diagnostics(self) -> dict[str, float]:
@@ -585,6 +865,16 @@ class MSGCACrossModalFusionWrapper(nn.Module):
             "msgca_gate_raw": gate_raw,
             "msgca_gate_tanh": gate_tanh,
         }
+
+    def get_latest_branch_predictions(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return cached ``(q_hat_ts_detached, q_hat_txt_live, win_has_news_bool)`` from train()."""
+        return self._latest_branch_preds
+
+    def clear_branch_cache(self) -> None:
+        """Clear cached unimodal branch predictions to release autograd graph references."""
+        self._latest_branch_preds = None
 
     def forward(
         self,
@@ -632,9 +922,10 @@ class MSGCACrossModalFusionWrapper(nn.Module):
         win_has_news = day_has_news.any(dim=-1)  # [B]
 
         pos = self.pos_emb.to(device=x_text_clean.device, dtype=x_text_clean.dtype)
-        h_d = (self.text_in_proj(x_text_clean) + pos) * day_has_news.unsqueeze(-1).to(
-            dtype=x_text_clean.dtype
-        )  # [B, L, D]
+        h_d_raw = self.text_in_proj(x_text_clean)  # [B, L, D]
+        day_mask_f = day_has_news.unsqueeze(-1).to(dtype=x_text_clean.dtype)  # [B, L, 1]
+        h_d = (h_d_raw + pos) * day_mask_f  # [B, L, D]
+        txt_pooled = (h_d_raw * day_mask_f).sum(dim=1) / day_mask_f.sum(dim=1).clamp_min(1.0)  # [B, D]
 
         # Keep >= 1 unmasked key on all-empty windows so MultiheadAttention never computes 0/0 NaNs.
         safe_day = day_has_news.clone()
@@ -662,6 +953,17 @@ class MSGCACrossModalFusionWrapper(nn.Module):
             h_repr, regime_stats=resolved_regime
         )  # [B, H, Q]
 
+        news_scale_feats: torch.Tensor | None = (
+            compute_causal_news_scale_feats(
+                x_text_clean,
+                txt_pooled,
+                day_has_news.unsqueeze(-1),
+                win_has_news.to(dtype=x_text_clean.dtype).unsqueeze(-1),
+            )
+            if self.use_news_scale
+            else None
+        )
+
         if torch.is_grad_enabled() and not bool(win_has_news.any()):
             zero_touch = 0.0 * sum(
                 (
@@ -680,7 +982,8 @@ class MSGCACrossModalFusionWrapper(nn.Module):
             )
             q_tilde = q_tilde + zero_touch.to(device=q_tilde.device, dtype=q_tilde.dtype)
 
-        q_hat = proto_bb.denormalize_standardized(
+        q_hat = _denormalize_with_context(
+            self.backbone,
             q_tilde,
             x_endo=x_endo,
             x_exo=x_exo,
@@ -688,8 +991,65 @@ class MSGCACrossModalFusionWrapper(nn.Module):
             revin_sigma=revin_sigma,
             gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=resolved_regime,
+            h_enc=h_repr,
+            news_scale_feats=news_scale_feats,
+            h_steps_buf=self._h_steps,
+            sqrt_h_buf=self._sqrt_h_steps,
+            is_training=self.training,
             apply_eval_sort=True,
         )
+
+        if self.training and self.text_aux_head is not None:
+            with torch.no_grad():
+                h_ts_repr = proto_bb.pool_tokens_to_repr(h_i.detach())
+                q_tilde_ts_det = proto_bb.project_repr_to_standardized_quantiles(
+                    h_ts_repr, regime_stats=resolved_regime
+                ).detach()
+            txt_aux_raw = self.text_aux_head(txt_pooled)
+            direct_head = getattr(self.backbone, "direct_head", None)
+            if isinstance(direct_head, DirectIQFHead):
+                q_tilde_txt_live = direct_head.reconstruct_from_logits(
+                    txt_aux_raw.reshape(bsz, self.horizon, self.n_quantiles)
+                )
+            elif isinstance(direct_head, DirectHTQFHead):
+                q_tilde_txt_live = direct_head.reconstruct_from_params(
+                    txt_aux_raw.reshape(bsz, self.horizon, 4)
+                )
+            else:
+                q_tilde_txt_live = txt_aux_raw.reshape(bsz, self.horizon, self.n_quantiles)
+
+            q_hat_ts_det = _denormalize_detached_scale(
+                self.backbone,
+                q_tilde_ts_det,
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=resolved_regime,
+                h_enc=h_repr,
+                news_scale_feats=news_scale_feats,
+                h_steps_buf=self._h_steps,
+                sqrt_h_buf=self._sqrt_h_steps,
+            )
+            q_hat_txt_live = _denormalize_detached_scale(
+                self.backbone,
+                q_tilde_txt_live,
+                x_endo=x_endo,
+                x_exo=x_exo,
+                revin_mu=revin_mu,
+                revin_sigma=revin_sigma,
+                gjr_cum_sigma=gjr_cum_sigma,
+                regime_stats=resolved_regime,
+                h_enc=h_repr,
+                news_scale_feats=news_scale_feats,
+                h_steps_buf=self._h_steps,
+                sqrt_h_buf=self._sqrt_h_steps,
+            )
+            self._latest_branch_preds = (q_hat_ts_det, q_hat_txt_live, win_has_news)
+        else:
+            self._latest_branch_preds = None
+
         assert q_hat.shape == (bsz, self.horizon, self.n_quantiles)
         return q_hat
 
