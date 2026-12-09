@@ -1377,7 +1377,7 @@ def _iter_ts_backbone_encoder_params(model: torch.nn.Module) -> list[torch.nn.Pa
 
 
 def _compute_backbone_grad_norm(model: torch.nn.Module) -> float:
-    """Compute symmetric L2 gradient norm over TS backbone encoder parameters across all 4 backbones."""
+    """Compute symmetric L2 gradient norm over TS backbone encoder parameters across all 5 backbones."""
     sq_sum = 0.0
     for p in _iter_ts_backbone_encoder_params(model):
         if p.grad is not None:

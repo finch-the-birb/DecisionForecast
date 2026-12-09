@@ -138,7 +138,8 @@ class _DFTSeriesDecomp(nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Decompose `x [B, L_m, D]` into `(seasonal, trend)` both `[B, L_m, D]`."""
         seq_len = x.size(1)
-        xf = torch.fft.rfft(x, dim=1)  # [B, F, D]
+        x_f32 = x.float()
+        xf = torch.fft.rfft(x_f32, dim=1)  # [B, F, D]
         rfft_bins = xf.size(1)
         if rfft_bins <= 1:
             season = torch.zeros_like(x)
@@ -150,7 +151,7 @@ class _DFTSeriesDecomp(nn.Module):
         top_k_freq, _ = torch.topk(freq, k=eff_k, dim=1)
         threshold = top_k_freq.amin(dim=1, keepdim=True)
         xf_filtered = xf.masked_fill(freq < threshold, 0.0)
-        x_season = torch.fft.irfft(xf_filtered, n=seq_len, dim=1)
+        x_season = torch.fft.irfft(xf_filtered, n=seq_len, dim=1).to(dtype=x.dtype)
         x_trend = x - x_season
         assert x_season.shape == x.shape and x_trend.shape == x.shape
         return x_season, x_trend
