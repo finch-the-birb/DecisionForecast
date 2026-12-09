@@ -64,24 +64,50 @@ def _diffusion_denormalize(
     return h_steps * mu + sqrt_h * sigma * q_tilde
 
 
+NormScope = Literal["all", "non_target_only", "target_only", "none"]
+_VALID_NORM_SCOPES: tuple[str, ...] = ("all", "non_target_only", "target_only", "none")
+
+
 def _channel_instance_norm(
     x: torch.Tensor,
     eps: float = 1e-5,
-    norm_scope: Literal["all", "non_target_only"] = "all",
+    norm_scope: NormScope = "all",
     target_idx: int = 0,
 ) -> torch.Tensor:
     """Detached per-window, per-channel instance normalization along time [B, L, C]."""
-    if norm_scope not in ("all", "non_target_only"):
+    if norm_scope not in _VALID_NORM_SCOPES:
         raise ValueError(
-            f"Unsupported norm_scope {norm_scope!r}; expected 'all' or 'non_target_only'"
+            f"Unsupported norm_scope {norm_scope!r}; expected one of {_VALID_NORM_SCOPES}"
         )
     assert x.ndim == 3, f"Expected [B, L, C] tensor, got {tuple(x.shape)}"
+    if norm_scope == "none":
+        return x
+
     n_channels = x.size(-1)
-    if norm_scope == "non_target_only":
+    if norm_scope in ("non_target_only", "target_only"):
         if not (0 <= int(target_idx) < n_channels):
             raise ValueError(f"target_idx={target_idx} out of bounds for C={n_channels}")
-        if n_channels == 1:
+        if norm_scope == "non_target_only" and n_channels == 1:
             return x
+
+    t_idx = int(target_idx)
+    if norm_scope == "target_only":
+        target_slice = x[:, :, t_idx : t_idx + 1]
+        x_stat = (
+            target_slice.float()
+            if target_slice.dtype in (torch.float16, torch.bfloat16)
+            else target_slice
+        )
+        means = x_stat.mean(dim=1, keepdim=True).detach()
+        stdev = torch.sqrt(torch.var(x_stat, dim=1, keepdim=True, unbiased=False) + eps).detach()
+        normed_target = ((x_stat - means) / stdev).to(dtype=x.dtype)
+        parts: list[torch.Tensor] = []
+        if t_idx > 0:
+            parts.append(x[:, :, :t_idx])
+        parts.append(normed_target)
+        if t_idx + 1 < n_channels:
+            parts.append(x[:, :, t_idx + 1 :])
+        return torch.cat(parts, dim=-1)
 
     x_stat = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
     means = x_stat.mean(dim=1, keepdim=True).detach()
@@ -90,8 +116,7 @@ def _channel_instance_norm(
     if norm_scope == "all":
         return normed
 
-    t_idx = int(target_idx)
-    parts: list[torch.Tensor] = []
+    parts = []
     if t_idx > 0:
         parts.append(normed[:, :, :t_idx])
     parts.append(x[:, :, t_idx : t_idx + 1])
@@ -387,7 +412,7 @@ class DLinearQR(nn.Module):
         individual: bool = False,
         per_horizon_channel_agg: bool = False,
         use_instance_norm: bool = False,
-        norm_scope: Literal["all", "non_target_only"] = "all",
+        norm_scope: NormScope = "all",
         target_only_readout: bool = False,
         d_model: int = 64,
         dropout: float = 0.1,
@@ -413,9 +438,9 @@ class DLinearQR(nn.Module):
             raise ValueError("seq_len, horizon, d_endo must be >= 1 and d_exo >= 0")
         if int(kernel_size) < 1 or int(kernel_size) % 2 == 0:
             raise ValueError(f"kernel_size must be a positive odd integer, got {kernel_size}")
-        if norm_scope not in ("all", "non_target_only"):
+        if norm_scope not in _VALID_NORM_SCOPES:
             raise ValueError(
-                f"Unsupported norm_scope {norm_scope!r}; expected 'all' or 'non_target_only'"
+                f"Unsupported norm_scope {norm_scope!r}; expected one of {_VALID_NORM_SCOPES}"
             )
         if head_type not in ("linear", "direct_iqf", "direct_htqf"):
             raise ValueError(
@@ -441,7 +466,7 @@ class DLinearQR(nn.Module):
         self.individual = bool(individual)
         self.per_horizon_channel_agg = bool(per_horizon_channel_agg)
         self.use_instance_norm = bool(use_instance_norm)
-        self.norm_scope: Literal["all", "non_target_only"] = norm_scope
+        self.norm_scope: NormScope = norm_scope
         self.target_only_readout = bool(target_only_readout)
         self.d_model = int(d_model)
         self.dropout_p = float(dropout)
@@ -834,7 +859,7 @@ class PatchTSTQR(nn.Module):
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         use_instance_norm: bool = True,
         per_horizon_channel_agg: bool = False,
-        norm_scope: Literal["all", "non_target_only"] = "all",
+        norm_scope: NormScope = "all",
         channel_readout: Literal["legacy_agg", "target_only", "weighted_concat"] = "legacy_agg",
         head_dropout: float = 0.0,
         post_ln: bool = False,
@@ -853,6 +878,7 @@ class PatchTSTQR(nn.Module):
         scale_feature_mode: Literal["legacy4", "asym_har_v2"] = "legacy4",
         scale_use_enc_repr: bool = False,
         use_news_scale: bool = False,
+        pool_mode: Literal["flatten", "mean_last"] = "flatten",
     ) -> None:
         super().__init__()
         if seq_len < patch_len or patch_len < 1 or patch_stride < 1:
@@ -864,9 +890,9 @@ class PatchTSTQR(nn.Module):
             raise ValueError("horizon, d_endo, d_model, e_layers, d_ff must be >= 1 and d_exo >= 0")
         if d_model % n_heads != 0:
             raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
-        if norm_scope not in ("all", "non_target_only"):
+        if norm_scope not in _VALID_NORM_SCOPES:
             raise ValueError(
-                f"Unsupported norm_scope {norm_scope!r}; expected 'all' or 'non_target_only'"
+                f"Unsupported norm_scope {norm_scope!r}; expected one of {_VALID_NORM_SCOPES}"
             )
         if channel_readout not in ("legacy_agg", "target_only", "weighted_concat"):
             raise ValueError(
@@ -876,6 +902,10 @@ class PatchTSTQR(nn.Module):
         if head_type not in ("linear", "direct_iqf", "direct_htqf"):
             raise ValueError(
                 f"Unsupported head_type {head_type!r}; expected 'linear', 'direct_iqf', or 'direct_htqf'"
+            )
+        if pool_mode not in ("flatten", "mean_last"):
+            raise ValueError(
+                f"Unsupported pool_mode {pool_mode!r}; expected 'flatten' or 'mean_last'"
             )
         if not (0.0 <= float(head_dropout) < 1.0):
             raise ValueError(f"head_dropout must lie in [0, 1), got {head_dropout}")
@@ -898,7 +928,7 @@ class PatchTSTQR(nn.Module):
         self.n_quantiles = len(self.quantiles)
         self.use_instance_norm = bool(use_instance_norm)
         self.per_horizon_channel_agg = bool(per_horizon_channel_agg)
-        self.norm_scope: Literal["all", "non_target_only"] = norm_scope
+        self.norm_scope: NormScope = norm_scope
         self.channel_readout: Literal["legacy_agg", "target_only", "weighted_concat"] = (
             channel_readout
         )
@@ -920,9 +950,12 @@ class PatchTSTQR(nn.Module):
         self.scale_feature_mode: Literal["legacy4", "asym_har_v2"] = scale_feature_mode
         self.scale_use_enc_repr = bool(scale_use_enc_repr)
         self.use_news_scale = bool(use_news_scale)
+        self.pool_mode: Literal["flatten", "mean_last"] = pool_mode
 
         self.d_token = self.d_model
-        self.d_repr = self.n_patches * self.d_model
+        self.d_repr = (
+            2 * self.d_model if self.pool_mode == "mean_last" else self.n_patches * self.d_model
+        )
 
         self.patch_proj = nn.Linear(self.patch_len, self.d_model)
         self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, self.d_model) * 0.02)
@@ -1067,10 +1100,15 @@ class PatchTSTQR(nn.Module):
         return tokens
 
     def pool_tokens_to_repr(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Flatten ``[B, N_p, d_model]`` tokens with FlattenHead dropout -> ``[B, N_p * d_model]``."""
+        """Pool ``[B, N_p, d_model]`` tokens with head dropout -> ``[B, d_repr]``."""
         assert tokens.ndim == 3 and tokens.shape[1:] == (self.n_patches, self.d_token), (
             f"Expected tokens [B, {self.n_patches}, {self.d_token}], got {tuple(tokens.shape)}"
         )
+        if self.pool_mode == "mean_last":
+            pooled = torch.cat([tokens.mean(dim=1), tokens[:, -1, :]], dim=-1)
+            out = self.head_drop(pooled)
+            assert out.shape == (tokens.size(0), self.d_repr)
+            return out
         return self.head_drop(tokens.reshape(tokens.size(0), self.d_repr))
 
     def encode_repr(
@@ -1117,8 +1155,8 @@ class PatchTSTQR(nn.Module):
         if self.channel_readout == "legacy_agg" and self.head_type == "linear":
             bsz = x_endo.size(0)
             encoded_4d = self._encode_patch_channels(x_endo, x_exo, target_only=False)
-            flat_z = self.head_drop(
-                encoded_4d.reshape(bsz * self.total_channels, self.n_patches * self.d_model)
+            flat_z = self.pool_tokens_to_repr(
+                encoded_4d.reshape(bsz * self.total_channels, self.n_patches, self.d_model)
             )
             assert self.head is not None
             per_channel_q = self.head(flat_z).reshape(
@@ -1288,7 +1326,7 @@ class iTransformerQR(nn.Module):
         quantiles: Sequence[float] = STAGE1_QUANTILES,
         use_instance_norm: bool = True,
         use_variate_emb: bool = False,
-        norm_scope: Literal["all", "non_target_only"] = "all",
+        norm_scope: NormScope = "all",
         post_ln: bool = False,
         head_type: Literal["linear", "direct_iqf", "direct_htqf"] = "linear",
         direct_head_hidden: int = 64,
@@ -1320,9 +1358,9 @@ class iTransformerQR(nn.Module):
             )
         if not (0.0 <= float(variate_dropout) < 1.0):
             raise ValueError(f"variate_dropout must lie in [0, 1), got {variate_dropout}")
-        if norm_scope not in ("all", "non_target_only"):
+        if norm_scope not in _VALID_NORM_SCOPES:
             raise ValueError(
-                f"Unsupported norm_scope {norm_scope!r}; expected 'all' or 'non_target_only'"
+                f"Unsupported norm_scope {norm_scope!r}; expected one of {_VALID_NORM_SCOPES}"
             )
         if head_type not in ("linear", "direct_iqf", "direct_htqf"):
             raise ValueError(
@@ -1357,7 +1395,7 @@ class iTransformerQR(nn.Module):
         self.n_quantiles = len(self.quantiles)
         self.use_instance_norm = bool(use_instance_norm)
         self.use_variate_emb = bool(use_variate_emb)
-        self.norm_scope: Literal["all", "non_target_only"] = norm_scope
+        self.norm_scope: NormScope = norm_scope
         self.post_ln = bool(post_ln)
         self.head_type: Literal["linear", "direct_iqf", "direct_htqf"] = head_type
         self.direct_head_hidden = int(direct_head_hidden)
