@@ -12,6 +12,7 @@ text_weight_decay: 0.01
 lambda_text_aux: null
 ogm_alpha: null
 ogm_ge_std: null
+ogm_k_min: null
 scheduler:
   kind: cosine
   warmup_epochs: 2

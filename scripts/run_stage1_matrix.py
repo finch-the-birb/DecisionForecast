@@ -1677,6 +1677,234 @@ S415_MATRIX_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
     "s415_gateB_top2_c300": ("paper_clean_300", S415_GATE_B_TOP2_MODELS),
 }
 
+_S416_COMMON_OVERRIDES: tuple[str, ...] = (
+    "data.lookback_T=60",
+    "data.patch_len=12",
+    "data.patch_stride=12",
+    "data.revin_vol_mode=ewma_full",
+    "data.use_frozen_gjr_anchor=false",
+    "train.batch_size=16",
+    "train.head_lr_mult=1.0",
+    "train.patience=7",
+    "train.epochs=25",
+    "train.val_metric=loss_total",
+    "train.calibration.score_scale_mode=sigma",
+    "train.calibration.tail_mode=endpoint_only",
+    "train.calibration.gamma=0.0",
+)
+
+_S416_MULTIMODAL_T3_OVERRIDES: tuple[str, ...] = (
+    "data.text.aggregation=set_transformer",
+    "data.text.dedup_intra_bag_cos_threshold=0.9",
+    "data.text.use_temporal_decay=true",
+    "data.text.alpha_age_init=-1.5",
+    "train.text_lr_mult=1.0",
+    "train.text_weight_decay=0.02",
+)
+
+_S416_SPECS: tuple[Stage1ModelSpec, ...] = (
+    Stage1ModelSpec(
+        name="itransformer_s416_L60_no_exonorm",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s416_direct",
+            "train.lr=0.0005",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: iTransformer direct at L=60 without exo instance norm (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_s416_L60_target_norm",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s416_direct",
+            "model.use_instance_norm=true",
+            "model.norm_scope=target_only",
+            "train.lr=0.0005",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: iTransformer direct at L=60 with target_only instance norm (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_s416_L60_no_exonorm",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_s416_direct",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeXer direct at L=60 without exo instance norm + replication_pad + mean_last (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s416_L60_meanlast_direct",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s416_direct",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: PatchTST direct at L=60 with mean_last pooling (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s416_L60_meanlast_timemmd",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s416_timemmd",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: PatchTST + TimeMMD + T3 SetTransformer at L=60 with mean_last pooling (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="patchtst_s416_L60_meanlast_msgca",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=patchtst_s416_msgca",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: PatchTST + MSGCA + T3 SetTransformer at L=60 with mean_last pooling (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_s416_L60_timemmd",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s416_timemmd",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: iTransformer + TimeMMD + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="itransformer_s416_L60_msgca",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=itransformer_s416_msgca",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: iTransformer + MSGCA + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_s416_L60_timemmd",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_s416_timemmd",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeXer + TimeMMD + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timexer_s416_L60_msgca",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timexer_s416_msgca",
+            "model.patch_len=12",
+            "model.patch_stride=12",
+            "train.lr=0.0005",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeXer + MSGCA + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timemixer_s416_L60_direct",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timemixer_s416_direct",
+            "train.lr=0.0003",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeMixer-QR CI direct at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timemixer_s416_L60_multivar_direct",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timemixer_s416_direct",
+            "model.channel_independence=false",
+            "model.exo_subset=vol_macro",
+            "train.lr=0.0003",
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeMixer-QR multivariate direct (vol_macro) at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timemixer_s416_L60_timemmd",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timemixer_s416_timemmd",
+            "train.lr=0.0003",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeMixer-QR + TimeMMD + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+    Stage1ModelSpec(
+        name="timemixer_s416_L60_msgca",
+        suite="ablations",
+        runner="neural",
+        overrides=(
+            "model=timemixer_s416_msgca",
+            "train.lr=0.0003",
+            *_S416_MULTIMODAL_T3_OVERRIDES,
+            *_S416_COMMON_OVERRIDES,
+        ),
+        description="Sprint 4.16: TimeMixer-QR + MSGCA + T3 SetTransformer at L=60 (batch_size=16)",
+    ),
+)
+
+STAGE1_MATRIX_SPECS = (*STAGE1_MATRIX_SPECS, *_S416_SPECS)
+
+S416_FOCUSED_GATE_MODELS: tuple[str, ...] = (
+    "itransformer_s416_L60_no_exonorm",
+    "timexer_s416_L60_no_exonorm",
+    "patchtst_s416_L60_meanlast_msgca",
+    "timemixer_s416_L60_direct",
+    "timemixer_s416_L60_timemmd",
+    "timemixer_s416_L60_msgca",
+)
+S416_ALL_MODELS: tuple[str, ...] = tuple(spec.name for spec in _S416_SPECS)
+S416_MATRIX_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "s416_gate_c300": ("paper_clean_300", S416_FOCUSED_GATE_MODELS),
+    "s416_gate_c100": ("paper_clean", S416_FOCUSED_GATE_MODELS),
+    "s416_full_c300": ("paper_clean_300", S416_ALL_MODELS),
+    "s416_full_c100": ("paper_clean", S416_ALL_MODELS),
+}
+STAGE1_MATRIX_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    **S415_MATRIX_GROUPS,
+    **S416_MATRIX_GROUPS,
+}
+
 SPECS_BY_NAME: dict[str, Stage1ModelSpec] = {spec.name: spec for spec in STAGE1_MATRIX_SPECS}
 _SPECS_BY_LOWER: dict[str, str] = {spec.name.lower(): spec.name for spec in STAGE1_MATRIX_SPECS}
 
@@ -1883,11 +2111,11 @@ def build_stage1_matrix_jobs(
 ) -> list[Stage1Job]:
     """Generate deterministic ``Stage1Job`` specs for the requested Stage 1 matrix slice."""
     if group is not None:
-        if group not in S415_MATRIX_GROUPS:
+        if group not in STAGE1_MATRIX_GROUPS:
             raise ValueError(
-                f"Unsupported group {group!r}; expected one of {tuple(S415_MATRIX_GROUPS.keys())}"
+                f"Unsupported group {group!r}; expected one of {tuple(STAGE1_MATRIX_GROUPS.keys())}"
             )
-        group_ticker_set, group_models = S415_MATRIX_GROUPS[group]
+        group_ticker_set, group_models = STAGE1_MATRIX_GROUPS[group]
         if models is None:
             models = group_models
             suite = "all"
@@ -2061,9 +2289,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--group",
-        choices=tuple(S415_MATRIX_GROUPS.keys()),
+        choices=tuple(STAGE1_MATRIX_GROUPS.keys()),
         default=None,
-        help="Named Sprint 4.15 matrix group (auto-sets models and default ticker_set).",
+        help="Named Sprint 4.15 / 4.16 matrix group (auto-sets models and default ticker_set).",
     )
     parser.add_argument(
         "--folds",
