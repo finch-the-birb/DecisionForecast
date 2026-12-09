@@ -2082,6 +2082,8 @@ class TimeXerQR(nn.Module):
         exo_subset: Literal["all", "vol_macro"] = "all",
         variate_dropout: float = 0.0,
         use_var_gate: bool = False,
+        use_replication_pad: bool = False,
+        pool_mode: Literal["flatten", "mean_last"] = "flatten",
     ) -> None:
         super().__init__()
         if mode not in ("M0", "M1", "M2", "M3"):
@@ -2150,18 +2152,24 @@ class TimeXerQR(nn.Module):
             )
         if not (0.0 <= float(variate_dropout) < 1.0):
             raise ValueError(f"variate_dropout must lie in [0, 1), got {variate_dropout}")
+        if pool_mode not in ("flatten", "mean_last"):
+            raise ValueError(
+                f"Unsupported pool_mode {pool_mode!r}; expected 'flatten' or 'mean_last'"
+            )
         if patch_len <= 0 or patch_stride <= 0 or seq_len < patch_len:
             raise ValueError(
                 f"Invalid patching params: seq_len={seq_len}, patch_len={patch_len}, "
                 f"patch_stride={patch_stride}"
             )
-        if (int(seq_len) - int(patch_len)) % int(patch_stride) != 0:
+        if not use_replication_pad and (int(seq_len) - int(patch_len)) % int(patch_stride) != 0:
             raise ValueError(
                 f"(seq_len - patch_len) must be divisible by patch_stride so unfold drops no recent bars; "
                 f"got seq_len={seq_len}, patch_len={patch_len}, patch_stride={patch_stride}"
             )
         parsed_scales = tuple(int(s) for s in scale_lengths)
         is_multiscale = head_type in ("multiscale_lowrank_resmoe", "multiscale_linear")
+        if is_multiscale and use_replication_pad:
+            raise ValueError("use_replication_pad=True is not supported with multiscale_* heads")
         if is_multiscale:
             if len(parsed_scales) < 2:
                 raise ValueError(
@@ -2328,9 +2336,22 @@ class TimeXerQR(nn.Module):
         )
         self.enc_d_exo = len(self._exo_indices) if self._exo_indices is not None else self.d_exo
         self.d_model = int(d_model)
-        self.n_patches = (self.seq_len - self.patch_len) // self.patch_stride + 1
+        self.use_replication_pad = bool(use_replication_pad)
+        self.pool_mode: Literal["flatten", "mean_last"] = pool_mode
+        self.patch_pad: nn.ReplicationPad1d | None = (
+            nn.ReplicationPad1d((0, self.patch_stride)) if self.use_replication_pad else None
+        )
+        self.n_patches = (
+            (self.seq_len + self.patch_stride - self.patch_len) // self.patch_stride + 1
+            if self.use_replication_pad
+            else (self.seq_len - self.patch_len) // self.patch_stride + 1
+        )
         self.d_token = self.d_model
-        self.d_repr = (self.n_patches + 1) * self.d_model
+        self.d_repr = (
+            2 * self.d_model
+            if self.pool_mode == "mean_last"
+            else (self.n_patches + 1) * self.d_model
+        )
         self.quantiles = tuple(float(q) for q in quantiles)
         self.n_quantiles = len(self.quantiles)
         if self.n_quantiles < 1:
@@ -2456,9 +2477,7 @@ class TimeXerQR(nn.Module):
         # compact monotonic HTQF residual head, IQF RG-ResMoE head, Low-Rank RG-ResMoE head, or Multi-Scale heads.
         if self.head_type == "linear":
             head_horizon = self.horizon if self.decoding_mode == "direct" else 1
-            self.head = nn.Linear(
-                (self.n_patches + 1) * self.d_model, head_horizon * self.n_quantiles
-            )
+            self.head = nn.Linear(self.d_repr, head_horizon * self.n_quantiles)
         elif self.head_type == "htqf_residual":
             self.htqf_head = HTQFResidualHead(
                 d_model=self.d_model,
@@ -2808,6 +2827,9 @@ class TimeXerQR(nn.Module):
         else:
             patch_input = x_endo_patch
 
+        if self.patch_pad is not None:
+            patch_input = self.patch_pad(patch_input.transpose(1, 2)).transpose(1, 2)
+
         patches = patch_input.unfold(
             dimension=1, size=self.patch_len, step=self.patch_stride
         )  # [B, N_p, C_patch, P]
@@ -2853,7 +2875,7 @@ class TimeXerQR(nn.Module):
         enc_tokens, _ = self._encode_temporal_features(
             x_endo, x_exo, x_text, regime_stats=regime_stats
         )
-        return enc_tokens.reshape(x_endo.size(0), (self.n_patches + 1) * self.d_model)
+        return self.pool_tokens_to_repr(enc_tokens)
 
     def _resolve_htqf_anchors(
         self,
@@ -3530,7 +3552,7 @@ class TimeXerQR(nn.Module):
                 x_endo, x_exo, x_text, regime_stats=resolved_regime
             )
             enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
-            flat_repr = enc_tokens.reshape(bsz, self.d_repr)
+            flat_repr = self.pool_tokens_to_repr(enc_tokens)
             assert self.direct_head is not None
             return self.direct_head(flat_repr, regime_stats=resolved_regime)
 
@@ -3540,7 +3562,7 @@ class TimeXerQR(nn.Module):
                 x_endo, x_exo, x_text, regime_stats=resolved_regime
             )
             enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
-            flat_repr = enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
+            flat_repr = self.pool_tokens_to_repr(enc_tokens)
             raw = self.head(flat_repr).reshape(bsz, self.horizon, self.n_quantiles)  # [B, H, Q]
             if self.linear_har_proj is not None:
                 har_in = self._prepare_linear_har_input(
@@ -3572,7 +3594,7 @@ class TimeXerQR(nn.Module):
                 cur_endo, cur_exo, cur_text, regime_stats=resolved_regime
             )
             enc_tokens, _ = self._apply_cs_to_tokens(enc_tokens, g_last, panel_shape, is_tradable)
-            flat_repr = enc_tokens.reshape(bsz, (self.n_patches + 1) * self.d_model)
+            flat_repr = self.pool_tokens_to_repr(enc_tokens)
             raw_step = self.head(flat_repr).reshape(bsz, 1, self.n_quantiles)
             if har_delta is not None:
                 raw_step = raw_step + har_delta.to(device=raw_step.device, dtype=raw_step.dtype)
@@ -3821,10 +3843,14 @@ class TimeXerQR(nn.Module):
         return enc_tokens
 
     def pool_tokens_to_repr(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Flatten ``[B, N_p + 1, d_model]`` tokens to ``[B, (N_p + 1) * d_model]``."""
+        """Pool ``[B, N_p + 1, d_model]`` tokens to ``[B, d_repr]``."""
         assert tokens.ndim == 3 and tokens.shape[1:] == (self.n_patches + 1, self.d_token), (
             f"Expected tokens [B, {self.n_patches + 1}, {self.d_token}], got {tuple(tokens.shape)}"
         )
+        if self.pool_mode == "mean_last":
+            pooled = torch.cat([tokens.mean(dim=1), tokens[:, -1, :]], dim=-1)
+            assert pooled.shape == (tokens.size(0), self.d_repr)
+            return pooled
         return tokens.reshape(tokens.size(0), self.d_repr)
 
     def encode_repr(
