@@ -90,7 +90,7 @@ def test_s416_model_configs_compose_and_match_contract(model_name: str) -> None:
         assert int(m.moving_avg) == 15
         assert bool(m.channel_independence) is True
         assert str(m.fmm_pool_mode) == "sum"
-        assert float(m.init_residual_scale) == pytest.approx(0.1)
+        assert float(m.init_residual_scale) == pytest.approx(0.25)
 
     if model_name.endswith("_direct"):
         assert str(m.fusion_mode) == "none"
@@ -137,7 +137,7 @@ def test_s416_full_matrix_groups_compose_with_batch16_parity(
             assert str(cfg.data.revin_vol_mode) == "ewma_full"
             assert bool(cfg.data.use_frozen_gjr_anchor) is False
             assert str(cfg.train.val_metric) == "loss_total"
-            expected_lr = 0.0003 if job.spec_name.startswith("timemixer_") else 0.0005
+            expected_lr = 0.0005
             assert float(cfg.train.lr) == pytest.approx(expected_lr)
 
 

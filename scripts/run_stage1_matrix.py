@@ -1839,7 +1839,7 @@ _S416_SPECS: tuple[Stage1ModelSpec, ...] = (
         runner="neural",
         overrides=(
             "model=timemixer_s416_direct",
-            "train.lr=0.0003",
+            "train.lr=0.0005",
             *_S416_COMMON_OVERRIDES,
         ),
         description="Sprint 4.16: TimeMixer-QR CI direct at L=60 (batch_size=16)",
@@ -1852,7 +1852,7 @@ _S416_SPECS: tuple[Stage1ModelSpec, ...] = (
             "model=timemixer_s416_direct",
             "model.channel_independence=false",
             "model.exo_subset=vol_macro",
-            "train.lr=0.0003",
+            "train.lr=0.0005",
             *_S416_COMMON_OVERRIDES,
         ),
         description="Sprint 4.16: TimeMixer-QR multivariate direct (vol_macro) at L=60 (batch_size=16)",
@@ -1863,7 +1863,7 @@ _S416_SPECS: tuple[Stage1ModelSpec, ...] = (
         runner="neural",
         overrides=(
             "model=timemixer_s416_timemmd",
-            "train.lr=0.0003",
+            "train.lr=0.0005",
             *_S416_MULTIMODAL_T3_OVERRIDES,
             *_S416_COMMON_OVERRIDES,
         ),
@@ -1875,7 +1875,7 @@ _S416_SPECS: tuple[Stage1ModelSpec, ...] = (
         runner="neural",
         overrides=(
             "model=timemixer_s416_msgca",
-            "train.lr=0.0003",
+            "train.lr=0.0005",
             *_S416_MULTIMODAL_T3_OVERRIDES,
             *_S416_COMMON_OVERRIDES,
         ),

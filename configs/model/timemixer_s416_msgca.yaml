@@ -35,7 +35,7 @@ head_type: direct_iqf
 direct_head_hidden: 64
 student_t_df: 5.0
 student_t_df_end: 12.0
-init_residual_scale: 0.1
+init_residual_scale: 0.25
 use_horizon_scale_head: true
 scale_source: revin_neural
 scale_feature_mode: asym_har_v2
