@@ -318,7 +318,7 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
 
     assert len(eco_jobs) == 5 * 3
     assert len(core_jobs) == 8 * 3 * 5
-    assert len(abl_jobs) == 107 * 3 * 5
+    assert len(abl_jobs) == 121 * 3 * 5
     assert len(all_jobs) == len(eco_jobs) + len(core_jobs) + len(abl_jobs)
 
     for group_name, expected_ticker_set, expected_n_models in (
@@ -461,8 +461,8 @@ def test_run_stage1_matrix_specs_compose_and_resume_safety(
                 int(cfg.data.patch_stride),
                 str(cfg.model),
             )
-            if "_s415_" in spec.name:
-                # train.py build_model / build_stage1_loss wiring for *_s415_* lands in parallel Wave 2 task t3
+            if "_s415_" in spec.name or "_s416_" in spec.name:
+                # train.py build_model / build_stage1_loss wiring for *_s415_* / *_s416_* lands in parallel Wave 2 task t3
                 continue
             if model_sig not in seen_model_cfgs:
                 seen_model_cfgs.add(model_sig)
