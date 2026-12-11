@@ -13,20 +13,19 @@ def test_decay_and_news_mean_minus_mu() -> None:
     dates = pd.date_range("2021-01-04", periods=4, freq="B")  # Mon-Thu
     mu = np.array([1.0, 0.0], dtype=np.float32)
     lam = 0.03
-    # News only on Tuesday 00:00 → assigned to Wednesday (interval [Tue, Wed))
-    art_dates = np.array(["2021-01-05T12:00:00"], dtype="datetime64[ns]")
+    # Tue 21:30 UTC == Tue 16:30 EST (> 16:00 ET close) -> binds to Wednesday (Close(Tue), Close(Wed)]
+    art_dates = np.array(["2021-01-05T21:30:00"], dtype="datetime64[ns]")
     art_vecs = np.array([[4.0, 0.0]], dtype=np.float32)
     e, has = build_daily_series(dates, art_dates, art_vecs, mu, lam, missing_policy="decay")
     assert e.shape == (4, 2)
     assert not has[0]
     np.testing.assert_array_equal(e[0], np.zeros(2, dtype=np.float32))
-    # Tue 12:00 is in [Mon, Tue)? Mon=01-04, Tue=01-05 → [Mon, Tue) does not include Tue noon.
     assert not has[1]
     np.testing.assert_array_equal(e[1], np.zeros(2, dtype=np.float32))
-    # Wed 01-06: interval [Tue, Wed) includes Tue noon.
+    # Wed 01-06: interval (Tue 16:00 ET, Wed 16:00 ET] includes Tue 16:30 ET.
     assert has[2]
     np.testing.assert_allclose(e[2], np.array([3.0, 0.0], dtype=np.float32))
-    # Thu: no news → decay
+    # Thu: no news -> decay
     assert not has[3]
     np.testing.assert_allclose(e[3], e[2] * np.exp(-lam), rtol=1e-5)
 
@@ -34,13 +33,12 @@ def test_decay_and_news_mean_minus_mu() -> None:
 def test_article_on_end_idx_date_not_in_window() -> None:
     dates = pd.date_range("2021-01-04", periods=4, freq="B")
     mu = np.zeros(2, dtype=np.float32)
-    end_idx = 2
-    art_dates = np.array([dates[end_idx].to_datetime64()])
+    end_idx = 2  # Wed 2021-01-06; post-close 16:05 EST (21:05 UTC) lands on Thu (end_idx + 1)
+    art_dates = np.array(["2021-01-06T21:05:00"], dtype="datetime64[ns]")
     art_vecs = np.array([[9.0, 9.0]], dtype=np.float32)
     e, has = build_daily_series(dates, art_dates, art_vecs, mu, 0.03)
     window = e[0:end_idx]
     assert not np.allclose(window, 9.0)
-    # Article dated dates[end_idx] lands on the next trading day (end_idx+1).
     assert has[end_idx + 1]
     np.testing.assert_allclose(e[end_idx + 1], np.array([9.0, 9.0], dtype=np.float32))
     assert not has[end_idx]
@@ -74,3 +72,35 @@ def test_article_fallback_skip_vs_title() -> None:
     k1 = article_cache_key("", "Hello title", "2021-01-01")
     k2 = article_cache_key("", "Hello title", "2021-01-02")
     assert k1 != k2
+
+
+def test_first_day_lo_is_one_calendar_day() -> None:
+    dates = pd.date_range("2021-01-04", periods=3, freq="B")
+    mu = np.zeros(2, dtype=np.float32)
+    far = np.array(["2020-12-05T12:00:00"], dtype="datetime64[ns]")
+    e, has = build_daily_series(dates, far, np.array([[9.0, 9.0]], dtype=np.float32), mu, 0.03)
+    assert not has[0]
+    np.testing.assert_array_equal(e[0], np.zeros(2, dtype=np.float32))
+    # Close(0)-1day is 2021-01-03 16:00 EST (21:00 UTC); 22:00 UTC (17:00 EST) is inside (Close(0)-1day, Close(0)].
+    near = np.array(["2021-01-03T22:00:00"], dtype="datetime64[ns]")
+    e2, has2 = build_daily_series(dates, near, np.array([[4.0, 0.0]], dtype=np.float32), mu, 0.03)
+    assert has2[0]
+    np.testing.assert_allclose(e2[0], np.array([4.0, 0.0], dtype=np.float32))
+
+
+def test_ticker_series_path_includes_lam_and_policy(tmp_path) -> None:
+    from src.data.text_series import ticker_series_path
+
+    p1 = ticker_series_path(tmp_path, "enc", "AAPL", lam=0.03, missing_policy="decay")
+    p2 = ticker_series_path(tmp_path, "enc", "AAPL", lam=0.10, missing_policy="decay")
+    p3 = ticker_series_path(tmp_path, "enc", "AAPL", lam=0.03, missing_policy="zero")
+    p4 = ticker_series_path(tmp_path, "enc", "AAPL", lam=0.03, missing_policy="decay", fold_id=2)
+    assert p1.name == "AAPL_decay_lam0.03.npz"
+    assert p2.name == "AAPL_decay_lam0.1.npz"
+    assert p3.name == "AAPL_zero_lam0.03.npz"
+    assert p4.name == "AAPL_decay_lam0.03_fold2.npz"
+    assert p1 != p2
+    assert p1 != p3
+    assert p1 != p4
+
+

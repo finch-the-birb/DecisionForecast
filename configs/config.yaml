@@ -1,14 +1,13 @@
 # @package _global_
-# Forecasting article protocol: TimeXL × TimeXer on FNSPID (A/B/C0/C1, H1–H3).
+# Stage 1 Distributional Forecasting protocol: TimeXer-QR on FNSPID panel.
 defaults:
-  - data: fnspid
-  - model: a
+  - data: fnspid_stage1
+  - model: timexer_qr
   - train: default
-  - explain: default
   - _self_
 
 experiment:
-  name: ${model.name}_T${data.lookback_T}_H${data.horizon}
+  name: ${model.name}_T${data.lookback_T}_H${data.horizon}_s${train.seed}
   tags:
     - forecasting
     - fnspid

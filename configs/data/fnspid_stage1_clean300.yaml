@@ -1,0 +1,153 @@
+# Stage 1 synchronized panel protocol — Pure US Equities N=300 (paper_clean_300), zero GJR anchor.
+name: fnspid_stage1_clean300
+
+root: ${oc.env:FNSPID_ROOT,Data/FNSPID}
+
+# Windowing and direct horizon (NYSE daily sessions).
+lookback_T: 96
+patch_len: 16
+patch_stride: 8
+horizon: 10
+
+# Walk-forward leakage barriers (purge = H - 1 = 9, embargo = 14).
+purge_bars: 9
+embargo_bars: 14
+folds: [1, 2, 3]
+fold: 3
+splits: [train, val_1, val_2, test]
+
+# Target & Selective RevIN (causal EWMA-20 volatility, zero frozen GJR quantile anchor).
+target_mode: log_return
+selective_revin: true
+basis: four_group_orthogonal_plus_macro
+exo_clip: 10.0
+revin_vol_mode: ewma
+revin_ewma_span: 20
+fit_gjr_params: true
+gjr_alpha: 0.05
+gjr_gamma: 0.08
+gjr_beta: 0.90
+zero_drift_denorm: true
+use_frozen_gjr_anchor: false
+anchor_htqf_a: 4.0
+har_mode: stationary_log_ratio
+
+tickers:
+  dev:
+    - AAPL
+    - MSFT
+    - GOOGL
+    - AMZN
+    - FB
+    - NVDA
+    - TSLA
+    - JPM
+    - BAC
+    - WMT
+    - JNJ
+    - PG
+    - XOM
+    - DIS
+    - NFLX
+  paper:
+    - AAPL
+    - MSFT
+    - GOOGL
+    - GOOG
+    - AMZN
+    - FB
+    - NVDA
+    - TSLA
+    - NFLX
+    - ADBE
+    - CSCO
+    - INTC
+    - CMCSA
+    - PEP
+    - COST
+    - AVGO
+    - TXN
+    - QCOM
+    - AMGN
+    - SBUX
+    - INTU
+    - AMD
+    - ISRG
+    - BKNG
+    - GILD
+    - ADP
+    - MDLZ
+    - PYPL
+    - MU
+    - AMAT
+    - JPM
+    - BAC
+    - WMT
+    - JNJ
+    - PG
+    - XOM
+    - DIS
+    - V
+    - MA
+    - HD
+    - KO
+    - PFE
+    - MRK
+    - CVX
+    - ABBV
+    - TMO
+    - LLY
+    - WFC
+    - C
+    - GS
+    - CAT
+    - BA
+    - IBM
+    - GE
+    - NKE
+    - MCD
+    - CRM
+    - ORCL
+    - ACN
+    - T
+    - UPS
+  paper_clean: []
+  paper_clean_300: []
+
+clean_universe_size: 300
+clean_min_valid_ratio: 0.98
+clean_exclude_non_equity: true
+clean_universe_manifest: ${data.root}/cache/paper_clean_300_universe.json
+
+text:
+  enabled: true
+  aggregation: gated_mil
+  n_heads: 4
+  n_seeds: 2
+  dedup_intra_bag_cos_threshold: 0.0
+  dedup_duplicate_weight: 0.1
+  encoder: ProsusAI/finbert
+  layer_mode: layer11
+  raw_dim: 768
+  d_bot: 64
+  d_mil: 32
+  text_dim: 16
+  dropout: 0.4
+  market_tz: America/New_York
+  open_time: "09:30"
+  close_time: "16:00"
+  max_articles_per_day: 8
+  max_age_hours: 168.0
+  clean_english_only: true
+  min_chars: 20
+  dedup_jaccard_threshold: 0.85
+  recover_missing_symbols: false
+  use_ticker_aliases: true
+  stratified_recency_pack: true
+  use_temporal_decay: true
+  alpha_age_init: -1.5
+  carryover_threshold_hours: 24.0
+  fold_isolated_cache: true
+  cache_dir: ${data.root}/cache/text_series
+
+news_source: nasdaq_exteral_data

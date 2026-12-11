@@ -1,0 +1,47 @@
+# Stage 1 TimeXer-QR (M2) — Early Concatenation of daily text into endogenous patches.
+name: timexer_qr_m2
+variant: timexer_qr
+mode: M2
+monotonicity_mode: chernozhukov
+decoding_mode: direct
+
+horizon: 10
+d_endo: 3
+d_exo: 19
+d_text: 17
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+patch_len: 16
+patch_stride: 8
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+loss:
+  kind: quantile_huber
+  delta: 0.001
+  lambda_cross: 0.05
+  scale_cross_by_delta_tau: true
+
+chernozhukov_sort_eval_only: true
+use_horizon_scale_head: true
+use_destat_conditioning: true
+rollout_step_clip: 6.0

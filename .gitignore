@@ -3,8 +3,12 @@
 venv/
 env/
 
-# Cursor / IDE
+# Cursor / IDE / Agent scaffolding
 .cursor/
+.agent/
+.agents/
+.agentignore
+EXPERIMENT_ORCHESTRATOR_SPEC.md
 
 # Local research notes and paper drafts
 Articles/
@@ -13,6 +17,25 @@ Articles/
 # that also ignores src/data/ and configs/data/.
 /Data/
 /data/
+
+# Legacy archives, generated figures, and local working reports
+/archive/
+/plots/
+/agent-handoff/
+/agents/
+/AUDIT_REPORT_2026-11-21.md
+/PIPELINE_SPEC.md
+/scripts/purge_agent_handoff_history.sh
+/scripts/purge_agent_handoff_history.ps1
+
+# Internal agent sprint state & task reports (kept locally, not published to GitHub)
+docs/reports/
+docs/STATE.md
+docs/NEXT_STEP.md
+docs/PAPER_STATE.md
+docs/PAPER_NEXT_STEP.md
+docs/PAPER_PIPELINE_SPEC.md
+docs/sprint-plan.json
 
 # Database
 mlflow.db
@@ -39,14 +62,11 @@ htmlcov/
 outputs/
 checkpoints/
 mlruns/
+artifacts/runs/
+artifacts/figures_data/
 *.pt
 *.pth
 *.ckpt
-
-# agent-handoff/: tracked on purpose during Dev↔Runner collab (markdown only).
-# Strip from history before paper/final archive:
-#   scripts/purge_agent_handoff_history.sh  |  .ps1
-# Do not place binaries, logs, or datasets under agent-handoff/.
 
 # Environment and secrets
 .env
