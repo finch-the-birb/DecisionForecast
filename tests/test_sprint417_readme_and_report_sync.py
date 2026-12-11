@@ -35,3 +35,9 @@ def test_readme_contains_required_figures_report_link_and_metrics() -> None:
     ]
     for phrase in forbidden_stale_phrases:
         assert phrase not in content, f"Stale legacy phrase found in README.md: {phrase!r}"
+
+    if "fnspid_stage1_clean300_ewma_full" in content:
+        assert "+data.fold=" not in content, (
+            "Use `data.fold=` (not `+data.fold=`) with `fnspid_stage1_clean300_ewma_full` "
+            "because `fold` is already defined in that Hydra config."
+        )

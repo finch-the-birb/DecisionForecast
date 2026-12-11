@@ -69,7 +69,7 @@ uv run python -m src.training.train \
   model=patchtst_s416_msgca \
   data=fnspid_stage1_clean300_ewma_full \
   train.ticker_set=paper_clean_300 \
-  +data.fold=3 \
+  data.fold=3 \
   train.seed=42
 ```
 
