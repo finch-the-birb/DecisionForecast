@@ -190,7 +190,7 @@ def export_showcase_bells(
         sigma_ref = np.zeros((t_fold2, n_tickers), dtype=np.float32)
         h1_ret = targets_ref[:, :, 0]
         for j in range(n_tickers):
-            s = pd.Series(h1_ret[:, j]).rolling(20, min_periods=5).std().bfill().fillna(0.015).to_numpy()
+            s = pd.Series(h1_ret[:, j]).rolling(20, min_periods=1).std().fillna(0.015).to_numpy()
             sigma_ref[:, j] = np.maximum(s.astype(np.float32), 1e-4)
 
     dates, tickers, test_origins = _extract_test_dates_and_tickers(

@@ -20,6 +20,8 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
 from scipy.interpolate import PchipInterpolator
 
+from src.evaluation.stage1_scoring import trapezoidal_es
+
 # ---------------------------------------------------------------------------
 # Typography & Colorblind-Safe Okabe-Ito / Academic Palette
 # ---------------------------------------------------------------------------
@@ -1055,9 +1057,9 @@ def generate_fig6_bells(bells_npz: Path, out_dir: Path, mirror_dir: Path | None)
             lbl = clean_model_name(model_names[m_idx])
             ax.plot(y_grid, pdf, color=col, lw=2.1, ls=ls, label=lbl)
 
-            # Shade 5% VaR left-tail region and mark VaR / ES
+            # Shade 5% VaR left-tail region and mark VaR / ES (signed return axis: es_05 <= var_05)
             var_05 = float(q_vec[q05_i])
-            es_05 = float(np.mean(q_vec[: q05_i + 1]))
+            es_05 = -float(trapezoidal_es(q_vec, quantiles=quantiles, beta=0.05))
             mask_tail = y_grid <= var_05
             ax.fill_between(y_grid[mask_tail], 0.0, pdf[mask_tail], color=col, alpha=0.16)
             ax.axvline(var_05, color=col, ls=":", lw=1.3, alpha=0.85)
