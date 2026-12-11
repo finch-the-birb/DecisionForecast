@@ -17,6 +17,7 @@ from src.data.walk_forward import (
     EMBARGO_BARS,
     stage1_walk_forward_splits,
 )
+from src.evaluation.asymmetric_cqr_aci import ScoreScaleMode, TailShiftMode
 from src.evaluation.oos_pipeline import stitch_calibrated_oos_folds
 from src.models.quantile_losses import STAGE1_QUANTILES
 
@@ -73,9 +74,9 @@ def _extract_test_dates_and_tickers(
             try:
                 splits = stage1_walk_forward_splits(
                     calendar,
-                    lookback_T=lb,
-                    horizon_H=10,
-                    embargo_bars=EMBARGO_BARS,
+                    lookback=lb,
+                    horizon=10,
+                    embargo=EMBARGO_BARS,
                     folds=DEFAULT_FOLDS,
                 )
                 fw = splits[fold_id - 1]
@@ -138,8 +139,8 @@ def export_showcase_bells(
     explicit_tickers: Sequence[str] | None = None,
     text_bags_npz: Path | None = None,
     output_path: Path,
-    score_scale_mode: str = "sigma",
-    tail_mode: str = "endpoint_only",
+    score_scale_mode: ScoreScaleMode = "sigma",
+    tail_mode: TailShiftMode = "endpoint_only",
     gamma: float = 0.0,
 ) -> Path:
     """Load Fold-2 predictions for selected models, calibrate with asymmetric sigma-CQR, and save compact .npz."""

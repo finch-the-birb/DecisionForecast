@@ -376,7 +376,7 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     b_iqf = draw_box(
         68.0,
         39.5,
-        29.0,
+        26.8,
         7.5,
         "Монотонная IQF-голова\n(приор Student-t, Q = 15 квантилей)",
         fc="#FFFFFF",
@@ -385,7 +385,7 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     b_scale = draw_box(
         68.0,
         29.5,
-        29.0,
+        26.8,
         7.5,
         "Каузальная голова масштаба\n(12D волатильность + новости)",
         fc="#FFFFFF",
@@ -394,16 +394,16 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     b_denorm = draw_box(
         68.0,
         20.5,
-        29.0,
+        26.8,
         6.2,
-        "Денормализация\nσ̂_{t,h} · q̃_{t,h,τ}",
+        "Денормализация\n" + r"$\hat{q}_{t,h,\tau} = \hat{\sigma}_{t,h} \cdot \tilde{q}_{t,h,\tau}$",
         fc="#FEE2E2",
         ec="#D55E00",
     )
     b_cqr = draw_box(
         68.0,
         12.0,
-        29.0,
+        26.8,
         6.2,
         "Асимметричный σ-CQR\n(похвостовая калибровка, val2 → test)",
         fc="#FEE2E2",
@@ -412,7 +412,7 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     b_stage2 = draw_box(
         68.0,
         4.0,
-        29.0,
+        26.8,
         5.8,
         "Меры риска VaR / ES / MCS\n→ Портфель SOCP (Stage 2)",
         fc="#1E293B",
@@ -429,8 +429,8 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     draw_arrow(
         (b_revin[0] + b_revin[2], b_revin[1] + b_revin[3] * 0.55),
         (b_ts[0], b_ts[1] + b_ts[3] * 0.45),
-        label="X_num",
-        label_offset=(0.0, 1.4),
+        label=r"$\mathbf{X}_{\mathrm{num}}$",
+        label_offset=(0.0, 1.5),
     )
 
     # Arrows: text stream
@@ -439,8 +439,8 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     draw_arrow(
         (b_agg[0] + b_agg[2], b_agg[1] + b_agg[3] * 0.55),
         (b_fuse[0], b_fuse[1] + b_fuse[3] * 0.30),
-        label="E_news",
-        label_offset=(0.0, 1.5),
+        label=r"$\mathbf{E}_{\mathrm{news}}$",
+        label_offset=(0.0, 1.6),
         rad=-0.08,
     )
 
@@ -448,7 +448,7 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     draw_arrow(
         (b_ts[0] + b_ts[2] / 2, b_ts[1]),
         (b_fuse[0] + b_fuse[2] / 2, b_fuse[1] + b_fuse[3]),
-        label="h_TS",
+        label=r"$\mathbf{h}_{\mathrm{TS}}$",
         label_offset=(2.6, 0.0),
     )
 
@@ -464,11 +464,11 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
         rad=-0.05,
     )
 
-    # Right vertical chain
+    # Right vertical chain (route IQF -> Denorm cleanly around right margin of Scale head)
     draw_arrow(
-        (b_iqf[0] + b_iqf[2] * 0.85, b_iqf[1]),
-        (b_denorm[0] + b_denorm[2] * 0.85, b_denorm[1] + b_denorm[3]),
-        rad=-0.22,
+        (b_iqf[0] + b_iqf[2] + 0.35, b_iqf[1] + b_iqf[3] * 0.42),
+        (b_denorm[0] + b_denorm[2] + 0.35, b_denorm[1] + b_denorm[3] * 0.58),
+        rad=-0.30,
     )
     draw_arrow(
         (b_scale[0] + b_scale[2] / 2, b_scale[1]),
@@ -1059,13 +1059,13 @@ def generate_fig6_bells(bells_npz: Path, out_dir: Path, mirror_dir: Path | None)
 
             # Shade 5% VaR left-tail region and mark VaR / ES (signed return axis: es_05 <= var_05)
             var_05 = float(q_vec[q05_i])
-            es_05 = -float(trapezoidal_es(q_vec, quantiles=quantiles, beta=0.05))
+            es_05 = -float(trapezoidal_es(q_vec, quantiles=quantiles.tolist(), beta=0.05))
             mask_tail = y_grid <= var_05
             ax.fill_between(y_grid[mask_tail], 0.0, pdf[mask_tail], color=col, alpha=0.16)
             ax.axvline(var_05, color=col, ls=":", lw=1.3, alpha=0.85)
             ax.axvline(es_05, color=col, ls="-.", lw=1.1, alpha=0.75)
 
-        ax.set_xlabel("Однодневная лог-доходность y_{t+1}")
+        ax.set_xlabel("Однодневная лог-доходность " + r"$y_{t+1}$")
         ax.set_ylabel("Плотность f(y) = (dQ(τ)/dτ)⁻¹")
         ax.set_title(f"{title_prefix} — {ticker_lbl} (заливка: 5% VaR / ES)")
         ax.legend(loc="upper right", fontsize=8.5, frameon=True, facecolor="white", framealpha=0.9)
