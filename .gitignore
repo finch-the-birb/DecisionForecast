@@ -63,6 +63,7 @@ outputs/
 checkpoints/
 mlruns/
 artifacts/runs/
+artifacts/figures_data/
 *.pt
 *.pth
 *.ckpt
