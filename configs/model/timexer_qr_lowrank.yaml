@@ -1,0 +1,79 @@
+# Stage 1 TimeXer-QR LowRank-ResMoE — Direct H=10, Q=15 low-rank body/tail IQF with TiDE+MASTER exogenous encoder.
+name: timexer_qr_lowrank
+variant: timexer_qr
+mode: M1
+
+horizon: 10
+d_endo: 3
+d_exo: 19
+d_text: 17
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+head_type: lowrank_resmoe
+exo_embed_mode: tide_gate
+use_market_gate: true
+exo_use_variate_emb: true
+tide_rank: 8
+macro_exo_dim: 7
+market_gate_temp: 1.0
+
+n_experts: 4
+lowrank_modes: 3
+lowrank_init_std: 0.001
+iqf_hidden: 32
+router_hidden: 32
+max_delta_med: 0.5
+max_log_inc: 0.6
+alpha_res: 0.25
+beta_smooth: 0.05
+lambda_lb: 0.05
+
+use_har_features: true
+d_har: 16
+
+use_cross_sectional_attn: false
+cs_max_attn_k: 0.0
+cs_use_asset_embeddings: true
+cs_max_assets: 128
+
+use_horizon_scale_head: false
+use_destat_conditioning: true
+monotonicity_mode: none
+chernozhukov_sort_eval_only: false
+text_gate_init: 0.0
+use_exo_instance_norm: false
+rollout_step_clip: 6.0
+
+loss:
+  kind: crps_norm
+  delta: 0.001
+  lambda_cross: 0.0
+  scale_cross_by_delta_tau: true
+  tail_weight: 0.0
+  tail_tau_max: 0.05
+  sigma_floor: 1.0e-4
+  use_huber: true

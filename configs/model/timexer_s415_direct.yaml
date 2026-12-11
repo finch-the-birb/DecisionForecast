@@ -1,0 +1,74 @@
+# Sprint 4.15 timexer_s415_direct — asym_har_v2 + horizon-adaptive DirectIQF + CRPS+Winkler.
+name: timexer_s415_direct
+variant: timexer_s415_direct
+
+mode: M1
+horizon: 10
+d_endo: 3
+d_exo: 19
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+exo_embed_mode: linear
+exo_use_variate_emb: false
+endo_target_only_to_exo: true
+use_exo_instance_norm: true
+use_destat_conditioning: false
+use_har_features: false
+use_cross_sectional_attn: false
+monotonicity_mode: chernozhukov
+decoding_mode: direct
+exo_subset: vol_macro
+variate_dropout: 0.15
+use_var_gate: false
+
+fusion_mode: none
+head_type: direct_iqf
+direct_head_hidden: 64
+student_t_df: 5.0
+student_t_df_end: 12.0
+init_residual_scale: 0.1
+use_horizon_scale_head: true
+scale_source: revin_neural
+scale_feature_mode: asym_har_v2
+scale_use_enc_repr: true
+scale_head_hidden: 32
+max_log_scale: 1.25
+use_news_scale: false
+htqf_a: 4.0
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+loss:
+  kind: crps_winkler
+  delta: 1.0e-3
+  alpha_interval: 0.10
+  lambda_winkler: 0.05
+  lambda_sym_tail: 0.0
+  lambda_cross: 0.0
+  scale_cross_by_delta_tau: true
+  sigma_floor: 1.0e-4
+  use_huber: true
+
+chernozhukov_sort_eval_only: true

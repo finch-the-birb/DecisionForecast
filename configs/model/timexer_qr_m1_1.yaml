@@ -1,0 +1,71 @@
+# Stage 1 TimeXer-QR M1.1 — Direct H=10, Q=15 linear quantile head with TiDE+MASTER exogenous encoder and crps_norm.
+name: timexer_qr_m1_1
+variant: timexer_qr
+mode: M1
+
+horizon: 10
+d_endo: 3
+d_exo: 19
+d_text: 17
+
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+
+quantiles:
+  - 0.005
+  - 0.01
+  - 0.015
+  - 0.025
+  - 0.035
+  - 0.05
+  - 0.075
+  - 0.10
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.90
+  - 0.95
+  - 0.975
+  - 0.99
+
+head_type: linear
+decoding_mode: direct
+monotonicity_mode: chernozhukov
+chernozhukov_sort_eval_only: true
+
+exo_embed_mode: tide_gate
+use_market_gate: true
+exo_use_variate_emb: true
+tide_rank: 8
+macro_exo_dim: 7
+market_gate_temp: 1.0
+
+use_har_features: false
+d_har: 16
+
+use_cross_sectional_attn: false
+cs_max_attn_k: 0.0
+cs_use_asset_embeddings: true
+cs_max_assets: 128
+
+# Sprint 4.12 timexer_m1_1_scalehead overrides: model.use_horizon_scale_head=true train.lr=0.0002 train.head_lr_mult=0.1
+use_horizon_scale_head: false
+use_destat_conditioning: true
+text_gate_init: 0.0
+use_exo_instance_norm: false
+rollout_step_clip: 6.0
+
+loss:
+  kind: crps_norm
+  delta: 0.001
+  lambda_cross: 0.05
+  scale_cross_by_delta_tau: true
+  tail_weight: 0.0
+  tail_tau_max: 0.05
+  sigma_floor: 1.0e-4
+  use_huber: true
