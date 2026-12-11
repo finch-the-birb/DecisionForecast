@@ -1,4 +1,4 @@
-"""Reproducible publication-grade figure generator for DecisionForecast Stage 1 (Figs 1-6)."""
+"""Reproducible publication-grade figure generator for DecisionForecast Stage 1 (Figs 1-7)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import PchipInterpolator  # type: ignore[import-untyped]
 
 from src.evaluation.stage1_scoring import trapezoidal_es
 
@@ -78,8 +78,8 @@ MODEL_DISPLAY_NAMES: dict[str, str] = {
     "timexer_s416_L60_msgca": "TimeXer + кросс-модальное внимание",
     "timemixer_s416_L60_multivar_direct": "TimeMixer (многомерный)",
     "itransformer_s416_L60_no_exonorm": "iTransformer",
-    "timemixer_s416_L60_msgca_t1": "TimeMixer + КМВ (простое среднее)",
-    "timemixer_s416_L60_msgca_t2": "TimeMixer + КМВ (взвешенное MIL)",
+    "timemixer_s416_L60_msgca_t1": "TimeMixer + кросс-вним. (простое среднее)",
+    "timemixer_s416_L60_msgca_t2": "TimeMixer + кросс-вним. (взвешенное MIL)",
     "gjr_garch_frozen": "GJR-GARCH (фиксированный)",
     "caviar_as_frozen": "CAViaR-AS",
     "gjr_garch": "GJR-GARCH (скользящий)",
@@ -492,7 +492,7 @@ def generate_fig1_architecture(out_dir: Path, mirror_dir: Path | None) -> tuple[
     ax.text(
         50,
         52.6,
-        "Каузальное мультимодальное распределённое прогнозирование с подключаемыми компонентами (Plug-In)",
+        "Каузальное мультимодальное дистрибутивное (вероятностное) прогнозирование с подключаемыми компонентами (Plug-In)",
         ha="center",
         va="center",
         fontsize=10.5,
@@ -710,7 +710,7 @@ def generate_fig3_horizon_profile(runs_dir: Path, out_dir: Path, mirror_dir: Pat
     ax_r.set_xticks(x_idx)
     ax_r.set_xticklabels(["h = 1", "h = 5", "h = 10"])
     ax_r.set_ylabel("Панельная DM t-статистика (среднее, [min, max])")
-    ax_r.set_title("(б) Статистическая значимость DM (★ = 5/5 сидов по Холму)")
+    ax_r.set_title("(б) Значимость DM: TimeMixer + кросс-вним. против баз (★ = 5/5 сидов)")
     ax_r.legend(loc="upper right", fontsize=8.0, frameon=True, facecolor="white", framealpha=0.92)
 
     fig.suptitle(
@@ -876,9 +876,9 @@ def generate_fig5_ablations(runs_dir: Path, out_dir: Path, mirror_dir: Path | No
 
     # Panel (b): Fusion Mechanisms & News Aggregators (Winkler + MCS badges)
     panel_b_items: list[tuple[str, str, str]] = [
-        ("timemixer_s416_L60_msgca", "TimeMixer + КМВ (Set Transformer)", "#0072B2"),
-        ("timemixer_s416_L60_msgca_t1", "TimeMixer + КМВ (простое среднее)", "#56B4E9"),
-        ("timemixer_s416_L60_msgca_t2", "TimeMixer + КМВ (взвешенное MIL)", "#56B4E9"),
+        ("timemixer_s416_L60_msgca", "TimeMixer + кросс-вним. (Set Transformer)", "#0072B2"),
+        ("timemixer_s416_L60_msgca_t1", "TimeMixer + кросс-вним. (простое среднее)", "#56B4E9"),
+        ("timemixer_s416_L60_msgca_t2", "TimeMixer + кросс-вним. (взвешенное MIL)", "#56B4E9"),
         ("timemixer_s416_L60_direct", "TimeMixer (унимодальная)", "#009E73"),
         ("timemixer_s416_L60_timemmd", "TimeMixer + позднее слияние", "#E69F00"),
         ("patchtst_s416_L60_meanlast_msgca", "PatchTST + кросс-модальное внимание", "#0072B2"),
@@ -916,14 +916,14 @@ def generate_fig5_ablations(runs_dir: Path, out_dir: Path, mirror_dir: Path | No
         )
 
     fig.suptitle(
-        "Структурные абляции архитектуры и мультимодального слияния (N = 300, seed 42)",
+        "Структурные абляции архитектуры и мультимодального слияния (N = 300, сид 42)",
         y=1.03,
     )
     return _save_figure(fig, "fig5_ablations_summary", out_dir, mirror_dir)
 
 
 # ---------------------------------------------------------------------------
-# Figure 6: Quantile Corridors & Reconstructed Predictive Density "Bells"
+# Figures 6 & 7: 10-Day Quantile Forecast Fans & Predictive Density "Bells"
 # ---------------------------------------------------------------------------
 def reconstruct_monotone_pdf(
     quantiles: np.ndarray,
@@ -945,148 +945,380 @@ def reconstruct_monotone_pdf(
     return y_grid, pdf
 
 
-def generate_fig6_bells(bells_npz: Path, out_dir: Path, mirror_dir: Path | None) -> tuple[Path, Path]:
+def _load_bells_bundle(bells_npz: Path) -> dict[str, Any]:
     if not bells_npz.is_file():
         raise FileNotFoundError(f"Missing bells showcase bundle: {bells_npz}")
-
     with np.load(bells_npz, allow_pickle=False) as data:
-        dates = np.asarray(data["dates"], dtype=str)
-        tickers = np.asarray(data["tickers"], dtype=str)
-        quantiles = np.asarray(data["quantiles"], dtype=np.float64)
-        model_names = [str(m) for m in data["model_names"]]
-        cal_preds = np.asarray(data["cal_preds"], dtype=np.float64)  # [M, T, K, H, Q]
-        targets = np.asarray(data["targets"], dtype=np.float64)  # [T, K, H]
-        revin_sigma = np.asarray(data["revin_sigma"], dtype=np.float64)  # [T, K]
-        day_has_news = np.asarray(data["day_has_news"], dtype=bool)  # [T, K]
+        cal_preds = np.asarray(data["cal_preds"], dtype=np.float64)
+        raw_preds = np.asarray(data["raw_preds"], dtype=np.float64) if "raw_preds" in data else cal_preds.copy()
+        valid_mask = (
+            np.asarray(data["valid_mask"], dtype=bool)
+            if "valid_mask" in data
+            else np.ones(data["revin_sigma"].shape, dtype=bool)
+        )
+        news_count = (
+            np.asarray(data["news_count"], dtype=np.int32)
+            if "news_count" in data
+            else np.asarray(data["day_has_news"], dtype=np.int32)
+        )
+        return {
+            "dates": np.asarray(data["dates"], dtype=str),
+            "tickers": np.asarray(data["tickers"], dtype=str),
+            "quantiles": np.asarray(data["quantiles"], dtype=np.float64),
+            "model_names": [str(m) for m in data["model_names"]],
+            "cal_preds": cal_preds,
+            "raw_preds": raw_preds,
+            "targets": np.asarray(data["targets"], dtype=np.float64),
+            "valid_mask": valid_mask,
+            "revin_sigma": np.asarray(data["revin_sigma"], dtype=np.float64),
+            "news_count": news_count,
+            "day_has_news": np.asarray(data["day_has_news"], dtype=bool),
+        }
 
-    # Pick neural leader (PatchTST+MSGCA or first model) and GJR-GARCH (or last model)
-    idx_neural = 0
-    for i, m in enumerate(model_names):
-        if "patchtst" in m or "timemixer" in m:
-            idx_neural = i
-            break
+
+def _select_showcase_tickers(
+    tickers: np.ndarray,
+    targets: np.ndarray,
+    revin_sigma: np.ndarray,
+    day_has_news: np.ndarray,
+    max_tickers: int = 3,
+) -> list[int]:
+    """Select clean liquid showcase tickers, excluding extreme >100% single-window meme anomalies."""
+    n_tickers = len(tickers)
+    clean_indices = [
+        k for k in range(n_tickers) if float(np.nanmax(np.abs(targets[:, k, :]))) <= 1.0
+    ]
+    pool = clean_indices if clean_indices else list(range(n_tickers))
+
+    preferred_order = ("NVDA", "TSLA", "BABA")
+    ticker_strs = [str(t) for t in tickers]
+    selected: list[int] = []
+    for name in preferred_order:
+        if name in ticker_strs:
+            idx = ticker_strs.index(name)
+            if idx in pool and idx not in selected:
+                selected.append(idx)
+
+    remaining = [k for k in pool if k not in selected]
+    remaining.sort(
+        key=lambda k: (float(np.mean(day_has_news[:, k])), float(np.nanmedian(revin_sigma[:, k]))),
+        reverse=True,
+    )
+    selected.extend(remaining)
+    return selected[:max_tickers]
+
+
+def _select_calm_and_shock_days(
+    revin_sigma: np.ndarray,
+    day_has_news: np.ndarray,
+    valid_mask: np.ndarray,
+    k_idx: int,
+) -> tuple[int, int]:
+    """Select one calm origin day and one p92 high-volatility news origin day for ticker k_idx."""
+    vt = np.where(valid_mask[:, k_idx])[0]
+    if len(vt) == 0:
+        vt = np.arange(revin_sigma.shape[0])
+
+    calm_day = int(vt[np.argmin(revin_sigma[vt, k_idx])])
+    news_vt = vt[day_has_news[vt, k_idx]]
+    cand = news_vt if len(news_vt) > 0 else vt
+    p92_sigma = float(np.percentile(revin_sigma[vt, k_idx], 92))
+    shock_day = int(cand[np.argmin(np.abs(revin_sigma[cand, k_idx] - p92_sigma))])
+    if shock_day == calm_day and len(vt) > 1:
+        shock_day = int(cand[np.argmax(revin_sigma[cand, k_idx])])
+        if shock_day == calm_day:
+            shock_day = int(vt[np.argmax(revin_sigma[vt, k_idx])])
+    return calm_day, shock_day
+
+
+def _resolve_showcase_model_indices(model_names: Sequence[str]) -> tuple[int, int, int]:
+    """Resolve (patchtst_idx, timemixer_idx, garch_idx) with safe fallbacks."""
     idx_garch = len(model_names) - 1
     for i, m in enumerate(model_names):
         if "gjr_garch" in m:
             idx_garch = i
             break
 
-    # Pick first ticker (highest volatility * news score from exporter)
-    k_idx = 0
-    ticker_lbl = str(tickers[k_idx])
-    t_total = targets.shape[0]
-    win_len = min(60, t_total)
-    # Center window around highest volatility day
-    sig_series = revin_sigma[:, k_idx]
-    peak_day = int(np.argmax(sig_series))
-    start_t = max(0, min(peak_day - win_len // 2, t_total - win_len))
-    end_t = start_t + win_len
+    idx_patch = next((i for i, m in enumerate(model_names) if "patchtst" in m), -1)
+    idx_mix = next((i for i, m in enumerate(model_names) if "timemixer" in m), -1)
+    non_garch = [i for i in range(len(model_names)) if i != idx_garch]
+    fallback_neural = non_garch[0] if non_garch else 0
 
-    # Quantile indices
+    if idx_patch < 0:
+        idx_patch = fallback_neural
+    if idx_mix < 0:
+        idx_mix = idx_patch
+    return idx_patch, idx_mix, idx_garch
+
+
+def generate_fig6_fans_10d(bells_npz: Path, out_dir: Path, mirror_dir: Path | None) -> tuple[Path, Path]:
+    bundle = _load_bells_bundle(bells_npz)
+    dates = bundle["dates"]
+    tickers = bundle["tickers"]
+    quantiles = bundle["quantiles"]
+    model_names = bundle["model_names"]
+    cal_preds = bundle["cal_preds"]  # [M, T, K, H, Q], cumulative log-returns over h=1..H
+    targets = bundle["targets"]  # [T, K, H], cumulative log-returns over h=1..H
+    valid_mask = bundle["valid_mask"]
+    revin_sigma = bundle["revin_sigma"]
+    news_count = bundle["news_count"]
+    day_has_news = bundle["day_has_news"]
+
+    idx_patch, idx_mix, idx_garch = _resolve_showcase_model_indices(model_names)
+    sel_tickers = _select_showcase_tickers(tickers, targets, revin_sigma, day_has_news, max_tickers=3)
+    cols = max(1, len(sel_tickers))
+
     q05_i = int(np.argmin(np.abs(quantiles - 0.05)))
     q25_i = int(np.argmin(np.abs(quantiles - 0.25)))
     q50_i = int(np.argmin(np.abs(quantiles - 0.50)))
     q75_i = int(np.argmin(np.abs(quantiles - 0.75)))
     q95_i = int(np.argmin(np.abs(quantiles - 0.95)))
 
-    fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.2), constrained_layout=True)
+    horizon = targets.shape[2]
+    h_axis = np.arange(0, horizon + 1)
 
-    # Row 1: 60-day Fold-2 h=1 OOS quantile corridors
-    h1_ret = targets[start_t:end_t, k_idx, 0]
-    cum_ret = np.cumsum(h1_ret)
-    base_c = np.concatenate([[0.0], cum_ret[:-1]])
-    x_days = np.arange(win_len)
-    news_days = np.where(day_has_news[start_t:end_t, k_idx])[0]
+    def _pct_curve(arr_1d: np.ndarray) -> np.ndarray:
+        return np.concatenate([[0.0], 100.0 * arr_1d])
 
-    for ax, m_idx, col, panel_tag in (
-        (axes[0, 0], idx_neural, "#0072B2", "(а)"),
-        (axes[0, 1], idx_garch, "#D55E00", "(б)"),
-    ):
-        q_slice = cal_preds[m_idx, start_t:end_t, k_idx, 0, :]
-        ax.fill_between(
-            x_days,
-            base_c + q_slice[:, q05_i],
-            base_c + q_slice[:, q95_i],
-            color=col,
-            alpha=0.18,
-            label="90%-й коридор [q₀.₀₅, q₀.₉₅]",
-        )
-        ax.fill_between(
-            x_days,
-            base_c + q_slice[:, q25_i],
-            base_c + q_slice[:, q75_i],
-            color=col,
-            alpha=0.35,
-            label="50%-й коридор [q₀.₂₅, q₀.₇₅]",
-        )
-        ax.plot(x_days, base_c + q_slice[:, q50_i], color=col, lw=1.4, ls="--", label="Медиана q₀.₅₀")
-        ax.plot(x_days, cum_ret, color="#0F172A", lw=1.6, label="Факт C_t")
-        if len(news_days) > 0:
-            ax.scatter(
-                news_days,
-                cum_ret[news_days],
-                marker="^",
-                s=34,
-                color="#009E73",
-                zorder=5,
-                label="День с новостями",
+    fig, axes = plt.subplots(2, cols, figsize=(5.5 * cols, 8.8), constrained_layout=True, squeeze=False)
+    panel_letters = ("а", "б", "в", "г", "д", "е")
+
+    for c, k_idx in enumerate(sel_tickers):
+        ticker_lbl = str(tickers[k_idx])
+        calm_day, shock_day = _select_calm_and_shock_days(revin_sigma, day_has_news, valid_mask, k_idx)
+
+        for r_idx, (day_i, regime_lbl) in enumerate(((calm_day, "спокойный"), (shock_day, "шок / новости"))):
+            ax = axes[r_idx, c]
+            tag = panel_letters[r_idx * cols + c]
+
+            # Realized 10-day cumulative trajectory
+            y_real = _pct_curve(targets[day_i, k_idx, :])
+            garch_05 = _pct_curve(cal_preds[idx_garch, day_i, k_idx, :, q05_i])
+            garch_95 = _pct_curve(cal_preds[idx_garch, day_i, k_idx, :, q95_i])
+
+            if c == 0 or (c == 1 and idx_mix == idx_patch):
+                m_prim = idx_patch
+                prim_col = "#0072B2"
+                p_lbl = clean_model_name(model_names[m_prim])
+                q05 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q05_i])
+                q25 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q25_i])
+                q50 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q50_i])
+                q75 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q75_i])
+                q95 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q95_i])
+
+                ax.fill_between(h_axis, q05, q95, color=prim_col, alpha=0.18, label=f"{p_lbl}: 90% коридор")
+                ax.fill_between(h_axis, q25, q75, color=prim_col, alpha=0.36, label=f"{p_lbl}: 50% коридор")
+                ax.plot(h_axis, q50, color=prim_col, lw=1.7, label=f"{p_lbl}: медиана")
+                ax.plot(h_axis, garch_05, color="#D55E00", lw=1.5, ls="--", label="GJR-GARCH: 90% границы")
+                ax.plot(h_axis, garch_95, color="#D55E00", lw=1.5, ls="--")
+            elif c == 1:
+                m_prim = idx_mix
+                prim_col = "#009E73"
+                p_lbl = clean_model_name(model_names[m_prim])
+                q05 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q05_i])
+                q25 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q25_i])
+                q50 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q50_i])
+                q75 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q75_i])
+                q95 = _pct_curve(cal_preds[m_prim, day_i, k_idx, :, q95_i])
+
+                ax.fill_between(h_axis, q05, q95, color=prim_col, alpha=0.18, label=f"{p_lbl}: 90% коридор")
+                ax.fill_between(h_axis, q25, q75, color=prim_col, alpha=0.36, label=f"{p_lbl}: 50% коридор")
+                ax.plot(h_axis, q50, color=prim_col, lw=1.7, label=f"{p_lbl}: медиана")
+                ax.plot(h_axis, garch_05, color="#D55E00", lw=1.5, ls="--", label="GJR-GARCH: 90% границы")
+                ax.plot(h_axis, garch_95, color="#D55E00", lw=1.5, ls="--")
+            else:
+                # Direct 3-model comparison on Column 2 (BABA)
+                p05 = _pct_curve(cal_preds[idx_patch, day_i, k_idx, :, q05_i])
+                p95 = _pct_curve(cal_preds[idx_patch, day_i, k_idx, :, q95_i])
+                p50 = _pct_curve(cal_preds[idx_patch, day_i, k_idx, :, q50_i])
+                ax.fill_between(
+                    h_axis,
+                    p05,
+                    p95,
+                    color="#0072B2",
+                    alpha=0.16,
+                    label=f"{clean_model_name(model_names[idx_patch])}: 90%",
+                )
+                ax.plot(h_axis, p50, color="#0072B2", lw=1.5)
+
+                if idx_mix != idx_patch:
+                    m05 = _pct_curve(cal_preds[idx_mix, day_i, k_idx, :, q05_i])
+                    m95 = _pct_curve(cal_preds[idx_mix, day_i, k_idx, :, q95_i])
+                    m50 = _pct_curve(cal_preds[idx_mix, day_i, k_idx, :, q50_i])
+                    ax.plot(
+                        h_axis,
+                        m05,
+                        color="#009E73",
+                        lw=1.5,
+                        ls="-.",
+                        label=f"{clean_model_name(model_names[idx_mix])}: 90%",
+                    )
+                    ax.plot(h_axis, m95, color="#009E73", lw=1.5, ls="-.")
+                    ax.plot(h_axis, m50, color="#009E73", lw=1.1, ls=":")
+
+                ax.plot(h_axis, garch_05, color="#D55E00", lw=1.5, ls="--", label="GJR-GARCH: 90%")
+                ax.plot(h_axis, garch_95, color="#D55E00", lw=1.5, ls="--")
+
+            ax.plot(h_axis, y_real, color="#0F172A", lw=2.0, marker="o", markersize=3.5, zorder=5, label="Факт")
+            ax.axhline(0.0, color="#94A3B8", lw=0.9, ls=":", zorder=1)
+
+            sig_pct = 100.0 * float(revin_sigma[day_i, k_idx])
+            n_news = int(news_count[day_i, k_idx])
+            ax.set_title(
+                f"({tag}) {ticker_lbl} — {regime_lbl}\n"
+                f"t₀ = {dates[day_i]} (σ = {sig_pct:.1f}%, {n_news} нов.)",
+                fontsize=10.5,
             )
-        tick_step = max(1, win_len // 5)
-        tick_pos = list(range(0, win_len, tick_step))
-        ax.set_xticks(tick_pos)
-        ax.set_xticklabels([dates[start_t + p] for p in tick_pos], rotation=20, ha="right", fontsize=8.5)
-        ax.set_ylabel("Накопленная лог-доходность")
-        ax.set_title(f"{panel_tag} {clean_model_name(model_names[m_idx])} ({ticker_lbl}, h = 1)")
-        ax.legend(loc="best", fontsize=8.2, frameon=True, facecolor="white", framealpha=0.9)
-
-    # Row 2: Reconstructed predictive density "bells" on Calm Day vs High-Vol / News-Shock Day
-    calm_day = int(np.argmin(sig_series))
-    shock_candidates = np.where(day_has_news[:, k_idx])[0]
-    if len(shock_candidates) > 0:
-        shock_day = int(shock_candidates[np.argmax(sig_series[shock_candidates])])
-    else:
-        shock_day = peak_day
-
-    for ax, day_i, title_prefix in (
-        (axes[1, 0], calm_day, f"(в) Спокойный день ({dates[calm_day]})"),
-        (axes[1, 1], shock_day, f"(г) Всплеск волатильности / новости ({dates[shock_day]})"),
-    ):
-        for m_idx, col, ls in ((idx_neural, "#0072B2", "-"), (idx_garch, "#D55E00", "--")):
-            q_vec = cal_preds[m_idx, day_i, k_idx, 0, :]
-            y_grid, pdf = reconstruct_monotone_pdf(quantiles, q_vec)
-            lbl = clean_model_name(model_names[m_idx])
-            ax.plot(y_grid, pdf, color=col, lw=2.1, ls=ls, label=lbl)
-
-            # Shade 5% VaR left-tail region and mark VaR / ES (signed return axis: es_05 <= var_05)
-            var_05 = float(q_vec[q05_i])
-            es_05 = -float(trapezoidal_es(q_vec, quantiles=quantiles.tolist(), beta=0.05))
-            mask_tail = y_grid <= var_05
-            ax.fill_between(y_grid[mask_tail], 0.0, pdf[mask_tail], color=col, alpha=0.16)
-            ax.axvline(var_05, color=col, ls=":", lw=1.3, alpha=0.85)
-            ax.axvline(es_05, color=col, ls="-.", lw=1.1, alpha=0.75)
-
-        ax.set_xlabel("Однодневная лог-доходность " + r"$y_{t+1}$")
-        ax.set_ylabel("Плотность f(y) = (dQ(τ)/dτ)⁻¹")
-        ax.set_title(f"{title_prefix} — {ticker_lbl} (заливка: 5% VaR / ES)")
-        ax.legend(loc="upper right", fontsize=8.5, frameon=True, facecolor="white", framealpha=0.9)
+            ax.set_xticks([0, 2, 4, 6, 8, horizon])
+            ax.set_xlim(0, horizon)
+            if r_idx == 1:
+                ax.set_xlabel("Горизонт прогноза h, торговые дни")
+            if c == 0:
+                ax.set_ylabel("Накопленная лог-доходность, %")
+            if r_idx == 0:
+                y_lo, y_hi = ax.get_ylim()
+                span = max(1e-3, y_hi - y_lo)
+                ax.set_ylim(y_lo, y_hi + 0.24 * span)
+                ax.legend(loc="upper left", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.94)
 
     fig.suptitle(
-        "Квантильные коридоры (Fold 2, 2022) и восстановленные плотности распределения (колокола)",
+        "Веерные 10-дневные квантильные прогнозы в спокойном и стрессовом режимах (Fold 2, 2022)",
+        y=1.03,
+    )
+    return _save_figure(fig, "fig6_quantile_fans_10d", out_dir, mirror_dir)
+
+
+def generate_fig7_densities(bells_npz: Path, out_dir: Path, mirror_dir: Path | None) -> tuple[Path, Path]:
+    bundle = _load_bells_bundle(bells_npz)
+    dates = bundle["dates"]
+    tickers = bundle["tickers"]
+    quantiles = bundle["quantiles"]
+    model_names = bundle["model_names"]
+    cal_preds = bundle["cal_preds"]  # Used ONLY for calibrated 5% VaR and ES vertical markers
+    raw_preds = bundle["raw_preds"]  # Used for smooth monotone PDF reconstruction (no endpoint_only pinching)
+    targets = bundle["targets"]
+    valid_mask = bundle["valid_mask"]
+    revin_sigma = bundle["revin_sigma"]
+    news_count = bundle["news_count"]
+    day_has_news = bundle["day_has_news"]
+
+    idx_patch, idx_mix, idx_garch = _resolve_showcase_model_indices(model_names)
+    sel_tickers = _select_showcase_tickers(tickers, targets, revin_sigma, day_has_news, max_tickers=2)
+    k0 = sel_tickers[0]
+    k1 = sel_tickers[1] if len(sel_tickers) > 1 else sel_tickers[0]
+
+    q05_i = int(np.argmin(np.abs(quantiles - 0.05)))
+    horizon = targets.shape[2]
+    h1_idx = 0
+    h10_idx = min(9, horizon - 1)
+
+    row_specs = [
+        (k0, h1_idx, f"h = {h1_idx + 1}", ("а", "б")),
+        (k1, h10_idx, f"h = {h10_idx + 1}", ("в", "г")),
+    ]
+
+    plot_models: list[tuple[int, str, str, float]] = [(idx_patch, "#0072B2", "-", 2.1)]
+    if idx_mix != idx_patch:
+        plot_models.append((idx_mix, "#009E73", "-.", 1.9))
+    if idx_garch not in (idx_patch, idx_mix):
+        plot_models.append((idx_garch, "#D55E00", "--", 1.9))
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.2), constrained_layout=True)
+
+    for r_idx, (k_idx, h_idx, h_lbl, tags) in enumerate(row_specs):
+        ticker_lbl = str(tickers[k_idx])
+        calm_day, shock_day = _select_calm_and_shock_days(revin_sigma, day_has_news, valid_mask, k_idx)
+
+        for c_idx, (day_i, reg_lbl) in enumerate(((calm_day, "спокойный день"), (shock_day, "всплеск волатильности / новости"))):
+            ax = axes[r_idx, c_idx]
+            tag = tags[c_idx]
+
+            y_true_pct = 100.0 * float(targets[day_i, k_idx, h_idx])
+            x_lows = [y_true_pct]
+            x_highs = [y_true_pct]
+            max_pdf = 0.0
+
+            for m_idx, col, ls, lw in plot_models:
+                q_raw = raw_preds[m_idx, day_i, k_idx, h_idx, :]
+                y_grid, pdf = reconstruct_monotone_pdf(quantiles, q_raw)
+                y_pct = 100.0 * y_grid
+                pdf_pct = pdf / 100.0
+                max_pdf = max(max_pdf, float(np.max(pdf_pct)))
+
+                lbl = clean_model_name(model_names[m_idx])
+                ax.plot(y_pct, pdf_pct, color=col, lw=lw, ls=ls, label=lbl, zorder=4)
+                x_lows.append(float(y_pct[0]))
+                x_highs.append(float(y_pct[-1]))
+
+                if m_idx in (idx_patch, idx_garch):
+                    q_cal = cal_preds[m_idx, day_i, k_idx, h_idx, :]
+                    var_05 = 100.0 * float(q_cal[q05_i])
+                    es_05 = -100.0 * float(trapezoidal_es(q_cal, quantiles=quantiles.tolist(), beta=0.05))
+                    x_lows.extend([var_05, es_05])
+                    if m_idx == idx_patch:
+                        mask_tail = y_pct <= var_05
+                        if np.any(mask_tail):
+                            ax.fill_between(
+                                y_pct[mask_tail],
+                                0.0,
+                                pdf_pct[mask_tail],
+                                color=col,
+                                alpha=0.16,
+                                label="Хвост 5% VaR (: VaR, -. ES)",
+                            )
+                        ax.axvline(var_05, color=col, ls=":", lw=1.4, alpha=0.90)
+                        ax.axvline(es_05, color=col, ls="-.", lw=1.2, alpha=0.80)
+                    else:
+                        ax.axvline(var_05, color=col, ls=":", lw=1.3, alpha=0.85)
+                        ax.axvline(es_05, color=col, ls="-.", lw=1.1, alpha=0.75)
+
+            ax.scatter(
+                [y_true_pct],
+                [0.0],
+                marker="D",
+                s=46,
+                color="#0F172A",
+                zorder=6,
+                clip_on=False,
+                label=f"Факт ({y_true_pct:+.1f}%)",
+            )
+
+            x_lo = min(x_lows)
+            x_hi = max(x_highs)
+            pad = max(1.0, 0.06 * (x_hi - x_lo))
+            ax.set_xlim(x_lo - pad, x_hi + pad)
+            ax.set_ylim(0.0, max(1e-4, max_pdf * 1.22))
+
+            sig_pct = 100.0 * float(revin_sigma[day_i, k_idx])
+            n_news = int(news_count[day_i, k_idx])
+            ax.set_title(
+                f"({tag}) {ticker_lbl}, {h_lbl} — {reg_lbl}\n"
+                f"t₀ = {dates[day_i]} (σ = {sig_pct:.1f}%, {n_news} нов.)",
+                fontsize=10.5,
+            )
+            x_lbl = "Однодневная лог-доходность, %" if h_idx == 0 else f"Накопленная лог-доходность за {h_idx + 1} дн., %"
+            ax.set_xlabel(x_lbl)
+            if c_idx == 0:
+                ax.set_ylabel("Плотность вероятности f(y)")
+            ax.legend(loc="upper right", fontsize=8.0, frameon=True, facecolor="white", framealpha=0.92)
+
+    fig.suptitle(
+        "Восстановленные плотности распределения (сырые квантили) и откалиброванные пороги 5% VaR / ES",
         y=1.02,
     )
-    return _save_figure(fig, "fig6_quantile_bells_and_corridors", out_dir, mirror_dir)
+    return _save_figure(fig, "fig7_predictive_densities", out_dir, mirror_dir)
 
 
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generate Stage 1 publication figures (Figs 1-6).")
+    parser = argparse.ArgumentParser(description="Generate Stage 1 publication figures (Figs 1-7).")
     parser.add_argument(
         "--mode",
         choices=("local", "bells", "export-showcase"),
         default="local",
-        help="local: Figs 1-5 from OOS JSONs; bells: Fig 6 from .npz; export-showcase: export Fold-2 .npz.",
+        help="local: Figs 1-5 from OOS JSONs; bells: Figs 6-7 from .npz; export-showcase: export Fold-2 .npz.",
     )
     parser.add_argument("--runs-dir", type=Path, default=Path("artifacts/runs"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/report/figures"))
@@ -1102,7 +1334,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    mirror_dir = args.mirror_dir if str(args.mirror_dir) else None
+    mirror_dir = None if str(args.mirror_dir) in ("", ".") else args.mirror_dir
 
     if args.mode == "export-showcase" or args.export_showcase_npz is not None:
         from scripts.export_showcase_bells import (
@@ -1131,7 +1363,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.mode == "bells":
-        generate_fig6_bells(args.bells_npz, args.out_dir, mirror_dir)
+        generate_fig6_fans_10d(args.bells_npz, args.out_dir, mirror_dir)
+        generate_fig7_densities(args.bells_npz, args.out_dir, mirror_dir)
         return 0
 
     return 1

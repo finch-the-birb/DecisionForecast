@@ -1,4 +1,4 @@
-"""Smoke tests for Sprint 4.17 publication figure generator (Figs 1-6) and Fold-2 showcase exporter."""
+"""Smoke tests for Sprint 4.17 publication figure generator (Figs 1-7) and Fold-2 showcase exporter."""
 
 from __future__ import annotations
 
@@ -172,17 +172,22 @@ def test_bells_fig6_and_pchip_pdf_reconstruction(tmp_path: Path) -> None:
     day_has_news[35:45, :] = True
     news_count = day_has_news.astype(np.int32) * 3
 
+    # Include pinched cal_preds (dQ_cal == 0) to prove Fig 7 builds smooth PDFs from raw_preds only
+    cal_pinched = cal_preds.copy()
+    cal_pinched[..., 4] = cal_pinched[..., 5]
+    cal_pinched[..., 13] = cal_pinched[..., 12]
+
     bells_npz = tmp_path / "bells_synth.npz"
     np.savez_compressed(
         bells_npz,
         dates=np.asarray([f"2022-03-{(i % 28) + 1:02d}" for i in range(t_len)], dtype=str),
-        tickers=np.asarray(["AAPL", "NVDA", "MSFT"], dtype=str),
+        tickers=np.asarray(["AMTD", "NVDA", "TSLA", "BABA"], dtype=str)[:k_sel],
         quantiles=np.asarray(STAGE1_QUANTILES, dtype=np.float64),
         model_names=np.asarray(
             ["patchtst_s416_L60_meanlast_msgca", "timemixer_s416_L60_msgca", "gjr_garch_frozen"],
             dtype=str,
         ),
-        cal_preds=cal_preds,
+        cal_preds=cal_pinched,
         raw_preds=cal_preds,
         targets=targets,
         valid_mask=np.ones((t_len, k_sel), dtype=bool),
@@ -207,13 +212,16 @@ def test_bells_fig6_and_pchip_pdf_reconstruction(tmp_path: Path) -> None:
         ]
     )
     assert rc == 0
-    for ext in (".png", ".svg"):
-        assert (out_dir / f"fig6_quantile_bells_and_corridors{ext}").is_file()
-        assert (mirror_dir / f"fig6_quantile_bells_and_corridors{ext}").is_file()
+    for stem in ("fig6_quantile_fans_10d", "fig7_predictive_densities"):
+        for ext in (".png", ".svg"):
+            f_out = out_dir / f"{stem}{ext}"
+            f_mir = mirror_dir / f"{stem}{ext}"
+            assert f_out.is_file() and f_out.stat().st_size > 1000
+            assert f_mir.is_file() and f_mir.read_bytes() == f_out.read_bytes()
 
-    svg_text = (out_dir / "fig6_quantile_bells_and_corridors.svg").read_text(encoding="utf-8")
-    for token in FORBIDDEN_RAW_TOKENS:
-        assert token not in svg_text
+        svg_text = (out_dir / f"{stem}.svg").read_text(encoding="utf-8")
+        for token in FORBIDDEN_RAW_TOKENS:
+            assert token not in svg_text
 
 
 @pytest.mark.smoke
@@ -281,4 +289,5 @@ def test_export_showcase_bells_roundtrip(tmp_path: Path) -> None:
         ]
     )
     assert rc == 0
-    assert (out_dir / "fig6_quantile_bells_and_corridors.png").is_file()
+    assert (out_dir / "fig6_quantile_fans_10d.png").is_file()
+    assert (out_dir / "fig7_predictive_densities.png").is_file()
