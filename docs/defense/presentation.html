@@ -1,0 +1,1257 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Мультимодальное дистрибутивное прогнозирование доходностей акций — МФТИ (Декабрь 2026)</title>
+<style>
+  :root {
+    --bg-canvas: #ffffff;
+    --bg-subtle: #f8fafc;
+    --bg-stage: #e2e8f0;
+    --ink: #0f172a;
+    --ink-muted: #475569;
+    --ink-soft: #64748b;
+    --blue-dark: #1d4ed8;
+    --blue: #2563eb;
+    --blue-light: #eff6ff;
+    --red: #dc2626;
+    --red-light: #fef2f2;
+    --green: #059669;
+    --green-light: #ecfdf5;
+    --amber: #d97706;
+    --amber-light: #fffbeb;
+    --border: #e2e8f0;
+    --shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+    --slide-w: 1280px;
+    --slide-h: 720px;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg-stage);
+    color: var(--ink);
+    font-family: "Inter", "Liberation Sans", "DejaVu Sans", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  /* Viewport centering wrapper for screen mode */
+  #deck-viewport {
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  #deck-stage {
+    width: var(--slide-w);
+    height: var(--slide-h);
+    position: relative;
+    transform-origin: center center;
+  }
+
+  .slide {
+    width: var(--slide-w);
+    height: var(--slide-h);
+    background: var(--bg-canvas);
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    padding: 32px 46px 26px 46px;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16);
+    overflow: hidden;
+  }
+
+  .slide.active {
+    display: flex;
+  }
+
+  /* Header matching October MIPT PDF style */
+  .slide-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    border-bottom: 3px solid var(--blue-dark);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+    flex-shrink: 0;
+  }
+
+  .slide-header h1 {
+    font-size: 27px;
+    line-height: 1.18;
+    font-weight: 800;
+    color: var(--ink);
+    letter-spacing: -0.015em;
+  }
+
+  .slide-tag {
+    font-size: 12.5px;
+    font-weight: 700;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: var(--blue-light);
+    color: var(--blue-dark);
+    border: 1px solid #bfdbfe;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .slide-tag.amber {
+    background: var(--amber-light);
+    color: #b45309;
+    border-color: #fde68a;
+  }
+
+  .slide-tag.backup {
+    background: #f1f5f9;
+    color: #334155;
+    border-color: #cbd5e1;
+  }
+
+  /* Main content region */
+  .slide-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    gap: 13px;
+  }
+
+  /* Footer */
+  .slide-footer {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    flex-shrink: 0;
+  }
+
+  .slide-footer .slide-num {
+    font-weight: 700;
+    color: var(--blue-dark);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Cards matching October PDF aesthetic */
+  .card {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    padding: 15px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .card.top-blue { border-top: 4px solid var(--blue); }
+  .card.top-red { border-top: 4px solid var(--red); }
+  .card.top-green { border-top: 4px solid var(--green); }
+  .card.top-amber { border-top: 4px solid var(--amber); }
+  .card.top-slate { border-top: 4px solid #475569; }
+  .card.subtle { background: var(--bg-subtle); }
+
+  .card-title {
+    font-size: 16.5px;
+    font-weight: 800;
+    color: var(--ink);
+    line-height: 1.25;
+  }
+
+  .card-title.blue { color: var(--blue-dark); }
+  .card-title.red { color: var(--red); }
+  .card-title.green { color: var(--green); }
+  .card-title.amber { color: #b45309; }
+
+  .card p, .card li {
+    font-size: 14.5px;
+    line-height: 1.42;
+    color: var(--ink);
+  }
+
+  .card ul {
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .card li strong, .card p strong {
+    color: var(--ink);
+  }
+
+  /* Grid layouts */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 16px;
+  }
+
+  .grid-60-40 {
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 16px;
+  }
+
+  /* Bottom callout pill */
+  .callout-pill {
+    background: var(--blue-light);
+    border: 1px solid #bfdbfe;
+    border-left: 5px solid var(--blue-dark);
+    border-radius: 10px;
+    padding: 12px 18px;
+    font-size: 15px;
+    line-height: 1.38;
+    color: var(--ink);
+    flex-shrink: 0;
+  }
+
+  .callout-pill strong {
+    color: var(--blue-dark);
+  }
+
+  /* Figure container */
+  .fig-box {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .fig-box img {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    display: block;
+  }
+
+  /* Hero KPIs */
+  .kpi-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .kpi-val {
+    font-size: 27px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-val.blue { color: var(--blue-dark); }
+  .kpi-val.green { color: var(--green); }
+  .kpi-val.red { color: var(--red); }
+
+  .kpi-sub {
+    font-size: 13.5px;
+    color: var(--ink-muted);
+    font-weight: 600;
+  }
+
+  .mono {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 0.92em;
+    background: #f1f5f9;
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #1e293b;
+  }
+
+  /* Metric pills on Slide 3 */
+  .metric-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .metric-row {
+    display: grid;
+    grid-template-columns: 150px 1fr;
+    gap: 10px;
+    align-items: center;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+  }
+
+  .metric-badge {
+    font-weight: 800;
+    font-size: 13.5px;
+    color: var(--blue-dark);
+    background: var(--blue-light);
+    border: 1px solid #bfdbfe;
+    border-radius: 6px;
+    padding: 4px 8px;
+    text-align: center;
+  }
+
+  .metric-desc {
+    font-size: 14px;
+    line-height: 1.32;
+    color: var(--ink);
+  }
+
+  /* Compact clean tables for Backup slides */
+  table.clean-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  table.clean-tbl th {
+    background: var(--bg-subtle);
+    color: var(--blue-dark);
+    font-weight: 800;
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 2px solid var(--blue-dark);
+  }
+
+  table.clean-tbl td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--ink);
+  }
+
+  table.clean-tbl tr:last-child td {
+    border-bottom: none;
+  }
+
+  table.clean-tbl td.num, table.clean-tbl th.num {
+    text-align: center;
+  }
+
+  table.clean-tbl tr.hi td {
+    background: var(--blue-light);
+    font-weight: 700;
+  }
+
+  /* Cover & Closing slides (Slides 1 & 10) */
+  .slide.cover-slide {
+    background: linear-gradient(135deg, #ffffff 0%, #f8fafc 65%, #eff6ff 100%);
+    padding: 50px 64px 48px 64px;
+    justify-content: space-between;
+  }
+
+  .cover-accent-bar {
+    width: 96px;
+    height: 6px;
+    background: var(--blue-dark);
+    border-radius: 3px;
+    margin-bottom: 22px;
+  }
+
+  .cover-kicker {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--blue-dark);
+    margin-bottom: 14px;
+  }
+
+  .cover-title {
+    font-size: 40px;
+    line-height: 1.15;
+    font-weight: 800;
+    color: var(--ink);
+    letter-spacing: -0.02em;
+    max-width: 1060px;
+    margin-bottom: 18px;
+  }
+
+  .cover-subtitle {
+    font-size: 20px;
+    line-height: 1.4;
+    color: var(--ink-muted);
+    max-width: 960px;
+    font-weight: 500;
+  }
+
+  .cover-meta-card {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-left: 5px solid var(--blue-dark);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    padding: 20px 26px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 24px;
+  }
+
+  .cover-author {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--ink);
+    margin-bottom: 4px;
+  }
+
+  .cover-affil {
+    font-size: 15.5px;
+    color: var(--ink-muted);
+  }
+
+  .cover-pill-group {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .cover-pill {
+    font-size: 13.5px;
+    font-weight: 700;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--blue-light);
+    color: var(--blue-dark);
+    border: 1px solid #bfdbfe;
+  }
+
+  /* Roadmap bar on Slide 9 */
+  .roadmap-bar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .rm-step {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 13px;
+    position: relative;
+  }
+
+  .rm-step.done {
+    background: var(--green-light);
+    border-color: #a7f3d0;
+  }
+
+  .rm-step.next {
+    background: var(--blue-light);
+    border-color: #bfdbfe;
+  }
+
+  .rm-label {
+    font-size: 11.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--blue-dark);
+    margin-bottom: 3px;
+  }
+
+  .rm-step.done .rm-label { color: var(--green); }
+
+  .rm-text {
+    font-size: 13px;
+    line-height: 1.3;
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* Screen-only floating navigation HUD (centered in empty footer middle, zero overlap) */
+  #nav-hud {
+    position: fixed;
+    bottom: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    z-index: 1000;
+    opacity: 0.22;
+    transition: opacity 0.2s ease;
+    user-select: none;
+  }
+
+  #nav-hud:hover {
+    opacity: 0.96;
+  }
+
+  #nav-hud button {
+    background: transparent;
+    color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    cursor: pointer;
+    font-weight: 700;
+  }
+
+  #nav-hud button:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  /* Print rules: exact 16:9 edge-to-edge (13.333in x 7.5in = 1280px x 720px at 96dpi) */
+  @page {
+    size: 13.333in 7.5in;
+    margin: 0;
+  }
+
+  @media print {
+    html, body {
+      width: 13.333in;
+      height: auto;
+      background: #ffffff !important;
+      overflow: visible !important;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    #nav-hud {
+      display: none !important;
+    }
+
+    #deck-viewport {
+      display: block !important;
+      width: auto !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+
+    #deck-stage {
+      width: auto !important;
+      height: auto !important;
+      transform: none !important;
+      position: static !important;
+    }
+
+    .slide {
+      display: flex !important;
+      position: relative !important;
+      width: 13.333in !important;
+      height: 7.5in !important;
+      box-shadow: none !important;
+      page-break-after: always;
+      break-after: page;
+      overflow: hidden !important;
+    }
+
+    .slide:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="deck-viewport">
+  <div id="deck-stage">
+
+    <!-- ==================== SLIDE 1: COVER ==================== -->
+    <section class="slide cover-slide active" data-slide="1" data-label="1 / 10">
+      <div>
+        <div class="cover-accent-bar"></div>
+        <div class="cover-kicker">Московский физико-технический институт · Защита этапа 1</div>
+        <h1 class="cover-title">Мультимодальное дистрибутивное прогнозирование доходностей акций и конформная калибровка риска</h1>
+        <p class="cover-subtitle">Этап 1: Канально-независимые архитектуры, кросс-модальное внимание к новостям и строгий статистический аудит (N = 300, 2021–2023)</p>
+      </div>
+
+      <div class="cover-meta-card">
+        <div>
+          <div class="cover-author">Евсеев Иван Александрович</div>
+          <div class="cover-affil">Группа М05-513а · МФТИ · Декабрь 2026</div>
+        </div>
+        <div class="cover-pill-group">
+          <span class="cover-pill">FNSPID · N = 300</span>
+          <span class="cover-pill">Q = 15 квантилей · H = 10</span>
+          <span class="cover-pill">5 сидов · 725 дней OOS</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 2: PROBLEM & EVOLUTION ==================== -->
+    <section class="slide" data-slide="2" data-label="2 / 10">
+      <div class="slide-header">
+        <h1>Постановка проблемы и эволюция исследования (Октябрь → Декабрь)</h1>
+        <span class="slide-tag">От постановки к доказательству</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-3" style="flex: 1;">
+          <div class="card top-red">
+            <div class="card-title red">1. Почему не точечный прогноз</div>
+            <ul>
+              <li>Условное среднее дневных лог-доходностей близко к нулю — точечный прогноз вырождается в константу.</li>
+              <li>Практический сигнал лежит в <strong>условной волатильности, асимметрии и хвостах</strong> (90%-й интервал, <strong>5% VaR и ES</strong>).</li>
+              <li>Калиброванные оценки риска служат входом для выпуклой оптимизации портфеля (<strong>SOCP</strong>, Этап 2).</li>
+            </ul>
+          </div>
+
+          <div class="card top-blue">
+            <div class="card-title blue">2. Что изменилось с октября</div>
+            <ul>
+              <li>Исключены пошаговые трансформеры и наивные схемы на шумных доходностях.</li>
+              <li><strong>Сознательный отказ от прецедентного XAI (TimeXL):</strong> не реализуется и не планируется.</li>
+              <li>Фокус перенесён на строгий аудит <strong>5 нейросемейств и 4 эконометрических бейзлайнов</strong> в едином протоколе без утечек.</li>
+            </ul>
+          </div>
+
+          <div class="card top-green">
+            <div class="card-title green">3. Честная граница Этапа 1</div>
+            <ul>
+              <li>Нейросетевые квантильные энкодеры остаются <strong>«чёрным ящиком»</strong> по причинам отдельных квантилей.</li>
+              <li>Управляемость возникает только на уровне решений Этапа 2 через явные ограничения <strong>VaR / ES</strong> в задаче SOCP.</li>
+              <li>Код на <span class="mono">main</span> — проверенный исследовательский пайплайн; модульный фреймворк — следующий шаг перед Этапом 2.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="callout-pill">
+          <strong>Главный исследовательский вопрос:</strong> какая архитектура обработки каналов и учёта финансовых новостей статистически устойчиво обыгрывает <strong>GJR-GARCH</strong> при смене рыночных режимов уже на однодневном горизонте <strong>h = 1</strong>?
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">2 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 3: DATA, LEAKAGE & METRICS ==================== -->
+    <section class="slide" data-slide="3" data-label="3 / 10">
+      <div class="slide-header">
+        <h1>Данные, защита от утечек и строгие метрики</h1>
+        <span class="slide-tag">Нулевые утечки · 5 сидов</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2" style="flex: 1;">
+          <div class="card top-blue">
+            <div class="card-title blue">Каузальный протокол (FNSPID, 2021–2023)</div>
+            <ul>
+              <li><strong>Панель акций США:</strong> N = 300 обыкновенных акций (+ вложенная панель N = 100 для теста масштабирования).</li>
+              <li><strong>Постановка:</strong> окно L = 60 дней → горизонты H = 10 (якоря h ∈ {1, 5, 10}), <strong>Q = 15</strong> левоскошенных квантилей (0.005..0.99).</li>
+              <li><strong>Расширяющийся Walk-Forward:</strong> 3 фолда, <strong>725 торговых дней OOS</strong> на тикер (217 500 акция-дней), <strong>purge = 9</strong>, <strong>embargo = 14</strong>.</li>
+              <li><strong>Новостной поток (FinBERT):</strong> строгая привязка к закрытию NYSE <strong>16:00 ET</strong>, дедупликация перепечаток (Жаккар 0.85, косинус 0.90).</li>
+              <li><strong>Воспроизводимость:</strong> 12 моделей основного пула оценены по <strong>5 сидам</strong>; 18-модельные абляции и масштабирование — на сиде 42.</li>
+            </ul>
+          </div>
+
+          <div class="card top-green">
+            <div class="card-title green">Иерархия скоринга и статистических тестов</div>
+            <div class="metric-list">
+              <div class="metric-row">
+                <div class="metric-badge">CRPS</div>
+                <div class="metric-desc">Интегральная точность всей квантильной кривой распределения (меньше — лучше).</div>
+              </div>
+              <div class="metric-row">
+                <div class="metric-badge">Winkler (90%)</div>
+                <div class="metric-desc">Баланс узости 90%-го коридора и жёсткого штрафа за пробои границ.</div>
+              </div>
+              <div class="metric-row">
+                <div class="metric-badge">FZ0 (5% VaR+ES)</div>
+                <div class="metric-desc">Совместно элиситабельная потеря: оценивает 5% VaR и ES как единую пару.</div>
+              </div>
+              <div class="metric-row">
+                <div class="metric-badge">DQ (h = 1)</div>
+                <div class="metric-desc">Доля акций, прошедших тест независимости и точности пробоев левого хвоста.</div>
+              </div>
+              <div class="metric-row">
+                <div class="metric-badge">DM/GW · MCS 90%</div>
+                <div class="metric-desc">Панельные тесты (HAC + поправка Холма) и 90%-е множество лидеров Хансена (/12 срезов).</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">3 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 4: ARCHITECTURE (FIG 1) ==================== -->
+    <section class="slide" data-slide="4" data-label="4 / 10">
+      <div class="slide-header">
+        <h1>Архитектура Этапа 1 (исследовательский пайплайн)</h1>
+        <span class="slide-tag amber">Сейчас: пайплайн · Далее: модульный фреймворк перед Этапом 2</span>
+      </div>
+      <div class="slide-body">
+        <div class="fig-box" style="flex: 1; min-height: 0;">
+          <img src="../report/figures/fig1_framework_architecture.png" alt="Унифицированная модульная архитектура Stage 1">
+        </div>
+        <div class="grid-3" style="flex-shrink: 0;">
+          <div class="card top-blue" style="padding: 11px 14px; gap: 4px;">
+            <div class="card-title blue" style="font-size: 14.5px;">1. Selective RevIN + каузальный масштаб</div>
+            <p style="font-size: 13px;">EWMA (span = 20, μ = 0) нормирует <strong>только доходности</strong>; уровни VIX и волатильности сохраняются для отдельной головы масштаба.</p>
+          </div>
+          <div class="card top-green" style="padding: 11px 14px; gap: 4px;">
+            <div class="card-title green" style="font-size: 14.5px;">2. DirectIQF (Student-t) · 0% пересечений</div>
+            <p style="font-size: 13px;">Монотонная голова без GARCH-якоря; композитная потеря <strong>CRPS + 0.05·Winkler</strong> устраняет смещение ES.</p>
+          </div>
+          <div class="card top-amber" style="padding: 11px 14px; gap: 4px;">
+            <div class="card-title amber" style="font-size: 14.5px;">3. Кросс-внимание + OGM-GE + σ-CQR</div>
+            <p style="font-size: 13px;">Вентильное слияние с балансировкой избыточных потерь и статическая похвостовая калибровка <strong>σ-CQR (γ = 0)</strong>.</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">4 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 5: MAIN RESULT #1 (FIG 2) ==================== -->
+    <section class="slide" data-slide="5" data-label="5 / 10">
+      <div class="slide-header">
+        <h1>Главный результат #1: Нейросети против эконометрики (N = 300, 5 сидов)</h1>
+        <span class="slide-tag">Основной 12-модельный бенчмарк</span>
+      </div>
+      <div class="slide-body">
+        <div class="fig-box" style="flex: 1; min-height: 0;">
+          <img src="../report/figures/fig2_benchmark_5seed_c300.png" alt="Основной 5-сидовый бенчмарк на панели N=300">
+        </div>
+        <div class="grid-3" style="flex-shrink: 0;">
+          <div class="card top-blue" style="padding: 11px 15px; gap: 5px;">
+            <div class="card-title blue" style="font-size: 14.5px;">Лидер: PatchTST + кросс-внимание</div>
+            <div class="kpi-row">
+              <span class="kpi-val blue">-1.85%</span>
+              <span class="kpi-sub">Winkler (-2.58% на h = 1)</span>
+            </div>
+            <p style="font-size: 13px;">CRPS <strong>0.024727</strong> (-0.64% к GJR-GARCH), FZ0 <strong>-2.311</strong> vs -2.286.</p>
+          </div>
+
+          <div class="card top-green" style="padding: 11px 15px; gap: 5px;">
+            <div class="card-title green" style="font-size: 14.5px;">Отрыв по MCS и динамике хвоста</div>
+            <div class="kpi-row">
+              <span class="kpi-val green">11.6 / 12</span>
+              <span class="kpi-sub">CAL MCS vs 4.6 / 12 GJR</span>
+            </div>
+            <p style="font-size: 13px;">DQ (h = 1): <strong>90.8%</strong> vs 85.2% (GJR); <strong>0/5</strong> выживаемость эконометрики на h = 1.</p>
+          </div>
+
+          <div class="card top-slate" style="padding: 11px 15px; gap: 5px;">
+            <div class="card-title" style="font-size: 14.5px;">Компромисс: TimeMixer + кросс-внимание</div>
+            <div class="kpi-row">
+              <span class="kpi-val" style="color:#334155;">12.0 / 12</span>
+              <span class="kpi-sub">RAW MCS (11.2 CAL)</span>
+            </div>
+            <p style="font-size: 13px;">Минимальный CRPS на h = 1, но <strong>2–3.5× выше разброс</strong> по 5 сидам, чем у PatchTST.</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">5 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 6: HORIZON & TESTS (FIGS 3 & 4) ==================== -->
+    <section class="slide" data-slide="6" data-label="6 / 10">
+      <div class="slide-header">
+        <h1>Устойчивость по горизонтам и тестам (DM и MCS)</h1>
+        <span class="slide-tag">Проверка на h = 1 · RAW и CAL</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2" style="flex: 1; min-height: 0;">
+          <div class="fig-box">
+            <img src="../report/figures/fig3_horizon_profile_dm.png" alt="Многогоризонтный профиль качества и t-статистики DM">
+          </div>
+          <div class="fig-box">
+            <img src="../report/figures/fig4_mcs_heatmap_5seed.png" alt="Тепловая карта выживаемости в 90%-м множестве Хансена">
+          </div>
+        </div>
+        <div class="grid-2" style="flex-shrink: 0;">
+          <div class="card top-blue" style="padding: 12px 16px; gap: 4px;">
+            <div class="card-title blue" style="font-size: 15px;">1. Эффект реален уже на h = 1 (не артефакт горизонта)</div>
+            <p style="font-size: 13.5px;">На h = 1 прямой и рекурсивный прогнозы тождественны: референсная <strong>TimeMixer + кросс-внимание</strong> значимо бьёт GJR-GARCH в <strong>5/5 сидов</strong> по Холму (<strong>DM = +7.09..+11.84</strong> в CAL и <strong>+5.15..+8.79</strong> в RAW).</p>
+          </div>
+          <div class="card top-green" style="padding: 12px 16px; gap: 4px;">
+            <div class="card-title green" style="font-size: 15px;">2. Полный отсев эконометрики на h = 1 в MCS</div>
+            <p style="font-size: 13.5px;">Все параметрические бейзлайны (GJR-GARCH, CAViaR-AS) дают <strong>0/5</strong> выживаемости по всем 4 метрикам на h = 1 против <strong>5/5</strong> у мультимодальных PatchTST и TimeMixer; к h = 10 мощность DM падает из-за перекрытия окон.</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">6 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 7: ABLATIONS (FIG 5) ==================== -->
+    <section class="slide" data-slide="7" data-label="7 / 10">
+      <div class="slide-header">
+        <h1>Главный результат #2: Канальная независимость и вклад новостей</h1>
+        <span class="slide-tag">18-модельные абляции · N = 300</span>
+      </div>
+      <div class="slide-body">
+        <div class="fig-box" style="flex: 1; min-height: 0;">
+          <img src="../report/figures/fig5_ablations_summary.png" alt="Контролируемые архитектурные и мультимодальные абляции">
+        </div>
+        <div class="grid-2" style="flex-shrink: 0;">
+          <div class="card top-red" style="padding: 12px 16px; gap: 5px;">
+            <div class="card-title red" style="font-size: 15px;">Смешивание каналов ломает обобщение при смене режимов</div>
+            <p style="font-size: 13.5px;">Многомерный TimeMixer теряет <strong>+1.83% CRPS</strong> и <strong>+3.09% Winkler</strong>, а CAL MCS падает с <strong>11/12 до 3/12</strong> (сид 42); iTransformer — <strong>2/12</strong>. Сохранение уровня VIX вне RevIN восстанавливает TimeXer с <strong>0/12 до 9/12</strong> MCS.</p>
+          </div>
+          <div class="card top-blue" style="padding: 12px 16px; gap: 5px;">
+            <div class="card-title blue" style="font-size: 15px;">Новости уточняют ширину и левый хвост, а не медиану</div>
+            <p style="font-size: 13.5px;">На <strong>PatchTST (5 сидов)</strong> кросс-внимание улучшает все метрики (<strong>-0.85% Winkler</strong>, FZ0 -0.01045, MCS <strong>8.8 → 11.6/12</strong>). На сиде 42 оно бьёт позднее слияние (<strong>-1.06% Winkler</strong> на TimeMixer), а <strong>Set Transformer + дедупликация</strong> даёт <strong>12/12 MCS</strong>.</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">7 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 8: TRAJECTORIES & DENSITIES (FIGS 6 & 7) ==================== -->
+    <section class="slide" data-slide="8" data-label="8 / 10">
+      <div class="slide-header">
+        <h1>Осязаемые коридоры риска и плотности (Фолд 2, 2022)</h1>
+        <span class="slide-tag">NVDA · TSLA · BABA · 242 дня</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2" style="flex: 1; min-height: 0;">
+          <div class="fig-box">
+            <img src="../report/figures/fig6_quantile_fans_10d.png" alt="Десятидневные квантильные веера прогнозов">
+          </div>
+          <div class="fig-box">
+            <img src="../report/figures/fig7_predictive_densities.png" alt="Восстановленные гладкие плотности и пороги VaR/ES">
+          </div>
+        </div>
+        <div class="grid-3" style="flex-shrink: 0;">
+          <div class="card top-blue" style="padding: 10px 14px; gap: 4px;">
+            <div class="card-title blue" style="font-size: 14px;">1. Эффективность в медиане (EMH)</div>
+            <p style="font-size: 12.8px;">Медиана <strong>q<sub>0.50</sub> ≈ 0%</strong> (разброс 0.08–0.13% при дневных ходах ±6.4–7.1%; точность знака 41–49%): модель прогнозирует риск, а не цену.</p>
+          </div>
+          <div class="card top-green" style="padding: 10px 14px; gap: 4px;">
+            <div class="card-title green" style="font-size: 14px;">2. Резкий коридор в стрессе (NVDA, h = 1)</div>
+            <p style="font-size: 12.8px;">TimeMixer держит <strong>90.1%</strong> покрытия в ширине <strong>12.4%</strong> (corr = +0.15) против GJR-GARCH <strong>88.8%</strong> в более широком коридоре <strong>13.6%</strong> (corr = -0.01).</p>
+          </div>
+          <div class="card top-red" style="padding: 10px 14px; gap: 4px;">
+            <div class="card-title red" style="font-size: 14px;">3. Диагностика Рис. 6(д): TSLA h = 9..10</div>
+            <p style="font-size: 12.8px;">Сырой q<sub>0.95</sub> растёт плавно (10.2→31.6%), но потикерная σ-CQR с бычьего 2021-го раздувает его до <strong>77.7–86.3%</strong> — явная цель доработки.</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">8 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 9: CONCLUSIONS & ROADMAP ==================== -->
+    <section class="slide" data-slide="9" data-label="9 / 10">
+      <div class="slide-header">
+        <h1>Иерархия выводов, ограничения и дорожная карта</h1>
+        <span class="slide-tag">Главные результаты и следующие шаги</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-3" style="flex: 1;">
+          <div class="card top-blue">
+            <div class="card-title blue">Вывод #1 · Архитектура (главный)</div>
+            <p><strong>Канальная независимость + Selective RevIN + каузальная голова масштаба</strong> — обязательное условие устойчивости на нестационарном рынке.</p>
+            <p style="color: var(--ink-muted); font-size: 13.5px;">Прямое смешивание каналов разрушает обобщение (+1.83% CRPS, 11/12 → 3/12 MCS).</p>
+          </div>
+
+          <div class="card top-green">
+            <div class="card-title green">Вывод #2 · Риск и новости</div>
+            <p><strong>PatchTST и TimeMixer + кросс-модальное внимание</strong> значимо превосходят эконометрику уже на <strong>h = 1</strong> (5/5 сидов, RAW и CAL).</p>
+            <p style="color: var(--ink-muted); font-size: 13.5px;">Лидер по балансу точности и стабильности — <strong>PatchTST + кросс-внимание</strong> (11.6/12 CAL MCS, DQ 90.8%).</p>
+          </div>
+
+          <div class="card top-amber">
+            <div class="card-title amber">Вывод #3 · Калибровка и границы</div>
+            <p><strong>σ-CQR (γ = 0)</strong> гарантирует <strong>90.3–90.5%</strong> покрытия ценой +9% ширины и требует сглаживания на h = 9..10 (TSLA).</p>
+            <p style="color: var(--ink-muted); font-size: 13.5px;">Этап 1 — «чёрный ящик» без TimeXL XAI; прозрачность задаётся только ограничениями VaR/ES в SOCP.</p>
+          </div>
+        </div>
+
+        <div class="roadmap-bar">
+          <div class="rm-step done">
+            <div class="rm-label">✓ Зафиксировано (main)</div>
+            <div class="rm-text">Этап 1: пайплайн, 5-сидовый аудит N = 300, отчёт и графики</div>
+          </div>
+          <div class="rm-step next">
+            <div class="rm-label">→ Ветка калибровки</div>
+            <div class="rm-text">Пулированная σ-CQR по панели и онлайн-адаптация ACI (γ &gt; 0)</div>
+          </div>
+          <div class="rm-step next">
+            <div class="rm-label">→ Ветка рефакторинга</div>
+            <div class="rm-text">Чистый plug-in фреймворк (-75% кода: Backbone / Embedder / Bag)</div>
+          </div>
+          <div class="rm-step">
+            <div class="rm-label">→ Этап 2 (далее)</div>
+            <div class="rm-text">Выпуклая оптимизация портфеля SOCP + LoRA поверх Stage 1</div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">9 / 10</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 10: CLOSING ==================== -->
+    <section class="slide cover-slide" data-slide="10" data-label="10 / 10">
+      <div>
+        <div class="cover-accent-bar"></div>
+        <div class="cover-kicker">Этап 1 завершён и зафиксирован · Готов к вопросам</div>
+        <h1 class="cover-title">Спасибо за внимание!<br>Вопросы и обсуждение</h1>
+        <p class="cover-subtitle">Мультимодальное дистрибутивное прогнозирование доходностей акций и конформная калибровка рыночного риска</p>
+      </div>
+
+      <div class="cover-meta-card">
+        <div>
+          <div class="cover-author">Евсеев Иван Александрович</div>
+          <div class="cover-affil">Группа М05-513а · МФТИ · Декабрь 2026</div>
+        </div>
+        <div class="cover-pill-group">
+          <span class="cover-pill">main · v1.0-paper-stage1-pre-refactor</span>
+          <span class="cover-pill" style="background:#f1f5f9; color:#334155; border-color:#cbd5e1;">B — резервные слайды (B1–B2)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== BACKUP B1: CONFORMAL COST & TSLA ==================== -->
+    <section class="slide" data-slide="11" data-label="B1 · Backup" data-backup="true">
+      <div class="slide-header">
+        <h1>Backup A: Цена калибровки (CAL vs RAW) и разбор TSLA (h = 9..10)</h1>
+        <span class="slide-tag backup">Резервный слайд для Q&amp;A</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2" style="flex: 1;">
+          <div class="card top-blue">
+            <div class="card-title blue">Эффект σ-CQR (N = 300, 5 сидов, PatchTST + кросс-внимание)</div>
+            <table class="clean-tbl">
+              <thead>
+                <tr>
+                  <th>Метрика</th>
+                  <th class="num">RAW</th>
+                  <th class="num">CAL</th>
+                  <th class="num">Сдвиг</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Покрытие 90% (нейросети)</td>
+                  <td class="num">89.3–89.9%</td>
+                  <td class="num"><strong>90.3–90.5%</strong></td>
+                  <td class="num">до номинала</td>
+                </tr>
+                <tr>
+                  <td>Покрытие 90% (эконометрика)</td>
+                  <td class="num">85.2–88.2%</td>
+                  <td class="num">90.1–90.9%</td>
+                  <td class="num">сильнее коррекция</td>
+                </tr>
+                <tr>
+                  <td>Средняя ширина (MPIW)</td>
+                  <td class="num">0.14905</td>
+                  <td class="num">0.16251</td>
+                  <td class="num"><strong>+9.0%</strong></td>
+                </tr>
+                <tr>
+                  <td>Скор Уинклера (90%)</td>
+                  <td class="num">0.20426</td>
+                  <td class="num">0.21225</td>
+                  <td class="num">+3.9%</td>
+                </tr>
+                <tr>
+                  <td>Совместная потеря FZ0</td>
+                  <td class="num">-2.32926</td>
+                  <td class="num">-2.31146</td>
+                  <td class="num">+0.0178</td>
+                </tr>
+                <tr class="hi">
+                  <td>Клиппинг ES ≤ 0 (CAViaR / QR)</td>
+                  <td class="num">0.026% / 0.069%</td>
+                  <td class="num"><strong>0.000%</strong></td>
+                  <td class="num">полностью снят</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card top-red">
+            <div class="card-title red">Диагностика TSLA (2022-05-19, Фолд 2, Рис. 6д)</div>
+            <table class="clean-tbl">
+              <thead>
+                <tr>
+                  <th>Модель / режим (q<sub>0.95</sub>)</th>
+                  <th class="num">h = 1</th>
+                  <th class="num">h = 8</th>
+                  <th class="num">h = 9</th>
+                  <th class="num">h = 10</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>TimeMixer (RAW)</td>
+                  <td class="num">10.2%</td>
+                  <td class="num">28.5%</td>
+                  <td class="num">30.4%</td>
+                  <td class="num">31.6%</td>
+                </tr>
+                <tr class="hi">
+                  <td>TimeMixer (CAL σ-CQR)</td>
+                  <td class="num">11.4%</td>
+                  <td class="num">39.0%</td>
+                  <td class="num" style="color:var(--red);">77.7%</td>
+                  <td class="num" style="color:var(--red);">86.3%</td>
+                </tr>
+                <tr>
+                  <td>GJR-GARCH (RAW → CAL)</td>
+                  <td class="num">6.5→6.8%</td>
+                  <td class="num">18.4→26.8%</td>
+                  <td class="num">19.5→30.6%</td>
+                  <td class="num">20.5→33.9%</td>
+                </tr>
+              </tbody>
+            </table>
+            <ul style="margin-top: 6px;">
+              <li><strong>Причина:</strong> потикерные поправки оцениваются на бычьем 2021 г. (средняя ширина в 2022 г. 70–72%, 0.0% верхних пробоев; нижних пробоев 9.1–12.4% на NVDA/TSLA vs 16.5% у GJR на TSLA).</li>
+              <li><strong>Внутренний IQR [q<sub>0.25</sub>, q<sub>0.75</sub>]</strong> не калибруется: 34–39% (h = 1) и 37–39% (h = 10) на NVDA.</li>
+              <li><strong>Фикс (ветка калибровки):</strong> пулированные/иерархические хвосты по панели + онлайн-ACI (γ &gt; 0).</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">B1 · Backup</span>
+      </div>
+    </section>
+
+    <!-- ==================== BACKUP B2: SCALING & BACKTESTS ==================== -->
+    <section class="slide" data-slide="12" data-label="B2 · Backup" data-backup="true">
+      <div class="slide-header">
+        <h1>Backup B: Масштабирование N = 100 → 300 и бэктесты хвостов</h1>
+        <span class="slide-tag backup">Резервный слайд для Q&amp;A</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-60-40" style="flex: 1;">
+          <div class="card top-blue">
+            <div class="card-title blue">Динамика отрыва от GJR-GARCH при расширении панели (сид 42)</div>
+            <table class="clean-tbl">
+              <thead>
+                <tr>
+                  <th>Модель (пул масштабирования)</th>
+                  <th class="num">ΔWinkler (100→300)</th>
+                  <th class="num">ΔFZ0 (100→300)</th>
+                  <th class="num">CAL MCS</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="hi">
+                  <td>TimeMixer + кросс-внимание</td>
+                  <td class="num">-1.06% → <strong>-2.11%</strong></td>
+                  <td class="num">-0.023 → -0.032</td>
+                  <td class="num">12/12 → 12/12</td>
+                </tr>
+                <tr class="hi">
+                  <td>PatchTST + кросс-внимание</td>
+                  <td class="num">-0.91% → <strong>-1.93%</strong></td>
+                  <td class="num">-0.017 → -0.027</td>
+                  <td class="num">12/12 → 10/12</td>
+                </tr>
+                <tr>
+                  <td>TimeMixer (унимодальный)</td>
+                  <td class="num">-1.23% → -1.42%</td>
+                  <td class="num">-0.024 → -0.022</td>
+                  <td class="num">12/12 → 9/12</td>
+                </tr>
+                <tr>
+                  <td>TimeXer (без пооконн. норм. экзог.)</td>
+                  <td class="num">-0.93% → -0.59%</td>
+                  <td class="num">-0.016 → +0.007</td>
+                  <td class="num">12/12 → 9/12</td>
+                </tr>
+                <tr>
+                  <td>TimeXer (с пооконн. норм. экзог.)</td>
+                  <td class="num">+1.61% → +1.25%</td>
+                  <td class="num">+0.023 → +0.031</td>
+                  <td class="num" style="color:var(--red);">2/12 → 0/12</td>
+                </tr>
+                <tr>
+                  <td>iTransformer</td>
+                  <td class="num">+0.80% → +0.35%</td>
+                  <td class="num">+0.016 → +0.012</td>
+                  <td class="num" style="color:var(--red);">2/12 → 2/12</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card top-green">
+            <div class="card-title green">Хвостовые бэктесты (N = 300, 5 сидов, CAL)</div>
+            <table class="clean-tbl">
+              <thead>
+                <tr>
+                  <th>Тест (5% левый хвост)</th>
+                  <th class="num">PatchTST + КВ</th>
+                  <th class="num">GJR-GARCH</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Купик LR<sub>uc</sub> (pass)</td>
+                  <td class="num"><strong>99.4%</strong></td>
+                  <td class="num">99.1%</td>
+                </tr>
+                <tr>
+                  <td>Кристофферсен LR<sub>cc</sub></td>
+                  <td class="num"><strong>99.0%</strong></td>
+                  <td class="num">98.4%</td>
+                </tr>
+                <tr class="hi">
+                  <td>DQ (h = 1, pass)</td>
+                  <td class="num"><strong>90.8%</strong></td>
+                  <td class="num">85.2%</td>
+                </tr>
+                <tr>
+                  <td>Ачерби–Секели Z<sub>2</sub></td>
+                  <td class="num"><strong>+0.040</strong></td>
+                  <td class="num">-0.048</td>
+                </tr>
+              </tbody>
+            </table>
+            <p style="font-size: 13px; color: var(--ink-muted); margin-top: 6px;">Нейросети проходят Z<sub>2</sub> (p ≥ 0.05) на <strong>99.7–99.9%</strong> тикеров без недооценки ES (у QR-Ridge Z<sub>2</sub> = -0.119). При переходе L = 20 → 60 на N = 100 DQ растёт 73% → 84%, а штраф λ<sub>W</sub> = 0.05 убирает смещение Z<sub>2</sub> (-0.044 → -0.007).</p>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>МФТИ · Декабрь 2026</span>
+        <span class="slide-num">B2 · Backup</span>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<!-- Floating navigation HUD (hidden on print) -->
+<div id="nav-hud">
+  <button id="btn-prev" title="Назад (←)">←</button>
+  <span id="hud-counter">1 / 10</span>
+  <button id="btn-next" title="Вперёд (→ / Space)">→</button>
+  <button id="btn-backup" title="Резервные слайды (B)">B</button>
+  <button id="btn-fs" title="Полный экран (F)">⛶</button>
+</div>
+
+<script>
+  (function () {
+    const slides = Array.from(document.querySelectorAll(".slide"));
+    const stage = document.getElementById("deck-stage");
+    const counter = document.getElementById("hud-counter");
+    const CORE_COUNT = 10;
+    let idx = 0;
+    let lastCoreIdx = 0;
+
+    function fitStage() {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const scale = Math.min(vw / 1280, vh / 720);
+      stage.style.transform = `scale(${scale})`;
+    }
+
+    function show(n) {
+      idx = Math.max(0, Math.min(slides.length - 1, n));
+      if (idx < CORE_COUNT) lastCoreIdx = idx;
+      slides.forEach((s, i) => s.classList.toggle("active", i === idx));
+      counter.textContent = slides[idx].dataset.label || `${idx + 1} / ${slides.length}`;
+      history.replaceState(null, "", `#slide-${idx + 1}`);
+    }
+
+    function toggleBackup() {
+      if (idx < CORE_COUNT) {
+        show(CORE_COUNT); // jump to B1
+      } else if (idx === CORE_COUNT) {
+        show(CORE_COUNT + 1); // jump to B2
+      } else {
+        show(lastCoreIdx); // return to core slide
+      }
+    }
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === " " || e.key === "PageDown") {
+        e.preventDefault();
+        show(idx + 1);
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        e.preventDefault();
+        show(idx - 1);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        show(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        show(slides.length - 1);
+      } else if (e.key === "b" || e.key === "B" || e.key === "и" || e.key === "И") {
+        e.preventDefault();
+        toggleBackup();
+      } else if (e.key === "f" || e.key === "F" || e.key === "а" || e.key === "А") {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+    });
+
+    document.getElementById("btn-prev").addEventListener("click", () => show(idx - 1));
+    document.getElementById("btn-next").addEventListener("click", () => show(idx + 1));
+    document.getElementById("btn-backup").addEventListener("click", toggleBackup);
+    document.getElementById("btn-fs").addEventListener("click", toggleFullscreen);
+
+    function syncFromHash() {
+      const hashMatch = window.location.hash.match(/#slide-(\d+)/);
+      show(hashMatch ? parseInt(hashMatch[1], 10) - 1 : 0);
+    }
+
+    window.addEventListener("resize", fitStage);
+    window.addEventListener("hashchange", syncFromHash);
+    fitStage();
+    syncFromHash();
+  })();
+</script>
+</body>
+</html>
