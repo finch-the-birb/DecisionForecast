@@ -36,6 +36,10 @@ docs/PAPER_STATE.md
 docs/PAPER_NEXT_STEP.md
 docs/PAPER_PIPELINE_SPEC.md
 docs/sprint-plan.json
+docs/paper-plan.json
+docs/plans/
+docs/specs/
+docs/report/AUDIT_*.md
 
 # Database
 mlflow.db
