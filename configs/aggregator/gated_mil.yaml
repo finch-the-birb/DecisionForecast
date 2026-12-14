@@ -1,0 +1,10 @@
+name: gated_mil
+d_bot: 64
+d_mil: 32
+d_out: 16
+dropout: 0.4
+layer_mode: layer11
+msg_vol_scale: 1.0
+use_temporal_decay: true
+alpha_age_init: -1.5
+carryover_threshold_hours: 24.0

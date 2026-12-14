@@ -1,0 +1,15 @@
+name: patchtst
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+head_dropout: 0.1
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+use_instance_norm: true
+norm_scope: target_only
+channel_readout: target_only
+pool_mode: mean_last
+post_ln: false
+use_replication_pad: true

@@ -1,16 +1,12 @@
-"""Stage 1 causal econometric baselines runner (QR-Ridge, GJR-GARCH Skew-t, CAViaR-AS).
-
-Grounded in:
-- [Articles/text/Диплом_v2.md | Section 5.1.3 Table 5.1] (QR-Ridge, GJR-GARCH(1,1) Skew-t, CAViaR-AS)
-- [Articles/models/TSmodels/Engle_Manganelli_2004_CAViaR_correct.pdf | p. 9, 33 | Eq. 5]
-- [.agent/skills/05-remote-experiments/references/metrics-contract.md | Minimal Envelope Schema]
-"""
+"""Stage 1 causal econometric baselines runner (QR-Ridge, GJR-GARCH Skew-t, CAViaR-AS)."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,9 +14,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
-import pandas as pd
+import pandas as pd  # type: ignore[import-untyped]
 import torch
-from scipy import optimize
+from scipy import optimize  # type: ignore[import-untyped]
 
 from src.data.selective_norm import (
     RobustExoScaler,
@@ -57,18 +53,14 @@ EconometricFitMode = Literal["rolling", "frozen"]
 def _validate_model_name(model_name: str) -> EconometricModelName:
     clean = str(model_name).strip().lower()
     if clean not in ECONOMETRIC_MODELS:
-        raise ValueError(
-            f"Unsupported econometric model {model_name!r}; expected one of {sorted(ECONOMETRIC_MODELS)}"
-        )
+        raise ValueError(f"Unsupported econometric model {model_name!r}; expected {sorted(ECONOMETRIC_MODELS)}")
     return cast(EconometricModelName, clean)
 
 
 def _validate_fit_mode(fit_mode: str) -> EconometricFitMode:
     clean = str(fit_mode).strip().lower()
     if clean not in ECONOMETRIC_FIT_MODES:
-        raise ValueError(
-            f"Unsupported fit_mode {fit_mode!r}; expected one of {sorted(ECONOMETRIC_FIT_MODES)}"
-        )
+        raise ValueError(f"Unsupported fit_mode {fit_mode!r}; expected {sorted(ECONOMETRIC_FIT_MODES)}")
     return cast(EconometricFitMode, clean)
 
 
@@ -85,1215 +77,452 @@ def _cap_indices(indices: np.ndarray, limit: int | None, *, name: str) -> np.nda
     arr = np.asarray(indices, dtype=np.int64)
     if limit is None:
         return arr
-    cap = int(limit)
-    if cap < 1:
-        raise ValueError(f"{name} must be >= 1 when set, got {cap}")
-    return arr[:cap]
+    if int(limit) < 1:
+        raise ValueError(f"{name} must be >= 1 when set, got {limit}")
+    return arr[: int(limit)]
 
 
 def _exo_feature_names(n_exo: int) -> list[str]:
     canonical = list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS)
-    if n_exo == len(canonical):
-        return canonical
-    return [f"exo_{idx}" for idx in range(n_exo)]
+    return canonical if n_exo == len(canonical) else [f"exo_{idx}" for idx in range(n_exo)]
 
 
-def _has_non_finite_metric(metrics: dict[str, float]) -> bool:
-    _, has_non_finite = sanitize_flat_metrics(metrics)
-    return has_non_finite
-
-
-def _exception_indicates_nan(exc: BaseException) -> bool:
+def _is_nan_exc(exc: BaseException) -> bool:
     if isinstance(exc, FloatingPointError):
         return True
     msg = str(exc).lower()
-    if "non-finite" in msg or "nonfinite" in msg:
-        return True
-    tokens = set(re.findall(r"[a-z0-9_]+", msg))
-    return bool(tokens & {"nan", "inf"})
+    return ("non-finite" in msg or "nonfinite" in msg) or bool(set(re.findall(r"[a-z0-9_]+", msg)) & {"nan", "inf"})
 
 
 def _validate_panel_and_indices(
-    *,
-    endo_panel: np.ndarray,
-    exo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    eval_indices: np.ndarray,
-    lookback: int,
-    horizon: int,
-    min_history: int,
-    max_history: int | None,
-    refit_every: int,
+    endo_panel: np.ndarray, exo_panel: np.ndarray, close_panel: np.ndarray, is_tradable_panel: np.ndarray,
+    eval_indices: np.ndarray, lookback: int, horizon: int, min_history: int, max_history: int | None, refit_every: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    if int(lookback) < 1:
-        raise ValueError(f"lookback must be >= 1, got {lookback}")
-    if int(horizon) < 1:
-        raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if int(min_history) < 1:
-        raise ValueError(f"min_history must be >= 1, got {min_history}")
+    if int(lookback) < 1 or int(horizon) < 1 or int(min_history) < 1 or int(refit_every) < 1:
+        raise ValueError("lookback, horizon, min_history, and refit_every must be >= 1")
     if max_history is not None and int(max_history) < 1:
         raise ValueError(f"max_history must be >= 1 when set, got {max_history}")
-    if int(refit_every) < 1:
-        raise ValueError(f"refit_every must be >= 1, got {refit_every}")
-
-    endo = np.asarray(endo_panel, dtype=np.float32)
-    exo = np.asarray(exo_panel, dtype=np.float32)
-    close = np.asarray(close_panel, dtype=np.float64)
-    tradable = np.asarray(is_tradable_panel, dtype=bool)
-
+    endo, exo = np.asarray(endo_panel, dtype=np.float32), np.asarray(exo_panel, dtype=np.float32)
+    close, trad = np.asarray(close_panel, dtype=np.float64), np.asarray(is_tradable_panel, dtype=bool)
     if endo.ndim != 3 or endo.shape[2] < 1:
         raise ValueError(f"endo_panel must have shape [T, N, d_endo>=1], got {endo.shape}")
     n_dates, n_tickers, _ = endo.shape
-    if exo.ndim != 3 or exo.shape[:2] != (n_dates, n_tickers):
-        raise ValueError(
-            f"exo_panel must have shape ({n_dates}, {n_tickers}, C_exo), got {exo.shape}"
-        )
-    if close.shape != (n_dates, n_tickers):
-        raise ValueError(
-            f"close_panel must have shape ({n_dates}, {n_tickers}), got {close.shape}"
-        )
-    if tradable.shape != (n_dates, n_tickers):
-        raise ValueError(
-            f"is_tradable_panel must have shape ({n_dates}, {n_tickers}), got {tradable.shape}"
-        )
+    if exo.ndim != 3 or exo.shape[:2] != (n_dates, n_tickers) or close.shape != (n_dates, n_tickers) or trad.shape != (n_dates, n_tickers):
+        raise ValueError("Panel leading dimensions [T, N] mismatch across endo/exo/close/tradable")
     if n_dates < int(lookback) + int(horizon):
-        raise ValueError(
-            f"Panel length {n_dates} < lookback + horizon ({int(lookback) + int(horizon)})"
-        )
-
+        raise ValueError(f"Panel length {n_dates} < lookback + horizon ({int(lookback) + int(horizon)})")
     eval_idx = np.asarray(eval_indices, dtype=np.int64)
     if eval_idx.ndim != 1 or eval_idx.size == 0:
-        raise ValueError(f"eval_indices must be a non-empty 1D array, got shape {eval_idx.shape}")
-    min_eval, max_eval = int(eval_idx.min()), int(eval_idx.max())
-    if min_eval < int(lookback) or max_eval > n_dates - int(horizon):
-        raise ValueError(
-            f"eval_indices [{min_eval}, {max_eval}] out of valid range "
-            f"[{int(lookback)}, {n_dates - int(horizon)}]"
-        )
-    return endo, exo, close, tradable, eval_idx
+        raise ValueError(f"eval_indices must be non-empty 1D, got {eval_idx.shape}")
+    if int(eval_idx.min()) < int(lookback) or int(eval_idx.max()) > n_dates - int(horizon):
+        raise ValueError(f"eval_indices out of valid range [{int(lookback)}, {n_dates - int(horizon)}]")
+    return endo, exo, close, trad, eval_idx
 
 
 def _extract_targets_and_masks(
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    indices: np.ndarray,
-    horizon: int,
+    close_panel: np.ndarray, is_tradable_panel: np.ndarray, indices: np.ndarray, horizon: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    t_len = int(indices.shape[0])
-    n_tickers = int(close_panel.shape[1])
+    t_len, n_tickers = int(indices.shape[0]), int(close_panel.shape[1])
     targets = np.zeros((t_len, n_tickers, horizon), dtype=np.float64)
     valid_mask = np.zeros((t_len, n_tickers), dtype=bool)
     target_ok = np.zeros((t_len, n_tickers), dtype=bool)
-
     for i, raw_end in enumerate(indices):
         end_idx = int(raw_end)
-        t_origin = end_idx - 1
-        valid_mask[i] = is_tradable_panel[t_origin]
+        valid_mask[i] = is_tradable_panel[end_idx - 1]
         for k in range(n_tickers):
-            p0 = float(close_panel[t_origin, k])
-            p_fut = close_panel[end_idx : end_idx + horizon, k]
+            p0, p_fut = float(close_panel[end_idx - 1, k]), close_panel[end_idx : end_idx + horizon, k]
             if np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all():
-                targets[i, k] = np.log(p_fut / p0)
-                target_ok[i, k] = True
-
+                targets[i, k], target_ok[i, k] = np.log(p_fut / p0), True
     return targets, valid_mask, target_ok
 
 
 def _build_revin_window_features(
-    endo_panel: np.ndarray,
-    exo_scaled: np.ndarray,
-    indices: np.ndarray,
-    lookback: int,
+    endo_panel: np.ndarray, exo_scaled: np.ndarray, indices: np.ndarray, lookback: int
 ) -> np.ndarray:
-    t_len = int(indices.shape[0])
-    n_tickers = int(endo_panel.shape[1])
-    d_total = int(endo_panel.shape[2]) + int(exo_scaled.shape[2])
-    features = np.empty((t_len, n_tickers, lookback, d_total), dtype=np.float64)
-
+    t_len, n_tickers = int(indices.shape[0]), int(endo_panel.shape[1])
+    features = np.empty((t_len, n_tickers, lookback, int(endo_panel.shape[2]) + int(exo_scaled.shape[2])), dtype=np.float64)
     for i, raw_end in enumerate(indices):
         end_idx = int(raw_end)
-        start_idx = end_idx - lookback
         for k in range(n_tickers):
-            raw_endo = endo_panel[start_idx:end_idx, k, :]
-            raw_exo = exo_scaled[start_idx:end_idx, k, :]
-            if not np.isfinite(raw_endo).all():
-                raw_endo = np.nan_to_num(raw_endo, nan=0.0, posinf=0.0, neginf=0.0)
-            if not np.isfinite(raw_exo).all():
-                raw_exo = np.nan_to_num(raw_exo, nan=0.0, posinf=0.0, neginf=0.0)
-            endo_norm, exo_pass, _, _ = selective_revin_stage1(
-                raw_endo,
-                raw_exo,
-                endo_ret_idx=0,
-                std_floor=1e-6,
-            )
-            features[i, k] = np.concatenate((endo_norm, exo_pass), axis=-1).astype(
-                np.float64, copy=False
-            )
-
+            re = np.nan_to_num(endo_panel[end_idx - lookback : end_idx, k, :], nan=0.0, posinf=0.0, neginf=0.0)
+            rx = np.nan_to_num(exo_scaled[end_idx - lookback : end_idx, k, :], nan=0.0, posinf=0.0, neginf=0.0)
+            en, ep, _, _ = selective_revin_stage1(re, rx, endo_ret_idx=0, std_floor=1e-6)
+            features[i, k] = np.concatenate((en, ep), axis=-1)
     return features
 
 
 def _validate_train_indices(
-    train_indices: np.ndarray,
-    *,
-    lookback: int,
-    n_dates: int,
-    horizon: int,
-    max_train_windows: int | None,
-    context: str,
+    train_indices: np.ndarray, lookback: int, n_dates: int, horizon: int, max_train_windows: int | None
 ) -> np.ndarray:
-    train_idx = _cap_indices(train_indices, max_train_windows, name="max_train_windows")
-    if train_idx.ndim != 1 or train_idx.size == 0:
-        raise ValueError(f"train_indices must be non-empty 1D for {context}, got {train_idx.shape}")
-    min_tr, max_tr = int(train_idx.min()), int(train_idx.max())
-    if min_tr < int(lookback) or max_tr > int(n_dates) - int(horizon):
-        raise ValueError(
-            f"train_indices [{min_tr}, {max_tr}] out of valid range "
-            f"[{int(lookback)}, {int(n_dates) - int(horizon)}]"
-        )
-    return train_idx
+    tr = _cap_indices(train_indices, max_train_windows, name="max_train_windows")
+    if tr.ndim != 1 or tr.size == 0 or int(tr.min()) < int(lookback) or int(tr.max()) > int(n_dates) - int(horizon):
+        raise ValueError("train_indices empty or out of valid [lookback, n_dates - horizon] range")
+    return tr
 
 
 def _compute_cross_sectional_sigma(
-    endo_panel: np.ndarray,
-    valid_mask: np.ndarray,
-    eval_indices: np.ndarray,
-    lookback: int,
-    *,
-    std_floor: float = 1e-6,
+    endo_panel: np.ndarray, valid_mask: np.ndarray, eval_indices: np.ndarray, lookback: int, *, std_floor: float = 1e-6
 ) -> np.ndarray:
-    """Compute per-date cross-sectional mean lookback return std over valid tickers [T_split]."""
-    t_eval = int(eval_indices.shape[0])
-    n_tickers = int(endo_panel.shape[1])
-    sigma_out = np.zeros(t_eval, dtype=np.float32)
-
+    """Compute per-date cross-sectional mean lookback return std over valid tickers ``[T_split]``."""
+    sigma_out = np.zeros(int(eval_indices.shape[0]), dtype=np.float32)
     for i, raw_end in enumerate(eval_indices):
         end_idx = int(raw_end)
-        start_idx = end_idx - int(lookback)
-        valid_row = valid_mask[i]
-        if not np.any(valid_row):
-            continue
-        total = 0.0
-        count = 0
-        for k in range(n_tickers):
-            if not valid_row[k]:
-                continue
-            ret_win = np.asarray(endo_panel[start_idx:end_idx, k, 0], dtype=np.float64)
-            if not np.isfinite(ret_win).all():
-                ret_win = np.nan_to_num(ret_win, nan=0.0, posinf=0.0, neginf=0.0)
-            total += max(float(np.std(ret_win, ddof=0)), std_floor)
-            count += 1
-        if count > 0:
-            sigma_out[i] = np.float32(total / float(count))
-
-    assert sigma_out.shape == (t_eval,)
-    assert sigma_out.dtype == np.float32
-    assert np.isfinite(sigma_out).all()
+        vals = [
+            max(float(np.std(np.nan_to_num(np.asarray(endo_panel[end_idx - int(lookback) : end_idx, k, 0], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), ddof=0)), std_floor)
+            for k in range(int(endo_panel.shape[1])) if valid_mask[i, k]
+        ]
+        if vals:
+            sigma_out[i] = np.float32(sum(vals) / len(vals))
     return sigma_out
-
-
-def _fit_qr_ridge_model(
-    *,
-    endo_panel: np.ndarray,
-    exo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_indices: np.ndarray,
-    lookback: int,
-    horizon: int,
-    quantiles: tuple[float, ...],
-    l2_alpha: float,
-    qr_max_iter: int,
-    max_train_windows: int | None,
-) -> tuple[RobustExoScaler, QRRidgeBaseline]:
-    n_dates = int(endo_panel.shape[0])
-    train_idx = _validate_train_indices(
-        train_indices,
-        lookback=lookback,
-        n_dates=n_dates,
-        horizon=horizon,
-        max_train_windows=max_train_windows,
-        context="qr_ridge",
-    )
-    max_tr = int(train_idx.max())
-
-    train_mask = np.zeros(n_dates, dtype=bool)
-    train_mask[:max_tr] = True
-    exo_names = _exo_feature_names(int(exo_panel.shape[2]))
-    scaler = RobustExoScaler().fit(exo_panel, exo_names, train_mask)
-    exo_scaled = scaler.transform(exo_panel)
-
-    x_train_panel = _build_revin_window_features(endo_panel, exo_scaled, train_idx, lookback)
-    y_train_panel, valid_train, target_ok = _extract_targets_and_masks(
-        close_panel, is_tradable_panel, train_idx, horizon
-    )
-    keep = valid_train & target_ok
-    if not np.any(keep):
-        raise ValueError("No valid tradable training windows available for qr_ridge")
-
-    x_flat = x_train_panel[keep]  # [M_train, L, C_total]
-    y_flat = y_train_panel[keep]  # [M_train, H]
-    model = QRRidgeBaseline(
-        horizon=horizon,
-        quantiles=quantiles,
-        l2_alpha=l2_alpha,
-        max_iter=qr_max_iter,
-    ).fit(x_flat, y_flat)
-    return scaler, model
-
-
-def _predict_qr_ridge_with_fitted(
-    scaler: RobustExoScaler,
-    model: QRRidgeBaseline,
-    *,
-    endo_panel: np.ndarray,
-    exo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    eval_indices: np.ndarray,
-    lookback: int,
-    horizon: int,
-    n_quantiles: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    exo_scaled = scaler.transform(exo_panel)
-    x_eval_panel = _build_revin_window_features(endo_panel, exo_scaled, eval_indices, lookback)
-    targets, valid_mask, _ = _extract_targets_and_masks(
-        close_panel, is_tradable_panel, eval_indices, horizon
-    )
-
-    t_eval, n_tickers, _, _ = x_eval_panel.shape
-    raw_preds = model.predict(x_eval_panel.reshape(t_eval * n_tickers, lookback, -1))
-    preds = raw_preds.reshape(t_eval, n_tickers, horizon, n_quantiles).astype(
-        np.float64, copy=False
-    )
-    assert preds.shape == (t_eval, n_tickers, horizon, n_quantiles)
-    assert targets.shape == (t_eval, n_tickers, horizon)
-    assert valid_mask.shape == (t_eval, n_tickers)
-    return preds, targets, valid_mask
-
-
-def _predict_causal_univariate_panel(
-    model_name: Literal["gjr_garch", "caviar_as"],
-    *,
-    endo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    eval_indices: np.ndarray,
-    horizon: int,
-    quantiles: tuple[float, ...],
-    min_history: int,
-    max_history: int | None,
-    refit_every: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    t_eval = int(eval_indices.shape[0])
-    n_tickers = int(endo_panel.shape[1])
-    n_q = len(quantiles)
-
-    if model_name == "gjr_garch":
-        baseline: GJRGARCHSkewTBaseline | CAViaRASBaseline = GJRGARCHSkewTBaseline(
-            horizon=horizon,
-            quantiles=quantiles,
-            min_history=min_history,
-        )
-    else:
-        baseline = CAViaRASBaseline(horizon=horizon, quantiles=quantiles)
-
-    returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
-    preds = np.empty((t_eval, n_tickers, horizon, n_q), dtype=np.float64)
-    targets, valid_mask, _ = _extract_targets_and_masks(
-        close_panel, is_tradable_panel, eval_indices, horizon
-    )
-
-    # Process in chronological order so refit_every > 1 never reads future bars.
-    order = np.argsort(eval_indices, kind="stable")
-    cached: list[np.ndarray | None] = [None] * n_tickers
-    hist_cap = int(max_history) if max_history is not None else None
-
-    for step, orig_pos in enumerate(order):
-        end_idx = int(eval_indices[orig_pos])
-        should_refit = step % refit_every == 0
-        for k in range(n_tickers):
-            if should_refit or cached[k] is None:
-                hist_raw = returns_panel[:end_idx, k]
-                hist_mask = is_tradable_panel[:end_idx, k]
-                hist = hist_raw[hist_mask]
-                if hist_cap is not None:
-                    hist = hist[-hist_cap:]
-                cached[k] = baseline.fit_predict(hist)
-            cached_k = cached[k]
-            assert cached_k is not None
-            preds[orig_pos, k] = cached_k
-
-    assert preds.shape == (t_eval, n_tickers, horizon, n_q)
-    assert targets.shape == (t_eval, n_tickers, horizon)
-    assert valid_mask.shape == (t_eval, n_tickers)
-    return preds, targets, valid_mask
 
 
 @dataclass(frozen=True)
 class _FrozenGJRGARCHTickerState:
     params: Any | None
-    z_q: np.ndarray | None  # [Q]
-    fallback: np.ndarray  # [H, Q]
+    z_q: np.ndarray | None
+    fallback: np.ndarray
 
 
 @dataclass(frozen=True)
 class _FrozenCAViaRASTickerState:
     quantile_params: tuple[tuple[float, float, float, float, float], ...] | None
-    fallback: np.ndarray  # [H, Q]
+    fallback: np.ndarray
 
 
 def _fit_frozen_gjr_garch(
-    *,
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_end: int,
-    horizon: int,
-    quantiles: tuple[float, ...],
-    min_history: int,
+    endo_panel: np.ndarray, is_tradable_panel: np.ndarray, train_end: int, horizon: int, quantiles: tuple[float, ...], min_history: int
 ) -> list[_FrozenGJRGARCHTickerState]:
-    from arch import arch_model
+    from arch import arch_model  # type: ignore[import-untyped]
 
-    n_tickers = int(endo_panel.shape[1])
-    returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
-    taus_arr = np.asarray(quantiles, dtype=np.float64)
+    returns_panel, taus_arr = np.asarray(endo_panel[:, :, 0], dtype=np.float64), np.asarray(quantiles, dtype=np.float64)
     states: list[_FrozenGJRGARCHTickerState] = []
-
-    for k in range(n_tickers):
-        train_mask_k = is_tradable_panel[:train_end, k]
-        r_train = _clean_returns_1d(returns_panel[:train_end, k][train_mask_k])
-        fallback = _empirical_sqrt_h_fallback(r_train, horizon, taus_arr)
-
-        if r_train.size < min_history or np.allclose(r_train, r_train[0]):
-            states.append(_FrozenGJRGARCHTickerState(params=None, z_q=None, fallback=fallback))
+    for k in range(int(endo_panel.shape[1])):
+        r_tr = _clean_returns_1d(returns_panel[:train_end, k][is_tradable_panel[:train_end, k]])
+        fb = _empirical_sqrt_h_fallback(r_tr, horizon, taus_arr)
+        std_r = float(np.std(r_tr)) if r_tr.size >= min_history else 0.0
+        if r_tr.size < min_history or np.allclose(r_tr, r_tr[0]) or not np.isfinite(std_r) or std_r < 1e-8:
+            states.append(_FrozenGJRGARCHTickerState(None, None, fb))
             continue
-        std_r = float(np.std(r_train))
-        if not np.isfinite(std_r) or std_r < 1e-8:
-            states.append(_FrozenGJRGARCHTickerState(params=None, z_q=None, fallback=fallback))
-            continue
-
         try:
-            am = arch_model(
-                r_train * 100.0, mean="Constant", vol="GARCH", p=1, o=1, q=1, dist="skewt"
-            )
+            am = arch_model(r_tr * 100.0, mean="Constant", vol="GARCH", p=1, o=1, q=1, dist="skewt")
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                res_tr = am.fit(disp="off", show_warning=False)
-
-            eta = float(res_tr.params["eta"])
-            lam = float(res_tr.params["lambda"])
-            z_q = np.asarray(
-                am.distribution.ppf(list(quantiles), [eta, lam]), dtype=np.float64
-            )
-            params_arr = np.asarray(res_tr.params, dtype=np.float64)
-            if not (np.isfinite(z_q).all() and np.isfinite(params_arr).all()):
-                states.append(_FrozenGJRGARCHTickerState(params=None, z_q=None, fallback=fallback))
-            else:
-                states.append(
-                    _FrozenGJRGARCHTickerState(params=res_tr.params, z_q=z_q, fallback=fallback)
-                )
+                res = am.fit(disp="off", show_warning=False)
+            assert am.distribution is not None
+            z_q = np.asarray(am.distribution.ppf(list(quantiles), [float(res.params["eta"]), float(res.params["lambda"])]), dtype=np.float64)
+            ok = np.isfinite(z_q).all() and np.isfinite(np.asarray(res.params, dtype=np.float64)).all()
+            states.append(_FrozenGJRGARCHTickerState(res.params if ok else None, z_q if ok else None, fb))
         except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
-            states.append(_FrozenGJRGARCHTickerState(params=None, z_q=None, fallback=fallback))
-
+            states.append(_FrozenGJRGARCHTickerState(None, None, fb))
     return states
 
 
 def _predict_frozen_gjr_garch_with_fitted(
-    states: Sequence[_FrozenGJRGARCHTickerState],
-    *,
-    endo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    eval_indices: np.ndarray,
-    horizon: int,
-    n_quantiles: int,
+    states: Sequence[_FrozenGJRGARCHTickerState], *, endo_panel: np.ndarray, close_panel: np.ndarray,
+    is_tradable_panel: np.ndarray, eval_indices: np.ndarray, horizon: int, n_quantiles: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    from arch import arch_model
+    from arch import arch_model  # type: ignore[import-untyped]
 
-    t_eval = int(eval_indices.shape[0])
-    n_tickers = int(endo_panel.shape[1])
+    t_eval, n_tickers = int(eval_indices.shape[0]), int(endo_panel.shape[1])
     returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
     preds = np.empty((t_eval, n_tickers, horizon, n_quantiles), dtype=np.float64)
-    targets, valid_mask, _ = _extract_targets_and_masks(
-        close_panel, is_tradable_panel, eval_indices, horizon
-    )
+    targets, valid_mask, _ = _extract_targets_and_masks(close_panel, is_tradable_panel, eval_indices, horizon)
     order = np.argsort(eval_indices, kind="stable")
 
     for k in range(n_tickers):
-        state = states[k]
-        if state.params is None or state.z_q is None:
-            preds[:, k, :, :] = state.fallback[None, :, :]
+        st = states[k]
+        if st.params is None or st.z_q is None:
+            preds[:, k, :, :] = st.fallback[None, :, :]
             continue
-
-        valid_ret_mask = is_tradable_panel[:, k] & np.isfinite(returns_panel[:, k])
-        last_len = -1
-        last_q_hat: np.ndarray | None = None
-
-        for orig_pos in order:
-            end_idx = int(eval_indices[orig_pos])
-            # Slice [:end_idx] per step so arch's backcast/bounds never see future bars even when len < 75.
-            r_up_to_t = returns_panel[:end_idx, k][valid_ret_mask[:end_idx]]
-            if r_up_to_t.size == 0:
-                preds[orig_pos, k] = state.fallback
+        valid_ret = is_tradable_panel[:, k] & np.isfinite(returns_panel[:, k])
+        last_len, last_q = -1, None
+        for pos in order:
+            end_idx = int(eval_indices[pos])
+            r_pre = returns_panel[:end_idx, k][valid_ret[:end_idx]]
+            if r_pre.size == 0:
+                preds[pos, k] = st.fallback
                 continue
-            if r_up_to_t.size == last_len and last_q_hat is not None:
-                preds[orig_pos, k] = last_q_hat
+            if int(r_pre.size) == last_len and last_q is not None:
+                preds[pos, k] = last_q
                 continue
-
             try:
-                am_prefix = arch_model(
-                    r_up_to_t * 100.0, mean="Constant", vol="GARCH", p=1, o=1, q=1, dist="skewt"
-                )
+                am_p = arch_model(r_pre * 100.0, mean="Constant", vol="GARCH", p=1, o=1, q=1, dist="skewt")
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    res_prefix = am_prefix.fix(state.params)
-                    fc = res_prefix.forecast(horizon=horizon, reindex=False)
-
-                mean_proj = fc.mean.values[-1].astype(np.float64) / 100.0  # [H]
-                var_proj = np.maximum(
-                    fc.variance.values[-1].astype(np.float64) / 10000.0, 1e-12
-                )  # [H]
-                mu_cum = np.cumsum(mean_proj)  # [H]
-                sigma_cum = np.sqrt(np.cumsum(var_proj))  # [H]
-                q_hat = mu_cum[:, None] + sigma_cum[:, None] * state.z_q[None, :]  # [H, Q]
-                if not np.isfinite(q_hat).all():
-                    q_hat = state.fallback
-                else:
-                    q_hat = np.sort(q_hat, axis=-1)
+                    fc = am_p.fix(st.params).forecast(horizon=horizon, reindex=False)
+                mu_c = np.cumsum(fc.mean.values[-1].astype(np.float64) / 100.0)
+                sig_c = np.sqrt(np.cumsum(np.maximum(fc.variance.values[-1].astype(np.float64) / 1e4, 1e-12)))
+                q_hat = mu_c[:, None] + sig_c[:, None] * st.z_q[None, :]
+                q_hat = np.sort(q_hat, axis=-1) if np.isfinite(q_hat).all() else st.fallback
             except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
-                q_hat = state.fallback
-
-            last_len = int(r_up_to_t.size)
-            last_q_hat = q_hat
-            preds[orig_pos, k] = q_hat
-
-    assert preds.shape == (t_eval, n_tickers, horizon, n_quantiles)
-    assert targets.shape == (t_eval, n_tickers, horizon)
-    assert valid_mask.shape == (t_eval, n_tickers)
+                q_hat = st.fallback
+            last_len, last_q, preds[pos, k] = int(r_pre.size), q_hat, q_hat
     return preds, targets, valid_mask
 
 
-def _fit_caviar_as_single_quantile_params(
-    *,
-    tau: float,
-    r_pos: np.ndarray,
-    r_neg: np.ndarray,
-    y_target: np.ndarray,
-    q_init: float,
-    std_r: float,
+def _fit_caviar_q(
+    tau: float, r_pos: np.ndarray, r_neg: np.ndarray, y_tgt: np.ndarray, q_init: float, std_r: float
 ) -> tuple[float, float, float, float]:
-    """Fit Engle & Manganelli (2004) CAViaR-AS [Eq. 5] parameters once on training returns."""
-    b0_bound = max(10.0 * std_r, 0.2)
-    bounds = [(-b0_bound, b0_bound), (0.0, 0.995), (-5.0, 5.0), (-5.0, 5.0)]
-    delta = max(1e-4 * std_r, 1e-6)
-    inv_delta = 1.0 / delta
+    b0_b, delta = max(10.0 * std_r, 0.2), max(1e-4 * std_r, 1e-6)
+    bounds = [(-b0_b, b0_b), (0.0, 0.995), (-5.0, 5.0), (-5.0, 5.0)]
 
-    def _pinball_objective(theta: np.ndarray) -> float:
-        b0, b1, b2, b3 = float(theta[0]), float(theta[1]), float(theta[2]), float(theta[3])
-        q_seq = CAViaRASBaseline._caviar_as_recursion(b0, b1, b2, b3, q_init, r_pos, r_neg)
-        u = y_target - q_seq
-        loss = np.where(u >= 0.0, tau * u, (tau - 1.0) * u)
-        return float(np.mean(loss))
+    def _pinball(th: np.ndarray) -> float:
+        u = y_tgt - CAViaRASBaseline._caviar_as_recursion(float(th[0]), float(th[1]), float(th[2]), float(th[3]), q_init, r_pos, r_neg)
+        return float(np.mean(np.where(u >= 0.0, tau * u, (tau - 1.0) * u)))
 
-    def _smooth_objective(theta: np.ndarray) -> float:
-        b0, b1, b2, b3 = float(theta[0]), float(theta[1]), float(theta[2]), float(theta[3])
-        q_seq = CAViaRASBaseline._caviar_as_recursion(b0, b1, b2, b3, q_init, r_pos, r_neg)
-        u = y_target - q_seq
-        abs_u = np.abs(u)
-        huber = np.where(abs_u <= delta, 0.5 * (u * u) * inv_delta, abs_u - 0.5 * delta)
-        asym = np.abs(tau - (u < 0.0))
-        return float(np.mean(asym * huber))
+    def _smooth(th: np.ndarray) -> float:
+        u = y_tgt - CAViaRASBaseline._caviar_as_recursion(float(th[0]), float(th[1]), float(th[2]), float(th[3]), q_init, r_pos, r_neg)
+        au = np.abs(u)
+        return float(np.mean(np.abs(tau - (u < 0.0)) * np.where(au <= delta, 0.5 * u * u / delta, au - 0.5 * delta)))
 
-    slope_sign = -1.0 if tau < 0.5 else 1.0
-    candidates = [
-        np.array([0.15 * q_init, 0.85, 0.0, 0.0], dtype=np.float64),
-        np.array([0.15 * q_init, 0.85, 0.05 * slope_sign, 0.15 * slope_sign], dtype=np.float64),
-        np.array([q_init, 0.0, 0.0, 0.0], dtype=np.float64),
-    ]
-
-    best_theta = candidates[0]
-    best_val = _pinball_objective(best_theta)
-    for init_theta in candidates:
-        res_lbfgs = optimize.minimize(
-            _smooth_objective,
-            init_theta,
-            method="L-BFGS-B",
-            bounds=bounds,
-            options={"maxiter": 60},
-        )
-        cand_theta = np.asarray(res_lbfgs.x, dtype=np.float64)
-        cand_val = _pinball_objective(cand_theta)
-        if np.isfinite(cand_val) and cand_val < best_val:
-            best_val = cand_val
-            best_theta = cand_theta
-
-    res_nm = optimize.minimize(
-        _pinball_objective,
-        best_theta,
-        method="Nelder-Mead",
-        bounds=bounds,
-        options={"maxiter": 120},
-    )
-    nm_theta = np.asarray(res_nm.x, dtype=np.float64)
-    nm_val = _pinball_objective(nm_theta)
+    sgn = -1.0 if tau < 0.5 else 1.0
+    cands = [np.array([0.15 * q_init, 0.85, 0.0, 0.0]), np.array([0.15 * q_init, 0.85, 0.05 * sgn, 0.15 * sgn]), np.array([q_init, 0.0, 0.0, 0.0])]
+    best_th, best_val = cands[0], _pinball(cands[0])
+    for init_th in cands:
+        res = optimize.minimize(_smooth, init_th, method="L-BFGS-B", bounds=bounds, options={"maxiter": 60})
+        val = _pinball(res.x)
+        if np.isfinite(val) and val < best_val:
+            best_th, best_val = np.asarray(res.x, dtype=np.float64), val
+    nm = optimize.minimize(_pinball, best_th, method="Nelder-Mead", bounds=bounds, options={"maxiter": 120})
+    nm_val = _pinball(nm.x)
     if np.isfinite(nm_val) and nm_val < best_val:
-        best_theta = nm_theta
-
-    return (
-        float(best_theta[0]),
-        float(best_theta[1]),
-        float(best_theta[2]),
-        float(best_theta[3]),
-    )
+        best_th = np.asarray(nm.x, dtype=np.float64)
+    return float(best_th[0]), float(best_th[1]), float(best_th[2]), float(best_th[3])
 
 
 def _fit_frozen_caviar_as(
-    *,
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_end: int,
-    horizon: int,
-    quantiles: tuple[float, ...],
+    endo_panel: np.ndarray, is_tradable_panel: np.ndarray, train_end: int, horizon: int, quantiles: tuple[float, ...]
 ) -> list[_FrozenCAViaRASTickerState]:
-    n_tickers = int(endo_panel.shape[1])
-    returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
-    taus_arr = np.asarray(quantiles, dtype=np.float64)
+    returns_panel, taus_arr = np.asarray(endo_panel[:, :, 0], dtype=np.float64), np.asarray(quantiles, dtype=np.float64)
     states: list[_FrozenCAViaRASTickerState] = []
-
-    for k in range(n_tickers):
-        train_mask_k = is_tradable_panel[:train_end, k]
-        r_train = _clean_returns_1d(returns_panel[:train_end, k][train_mask_k])
-        fallback = _empirical_sqrt_h_fallback(r_train, horizon, taus_arr)
-
-        if r_train.size < 30 or np.allclose(r_train, r_train[0]):
-            states.append(_FrozenCAViaRASTickerState(quantile_params=None, fallback=fallback))
+    for k in range(int(endo_panel.shape[1])):
+        r_tr = _clean_returns_1d(returns_panel[:train_end, k][is_tradable_panel[:train_end, k]])
+        fb = _empirical_sqrt_h_fallback(r_tr, horizon, taus_arr)
+        std_r = float(np.std(r_tr)) if r_tr.size >= 30 else 0.0
+        if r_tr.size < 30 or np.allclose(r_tr, r_tr[0]) or not np.isfinite(std_r) or std_r < 1e-8:
+            states.append(_FrozenCAViaRASTickerState(None, fb))
             continue
-        std_r = float(np.std(r_train))
-        if not np.isfinite(std_r) or std_r < 1e-8:
-            states.append(_FrozenCAViaRASTickerState(quantile_params=None, fallback=fallback))
-            continue
-
-        r_pos = np.maximum(r_train[:-1], 0.0)
-        r_neg = np.maximum(-r_train[:-1], 0.0)
-        y_target = r_train[1:]
-        warmup_len = min(50, max(10, r_train.size // 4))
-        warmup_q = np.quantile(r_train[:warmup_len], taus_arr)
-
-        q_params: list[tuple[float, float, float, float, float]] = []
-        for q_idx, tau in enumerate(quantiles):
-            q_init = float(warmup_q[q_idx])
-            b0, b1, b2, b3 = _fit_caviar_as_single_quantile_params(
-                tau=float(tau),
-                r_pos=r_pos,
-                r_neg=r_neg,
-                y_target=y_target,
-                q_init=q_init,
-                std_r=std_r,
-            )
-            q_params.append((b0, b1, b2, b3, q_init))
-
-        states.append(
-            _FrozenCAViaRASTickerState(quantile_params=tuple(q_params), fallback=fallback)
-        )
-
+        rp, rn, yt = np.maximum(r_tr[:-1], 0.0), np.maximum(-r_tr[:-1], 0.0), r_tr[1:]
+        wq = np.quantile(r_tr[: min(50, max(10, r_tr.size // 4))], taus_arr)
+        qp = tuple((*_fit_caviar_q(float(tau), rp, rn, yt, float(wq[qi]), std_r), float(wq[qi])) for qi, tau in enumerate(quantiles))
+        states.append(_FrozenCAViaRASTickerState(qp, fb))
     return states
 
 
-def _predict_frozen_caviar_as_with_fitted(
-    states: Sequence[_FrozenCAViaRASTickerState],
-    *,
-    endo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    eval_indices: np.ndarray,
-    horizon: int,
-    n_quantiles: int,
+def _predict_frozen_caviar_with_fitted(
+    states: Sequence[_FrozenCAViaRASTickerState], endo_panel: np.ndarray, close_panel: np.ndarray,
+    is_tradable_panel: np.ndarray, eval_indices: np.ndarray, horizon: int, n_quantiles: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    t_eval = int(eval_indices.shape[0])
-    n_tickers = int(endo_panel.shape[1])
+    t_eval, n_tickers = int(eval_indices.shape[0]), int(endo_panel.shape[1])
     returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
     preds = np.empty((t_eval, n_tickers, horizon, n_quantiles), dtype=np.float64)
-    targets, valid_mask, _ = _extract_targets_and_masks(
-        close_panel, is_tradable_panel, eval_indices, horizon
-    )
-    sqrt_h = np.sqrt(np.arange(1, horizon + 1, dtype=np.float64))  # [H]
-    max_eval = int(eval_indices.max())
+    targets, valid_mask, _ = _extract_targets_and_masks(close_panel, is_tradable_panel, eval_indices, horizon)
+    sqrt_h, max_eval = np.sqrt(np.arange(1, horizon + 1, dtype=np.float64)), int(eval_indices.max())
 
     for k in range(n_tickers):
-        state = states[k]
-        if state.quantile_params is None:
-            preds[:, k, :, :] = state.fallback[None, :, :]
+        st = states[k]
+        if st.quantile_params is None:
+            preds[:, k, :, :] = st.fallback[None, :, :]
             continue
-
-        valid_ret_mask = is_tradable_panel[:max_eval, k] & np.isfinite(returns_panel[:max_eval, k])
-        cum_counts = np.cumsum(valid_ret_mask, dtype=np.int64)
-        r_all = returns_panel[:max_eval, k][valid_ret_mask]
-        r_pos_all = np.maximum(r_all, 0.0)
-        r_neg_all = np.maximum(-r_all, 0.0)
-
-        q_seqs = [
-            CAViaRASBaseline._caviar_as_recursion(
-                b0, b1, b2, b3, q_init, r_pos_all, r_neg_all
-            )
-            for (b0, b1, b2, b3, q_init) in state.quantile_params
-        ]
-
+        valid_ret = is_tradable_panel[:max_eval, k] & np.isfinite(returns_panel[:max_eval, k])
+        cum_cnt = np.cumsum(valid_ret, dtype=np.int64)
+        r_all = returns_panel[:max_eval, k][valid_ret]
+        rp, rn = np.maximum(r_all, 0.0), np.maximum(-r_all, 0.0)
+        q_seqs = [CAViaRASBaseline._caviar_as_recursion(b0, b1, b2, b3, qi, rp, rn) for b0, b1, b2, b3, qi in st.quantile_params]
         for i, raw_end in enumerate(eval_indices):
-            end_idx = int(raw_end)
-            m = int(cum_counts[end_idx - 1]) if end_idx > 0 else 0
+            m = int(cum_cnt[int(raw_end) - 1]) if int(raw_end) > 0 else 0
             if m == 0:
-                preds[i, k] = state.fallback
+                preds[i, k] = st.fallback
                 continue
-
-            q1 = np.empty(n_quantiles, dtype=np.float64)
-            for q_idx, (_, _, _, _, q_init) in enumerate(state.quantile_params):
-                q_val = float(q_seqs[q_idx][m - 1])
-                q1[q_idx] = q_val if np.isfinite(q_val) else q_init
-
-            q_hat = sqrt_h[:, None] * q1[None, :]  # [H, Q]
-            if not np.isfinite(q_hat).all():
-                preds[i, k] = state.fallback
-            else:
-                preds[i, k] = np.sort(q_hat, axis=-1)
-
-    assert preds.shape == (t_eval, n_tickers, horizon, n_quantiles)
-    assert targets.shape == (t_eval, n_tickers, horizon)
-    assert valid_mask.shape == (t_eval, n_tickers)
+            q1 = np.array([float(q_seqs[qi][m - 1]) if np.isfinite(q_seqs[qi][m - 1]) else q_i for qi, (*_, q_i) in enumerate(st.quantile_params)], dtype=np.float64)
+            q_hat = sqrt_h[:, None] * q1[None, :]
+            preds[i, k] = np.sort(q_hat, axis=-1) if np.isfinite(q_hat).all() else st.fallback
     return preds, targets, valid_mask
 
 
+def _predict_rolling_univariate(
+    model_name: Literal["gjr_garch", "caviar_as"], endo_panel: np.ndarray, close_panel: np.ndarray,
+    is_tradable_panel: np.ndarray, eval_indices: np.ndarray, horizon: int, quantiles: tuple[float, ...],
+    min_history: int, max_history: int | None, refit_every: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    t_eval, n_tickers, n_q = int(eval_indices.shape[0]), int(endo_panel.shape[1]), len(quantiles)
+    baseline: GJRGARCHSkewTBaseline | CAViaRASBaseline = (
+        GJRGARCHSkewTBaseline(horizon=horizon, quantiles=quantiles, min_history=min_history)
+        if model_name == "gjr_garch" else CAViaRASBaseline(horizon=horizon, quantiles=quantiles)
+    )
+    returns_panel = np.asarray(endo_panel[:, :, 0], dtype=np.float64)
+    preds = np.empty((t_eval, n_tickers, horizon, n_q), dtype=np.float64)
+    targets, valid_mask, _ = _extract_targets_and_masks(close_panel, is_tradable_panel, eval_indices, horizon)
+    cached: list[np.ndarray | None] = [None] * n_tickers
+    cap = int(max_history) if max_history is not None else None
+    for step, pos in enumerate(np.argsort(eval_indices, kind="stable")):
+        end_idx = int(eval_indices[pos])
+        for k in range(n_tickers):
+            if step % refit_every == 0 or cached[k] is None:
+                hist = returns_panel[:end_idx, k][is_tradable_panel[:end_idx, k]]
+                cached[k] = baseline.fit_predict(hist[-cap:] if cap is not None else hist)
+            assert cached[k] is not None
+            preds[pos, k] = cached[k]  # type: ignore[assignment]
+    return preds, targets, valid_mask
+
+
+def _fit_and_predict_splits(
+    model_name: EconometricModelName, fit_mode: EconometricFitMode, *, endo: np.ndarray, exo: np.ndarray,
+    close: np.ndarray, trad: np.ndarray, train_indices: np.ndarray, eval_splits: Sequence[np.ndarray],
+    lookback: int, horizon: int, taus: tuple[float, ...], l2_alpha: float, qr_max_iter: int,
+    min_history: int, max_history: int | None, refit_every: int, max_train_windows: int | None,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    n_q = len(taus)
+    if model_name == "qr_ridge":
+        tr_idx = _validate_train_indices(train_indices, lookback, int(endo.shape[0]), horizon, max_train_windows)
+        tr_mask = np.zeros(int(endo.shape[0]), dtype=bool)
+        tr_mask[: int(tr_idx.max())] = True
+        exo_sc = RobustExoScaler().fit(exo, _exo_feature_names(int(exo.shape[2])), tr_mask).transform(exo)
+        x_tr = _build_revin_window_features(endo, exo_sc, tr_idx, lookback)
+        y_tr, v_tr, ok_tr = _extract_targets_and_masks(close, trad, tr_idx, horizon)
+        keep = v_tr & ok_tr
+        if not np.any(keep):
+            raise ValueError("No valid tradable training windows available for qr_ridge")
+        qr_mod = QRRidgeBaseline(horizon=horizon, quantiles=taus, l2_alpha=l2_alpha, max_iter=qr_max_iter).fit(x_tr[keep], y_tr[keep])
+        out_splits: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for ev_idx in eval_splits:
+            x_ev = _build_revin_window_features(endo, exo_sc, ev_idx, lookback)
+            p_ev = qr_mod.predict(x_ev.reshape(x_ev.shape[0] * x_ev.shape[1], lookback, -1)).reshape(x_ev.shape[0], x_ev.shape[1], horizon, n_q).astype(np.float64)
+            y_ev, v_ev, _ = _extract_targets_and_masks(close, trad, ev_idx, horizon)
+            out_splits.append((p_ev, y_ev, v_ev))
+        return out_splits
+
+    if fit_mode == "rolling":
+        return [_predict_rolling_univariate(model_name, endo, close, trad, ev, horizon, taus, min_history, max_history, refit_every) for ev in eval_splits]
+
+    tr_end = int(_validate_train_indices(train_indices, lookback, int(endo.shape[0]), horizon, max_train_windows).max())
+    if model_name == "gjr_garch":
+        gs = _fit_frozen_gjr_garch(endo, trad, tr_end, horizon, taus, min_history)
+        return [_predict_frozen_gjr_garch_with_fitted(gs, endo_panel=endo, close_panel=close, is_tradable_panel=trad, eval_indices=ev, horizon=horizon, n_quantiles=n_q) for ev in eval_splits]
+    cs = _fit_frozen_caviar_as(endo, trad, tr_end, horizon, taus)
+    return [_predict_frozen_caviar_with_fitted(cs, endo, close, trad, ev, horizon, n_q) for ev in eval_splits]
+
+
 def predict_econometric_split(
-    model_name: Literal["qr_ridge", "gjr_garch", "caviar_as"],
-    *,
-    endo_panel: np.ndarray,
-    exo_panel: np.ndarray,
-    close_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_indices: np.ndarray,
-    eval_indices: np.ndarray,
-    lookback: int = 96,
-    horizon: int = 10,
-    quantiles: Sequence[float] = STAGE1_QUANTILES,
-    l2_alpha: float = 1e-2,
-    qr_max_iter: int = 100,
-    min_history: int = 120,
-    max_history: int | None = None,
-    refit_every: int = 1,
-    max_train_windows: int | None = None,
-    fit_mode: EconometricFitMode = "rolling",
+    model_name: Literal["qr_ridge", "gjr_garch", "caviar_as"], *, endo_panel: np.ndarray, exo_panel: np.ndarray,
+    close_panel: np.ndarray, is_tradable_panel: np.ndarray, train_indices: np.ndarray, eval_indices: np.ndarray,
+    lookback: int = 96, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, l2_alpha: float = 1e-2,
+    qr_max_iter: int = 100, min_history: int = 120, max_history: int | None = None, refit_every: int = 1,
+    max_train_windows: int | None = None, fit_mode: EconometricFitMode = "rolling",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Generate strictly causal ``[T_eval, N, H, Q]`` econometric quantile predictions."""
-    resolved_model = _validate_model_name(model_name)
-    resolved_fit_mode = _validate_fit_mode(fit_mode)
-    taus = _validate_quantiles(quantiles)
-    endo, exo, close, tradable, eval_idx = _validate_panel_and_indices(
-        endo_panel=endo_panel,
-        exo_panel=exo_panel,
-        close_panel=close_panel,
-        is_tradable_panel=is_tradable_panel,
-        eval_indices=eval_indices,
-        lookback=lookback,
-        horizon=horizon,
-        min_history=min_history,
-        max_history=max_history,
-        refit_every=refit_every,
+    res_mod, res_fit, taus = _validate_model_name(model_name), _validate_fit_mode(fit_mode), _validate_quantiles(quantiles)
+    endo, exo, close, trad, ev_idx = _validate_panel_and_indices(
+        endo_panel, exo_panel, close_panel, is_tradable_panel, eval_indices, lookback, horizon, min_history, max_history, refit_every
     )
-
-    if resolved_model == "qr_ridge":
-        scaler, fitted_model = _fit_qr_ridge_model(
-            endo_panel=endo,
-            exo_panel=exo,
-            close_panel=close,
-            is_tradable_panel=tradable,
-            train_indices=np.asarray(train_indices, dtype=np.int64),
-            lookback=int(lookback),
-            horizon=int(horizon),
-            quantiles=taus,
-            l2_alpha=float(l2_alpha),
-            qr_max_iter=int(qr_max_iter),
-            max_train_windows=max_train_windows,
-        )
-        preds, targets, valid_mask = _predict_qr_ridge_with_fitted(
-            scaler,
-            fitted_model,
-            endo_panel=endo,
-            exo_panel=exo,
-            close_panel=close,
-            is_tradable_panel=tradable,
-            eval_indices=eval_idx,
-            lookback=int(lookback),
-            horizon=int(horizon),
-            n_quantiles=len(taus),
-        )
-    elif resolved_fit_mode == "rolling":
-        preds, targets, valid_mask = _predict_causal_univariate_panel(
-            resolved_model,
-            endo_panel=endo,
-            close_panel=close,
-            is_tradable_panel=tradable,
-            eval_indices=eval_idx,
-            horizon=int(horizon),
-            quantiles=taus,
-            min_history=int(min_history),
-            max_history=max_history,
-            refit_every=int(refit_every),
-        )
-    else:
-        train_idx = _validate_train_indices(
-            np.asarray(train_indices, dtype=np.int64),
-            lookback=int(lookback),
-            n_dates=int(endo.shape[0]),
-            horizon=int(horizon),
-            max_train_windows=max_train_windows,
-            context=f"{resolved_model} (fit_mode='frozen')",
-        )
-        train_end = int(train_idx.max())
-        if resolved_model == "gjr_garch":
-            garch_states = _fit_frozen_gjr_garch(
-                endo_panel=endo,
-                is_tradable_panel=tradable,
-                train_end=train_end,
-                horizon=int(horizon),
-                quantiles=taus,
-                min_history=int(min_history),
-            )
-            preds, targets, valid_mask = _predict_frozen_gjr_garch_with_fitted(
-                garch_states,
-                endo_panel=endo,
-                close_panel=close,
-                is_tradable_panel=tradable,
-                eval_indices=eval_idx,
-                horizon=int(horizon),
-                n_quantiles=len(taus),
-            )
-        else:
-            caviar_states = _fit_frozen_caviar_as(
-                endo_panel=endo,
-                is_tradable_panel=tradable,
-                train_end=train_end,
-                horizon=int(horizon),
-                quantiles=taus,
-            )
-            preds, targets, valid_mask = _predict_frozen_caviar_as_with_fitted(
-                caviar_states,
-                endo_panel=endo,
-                close_panel=close,
-                is_tradable_panel=tradable,
-                eval_indices=eval_idx,
-                horizon=int(horizon),
-                n_quantiles=len(taus),
-            )
-
-    assert preds.dtype == np.float64 and np.isfinite(preds).all()
-    assert np.all(preds[..., :-1] <= preds[..., 1:])
-    assert targets.dtype == np.float64 and np.isfinite(targets).all()
-    assert valid_mask.dtype == np.bool_
+    preds, targets, valid_mask = _fit_and_predict_splits(
+        res_mod, res_fit, endo=endo, exo=exo, close=close, trad=trad, train_indices=np.asarray(train_indices, dtype=np.int64),
+        eval_splits=[ev_idx], lookback=int(lookback), horizon=int(horizon), taus=taus, l2_alpha=float(l2_alpha),
+        qr_max_iter=int(qr_max_iter), min_history=int(min_history), max_history=max_history,
+        refit_every=int(refit_every), max_train_windows=max_train_windows,
+    )[0]
+    assert np.isfinite(preds).all() and np.all(preds[..., :-1] <= preds[..., 1:])
     return preds, targets, valid_mask
 
 
 def run_stage1_econometric_fold(
-    model_name: Literal["qr_ridge", "gjr_garch", "caviar_as"],
-    *,
-    data_root: Path | str,
-    output_dir: Path | str,
-    run_id: str,
-    runs_dir: Path | str = Path("artifacts/runs"),
-    ticker_set: str = "paper",
-    fold_id: int = 3,
-    lookback: int = 96,
-    horizon: int = 10,
-    embargo_bars: int = 14,
-    quantiles: Sequence[float] = STAGE1_QUANTILES,
-    alpha: float = 0.10,
-    gamma: float = 0.005,
-    window_size: int = 250,
-    l2_alpha: float = 1e-2,
-    qr_max_iter: int = 100,
-    min_history: int = 120,
-    max_history: int | None = None,
-    refit_every: int = 1,
-    max_train_windows: int | None = None,
-    max_eval_windows: int | None = None,
-    fit_mode: EconometricFitMode = "rolling",
+    model_name: Literal["qr_ridge", "gjr_garch", "caviar_as"], *, data_root: Path | str, output_dir: Path | str,
+    run_id: str, runs_dir: Path | str = Path("artifacts/runs"), ticker_set: str = "paper", fold_id: int = 3,
+    lookback: int = 96, horizon: int = 10, embargo_bars: int = 14, quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250, l2_alpha: float = 1e-2, qr_max_iter: int = 100,
+    min_history: int = 120, max_history: int | None = None, refit_every: int = 1, max_train_windows: int | None = None,
+    max_eval_windows: int | None = None, fit_mode: EconometricFitMode = "rolling",
 ) -> dict[str, float]:
     """Run one Stage 1 walk-forward fold for an econometric baseline and emit OOS + summary artifacts."""
-    clean_run_id = _validate_run_id(run_id)
-    resolved_runs_dir = Path(runs_dir)
+    clean_run_id, resolved_runs_dir = _validate_run_id(run_id), Path(runs_dir)
     last_metrics: dict[str, float] = {}
-    nan_detected = False
-
     try:
-        resolved_model = _validate_model_name(model_name)
-        resolved_fit_mode = _validate_fit_mode(fit_mode)
-        taus = _validate_quantiles(quantiles)
+        res_mod, res_fit, taus = _validate_model_name(model_name), _validate_fit_mode(fit_mode), _validate_quantiles(quantiles)
         if int(fold_id) < 1 or int(fold_id) > len(DEFAULT_FOLDS):
-            raise ValueError(
-                f"Unsupported Stage 1 fold {fold_id}; expected 1..{len(DEFAULT_FOLDS)}"
-            )
-
+            raise ValueError(f"Unsupported Stage 1 fold {fold_id}; expected 1..{len(DEFAULT_FOLDS)}")
         cache_path = stage1_panel_cache_path(Path(data_root), ticker_set, int(fold_id))
         if not cache_path.is_file():
-            raise FileNotFoundError(
-                f"Stage 1 panel cache not found at {cache_path}. "
-                "Prepare the FNSPID synchronized panel cache before running econometric baselines."
-            )
+            raise FileNotFoundError(f"Stage 1 panel cache not found at {cache_path}")
 
         panel = load_stage1_panel_cache(cache_path)
         calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
-        endo_panel = panel["endo_panel"].astype(np.float32)
-        exo_panel = panel["exo_panel"].astype(np.float32)
-        close_panel = panel["close_panel"].astype(np.float64)
-        is_tradable_panel = panel["is_tradable_panel"].astype(bool)
+        endo_p, exo_p = panel["endo_panel"].astype(np.float32), panel["exo_panel"].astype(np.float32)
+        close_p, trad_p = panel["close_panel"].astype(np.float64), panel["is_tradable_panel"].astype(bool)
 
         fw = stage1_walk_forward_splits(
-            calendar,
-            horizon=int(horizon),
-            embargo=int(embargo_bars),
-            lookback=int(lookback),
-            folds=(DEFAULT_FOLDS[int(fold_id) - 1],),
+            calendar, horizon=int(horizon), embargo=int(embargo_bars), lookback=int(lookback), folds=(DEFAULT_FOLDS[int(fold_id) - 1],)
         )[0]
-        train_idx = _cap_indices(fw.train_end_idx, max_train_windows, name="max_train_windows")
-        val2_idx = _cap_indices(fw.val2_end_idx, max_eval_windows, name="max_eval_windows")
-        test_idx = _cap_indices(fw.test_end_idx, max_eval_windows, name="max_eval_windows")
+        tr_idx = _cap_indices(fw.train_end_idx, max_train_windows, name="max_train_windows")
+        v2_idx = _cap_indices(fw.val2_end_idx, max_eval_windows, name="max_eval_windows")
+        te_idx = _cap_indices(fw.test_end_idx, max_eval_windows, name="max_eval_windows")
 
-        if resolved_model == "qr_ridge":
-            endo_v, exo_v, close_v, tradable_v, val2_idx_v = _validate_panel_and_indices(
-                endo_panel=endo_panel,
-                exo_panel=exo_panel,
-                close_panel=close_panel,
-                is_tradable_panel=is_tradable_panel,
-                eval_indices=val2_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-            )
-            _, _, _, _, test_idx_v = _validate_panel_and_indices(
-                endo_panel=endo_v,
-                exo_panel=exo_v,
-                close_panel=close_v,
-                is_tradable_panel=tradable_v,
-                eval_indices=test_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-            )
-            scaler, fitted_model = _fit_qr_ridge_model(
-                endo_panel=endo_v,
-                exo_panel=exo_v,
-                close_panel=close_v,
-                is_tradable_panel=tradable_v,
-                train_indices=train_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                quantiles=taus,
-                l2_alpha=float(l2_alpha),
-                qr_max_iter=int(qr_max_iter),
-                max_train_windows=max_train_windows,
-            )
-            val2_preds, val2_targets, val2_valid = _predict_qr_ridge_with_fitted(
-                scaler,
-                fitted_model,
-                endo_panel=endo_v,
-                exo_panel=exo_v,
-                close_panel=close_v,
-                is_tradable_panel=tradable_v,
-                eval_indices=val2_idx_v,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                n_quantiles=len(taus),
-            )
-            test_preds, test_targets, test_valid = _predict_qr_ridge_with_fitted(
-                scaler,
-                fitted_model,
-                endo_panel=endo_v,
-                exo_panel=exo_v,
-                close_panel=close_v,
-                is_tradable_panel=tradable_v,
-                eval_indices=test_idx_v,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                n_quantiles=len(taus),
-            )
-        elif resolved_fit_mode == "frozen":
-            endo_v, _, close_v, tradable_v, val2_idx_v = _validate_panel_and_indices(
-                endo_panel=endo_panel,
-                exo_panel=exo_panel,
-                close_panel=close_panel,
-                is_tradable_panel=is_tradable_panel,
-                eval_indices=val2_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-            )
-            _, _, _, _, test_idx_v = _validate_panel_and_indices(
-                endo_panel=endo_v,
-                exo_panel=exo_panel,
-                close_panel=close_v,
-                is_tradable_panel=tradable_v,
-                eval_indices=test_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-            )
-            train_idx_v = _validate_train_indices(
-                train_idx,
-                lookback=int(lookback),
-                n_dates=int(endo_v.shape[0]),
-                horizon=int(horizon),
-                max_train_windows=max_train_windows,
-                context=f"{resolved_model} (fit_mode='frozen')",
-            )
-            train_end = int(train_idx_v.max())
-            if resolved_model == "gjr_garch":
-                garch_states = _fit_frozen_gjr_garch(
-                    endo_panel=endo_v,
-                    is_tradable_panel=tradable_v,
-                    train_end=train_end,
-                    horizon=int(horizon),
-                    quantiles=taus,
-                    min_history=int(min_history),
-                )
-                val2_preds, val2_targets, val2_valid = _predict_frozen_gjr_garch_with_fitted(
-                    garch_states,
-                    endo_panel=endo_v,
-                    close_panel=close_v,
-                    is_tradable_panel=tradable_v,
-                    eval_indices=val2_idx_v,
-                    horizon=int(horizon),
-                    n_quantiles=len(taus),
-                )
-                test_preds, test_targets, test_valid = _predict_frozen_gjr_garch_with_fitted(
-                    garch_states,
-                    endo_panel=endo_v,
-                    close_panel=close_v,
-                    is_tradable_panel=tradable_v,
-                    eval_indices=test_idx_v,
-                    horizon=int(horizon),
-                    n_quantiles=len(taus),
-                )
-            else:
-                caviar_states = _fit_frozen_caviar_as(
-                    endo_panel=endo_v,
-                    is_tradable_panel=tradable_v,
-                    train_end=train_end,
-                    horizon=int(horizon),
-                    quantiles=taus,
-                )
-                val2_preds, val2_targets, val2_valid = _predict_frozen_caviar_as_with_fitted(
-                    caviar_states,
-                    endo_panel=endo_v,
-                    close_panel=close_v,
-                    is_tradable_panel=tradable_v,
-                    eval_indices=val2_idx_v,
-                    horizon=int(horizon),
-                    n_quantiles=len(taus),
-                )
-                test_preds, test_targets, test_valid = _predict_frozen_caviar_as_with_fitted(
-                    caviar_states,
-                    endo_panel=endo_v,
-                    close_panel=close_v,
-                    is_tradable_panel=tradable_v,
-                    eval_indices=test_idx_v,
-                    horizon=int(horizon),
-                    n_quantiles=len(taus),
-                )
-        else:
-            val2_preds, val2_targets, val2_valid = predict_econometric_split(
-                resolved_model,
-                endo_panel=endo_panel,
-                exo_panel=exo_panel,
-                close_panel=close_panel,
-                is_tradable_panel=is_tradable_panel,
-                train_indices=train_idx,
-                eval_indices=val2_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                quantiles=taus,
-                l2_alpha=float(l2_alpha),
-                qr_max_iter=int(qr_max_iter),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-                max_train_windows=max_train_windows,
-                fit_mode=resolved_fit_mode,
-            )
-            test_preds, test_targets, test_valid = predict_econometric_split(
-                resolved_model,
-                endo_panel=endo_panel,
-                exo_panel=exo_panel,
-                close_panel=close_panel,
-                is_tradable_panel=is_tradable_panel,
-                train_indices=train_idx,
-                eval_indices=test_idx,
-                lookback=int(lookback),
-                horizon=int(horizon),
-                quantiles=taus,
-                l2_alpha=float(l2_alpha),
-                qr_max_iter=int(qr_max_iter),
-                min_history=int(min_history),
-                max_history=max_history,
-                refit_every=int(refit_every),
-                max_train_windows=max_train_windows,
-                fit_mode=resolved_fit_mode,
-            )
+        endo_v, exo_v, close_v, trad_v, v2_v = _validate_panel_and_indices(
+            endo_p, exo_p, close_p, trad_p, v2_idx, int(lookback), int(horizon), int(min_history), max_history, int(refit_every)
+        )
+        _, _, _, _, te_v = _validate_panel_and_indices(
+            endo_v, exo_v, close_v, trad_v, te_idx, int(lookback), int(horizon), int(min_history), max_history, int(refit_every)
+        )
+        (val2_preds, val2_targets, val2_valid), (test_preds, test_targets, test_valid) = _fit_and_predict_splits(
+            res_mod, res_fit, endo=endo_v, exo=exo_v, close=close_v, trad=trad_v, train_indices=tr_idx,
+            eval_splits=[v2_v, te_v], lookback=int(lookback), horizon=int(horizon), taus=taus,
+            l2_alpha=float(l2_alpha), qr_max_iter=int(qr_max_iter), min_history=int(min_history),
+            max_history=max_history, refit_every=int(refit_every), max_train_windows=max_train_windows,
+        )
 
-        val2_scores = evaluate_stage1_scores(
-            val2_preds,
-            val2_targets,
-            quantiles=taus,
-            alpha=float(alpha),
-            valid_mask=val2_valid,
-        )
-        test_raw_scores = evaluate_stage1_scores(
-            test_preds,
-            test_targets,
-            quantiles=taus,
-            alpha=float(alpha),
-            valid_mask=test_valid,
-        )
+        val2_scores = evaluate_stage1_scores(val2_preds, val2_targets, quantiles=taus, alpha=float(alpha), valid_mask=val2_valid)
+        test_raw = evaluate_stage1_scores(test_preds, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_valid)
         cal_res = calibrate_panel_asymmetric_cqr_aci(
-            val2_preds,
-            val2_targets,
-            test_preds,
-            test_targets,
-            quantiles=taus,
-            alpha=float(alpha),
-            gamma=float(gamma),
-            window_size=int(window_size),
-            valid_cal=val2_valid,
-            valid_test=test_valid,
+            val2_preds, val2_targets, test_preds, test_targets, quantiles=taus, alpha=float(alpha),
+            gamma=float(gamma), window_size=int(window_size), valid_cal=val2_valid, valid_test=test_valid,
         )
         assert cal_res.quantiles_cal is not None
-        cal_scores = evaluate_stage1_scores(
-            cal_res.quantiles_cal,
-            test_targets,
-            quantiles=taus,
-            alpha=float(alpha),
-            valid_mask=test_valid,
-        )
+        cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_valid)
+
+        tr_anchor = _validate_train_indices(tr_idx, int(lookback), int(endo_p.shape[0]), int(horizon), max_train_windows)
+        tr_mask = np.zeros(int(endo_p.shape[0]), dtype=bool)
+        tr_mask[: int(tr_anchor.max())] = True
+        anchor_p = precompute_frozen_gjr_anchor_panel(endo_p, trad_p, tr_mask, horizon=int(horizon), quantiles=taus)
+        v2_sig_p = np.ascontiguousarray(np.maximum(anchor_p.anchor_gjr_sigma[v2_v - 1], np.float32(1e-6)), dtype=np.float32)
+        te_sig_p = np.ascontiguousarray(np.maximum(anchor_p.anchor_gjr_sigma[te_v - 1], np.float32(1e-6)), dtype=np.float32)
 
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        quantiles_t = torch.tensor(taus, dtype=torch.float64)
-        val2_sigma = _compute_cross_sectional_sigma(
-            endo_panel, val2_valid, val2_idx, int(lookback)
-        )
-        test_sigma = _compute_cross_sectional_sigma(
-            endo_panel, test_valid, test_idx, int(lookback)
-        )
-        train_idx_for_anchor = _validate_train_indices(
-            train_idx,
-            lookback=int(lookback),
-            n_dates=int(endo_panel.shape[0]),
-            horizon=int(horizon),
-            max_train_windows=max_train_windows,
-            context=resolved_model,
-        )
-        train_mask = np.zeros(int(endo_panel.shape[0]), dtype=bool)
-        train_mask[: int(train_idx_for_anchor.max())] = True
-        anchor_panel = precompute_frozen_gjr_anchor_panel(
-            endo_panel,
-            is_tradable_panel,
-            train_mask,
-            horizon=int(horizon),
-            quantiles=taus,
-        )
-        val2_sigma_panel = np.ascontiguousarray(
-            np.maximum(anchor_panel.anchor_gjr_sigma[val2_idx - 1], np.float32(1e-6)),
-            dtype=np.float32,
-        )
-        test_sigma_panel = np.ascontiguousarray(
-            np.maximum(anchor_panel.anchor_gjr_sigma[test_idx - 1], np.float32(1e-6)),
-            dtype=np.float32,
-        )
+        qt = torch.tensor(taus, dtype=torch.float64)
 
-        torch.save(
-            {
-                "preds": torch.from_numpy(val2_preds),
-                "targets": torch.from_numpy(val2_targets),
-                "valid_mask": torch.from_numpy(val2_valid),
-                "quantiles": quantiles_t.clone(),
-                "sigma": torch.from_numpy(val2_sigma),
-                "sigma_panel": torch.from_numpy(val2_sigma_panel),
-            },
-            out_dir / "val2_predictions.pt",
-        )
-        torch.save(
-            {
-                "preds": torch.from_numpy(test_preds),
-                "targets": torch.from_numpy(test_targets),
-                "valid_mask": torch.from_numpy(test_valid),
-                "quantiles": quantiles_t.clone(),
-                "sigma": torch.from_numpy(test_sigma),
-                "sigma_panel": torch.from_numpy(test_sigma_panel),
-            },
-            out_dir / "test_predictions.pt",
-        )
-        torch.save(
-            {
-                "quantiles_cal": torch.from_numpy(cal_res.quantiles_cal),
-                "lower_cal": torch.from_numpy(cal_res.lower_cal),
-                "upper_cal": torch.from_numpy(cal_res.upper_cal),
-                "es_cal": torch.from_numpy(cal_res.es_cal) if cal_res.es_cal is not None else None,
-            },
-            out_dir / "calibrated_predictions.pt",
-        )
+        def _bundle(p: np.ndarray, y: np.ndarray, v: np.ndarray, idx_a: np.ndarray, sp: np.ndarray) -> dict[str, torch.Tensor]:
+            return {
+                "preds": torch.from_numpy(p), "targets": torch.from_numpy(y), "valid_mask": torch.from_numpy(v),
+                "quantiles": qt.clone(), "sigma": torch.from_numpy(_compute_cross_sectional_sigma(endo_p, v, idx_a, int(lookback))),
+                "sigma_h": torch.from_numpy(sp), "sigma_panel": torch.from_numpy(sp),
+            }
+
+        val2_pt, val2_compat = out_dir / "val2_predictions.pt", out_dir / "val_2_predictions.pt"
+        torch.save(_bundle(val2_preds, val2_targets, val2_valid, v2_v, v2_sig_p), val2_pt)
+        val2_compat.unlink(missing_ok=True)
+        try:
+            os.link(val2_pt, val2_compat)
+        except OSError:
+            shutil.copyfile(val2_pt, val2_compat)
+        torch.save(_bundle(test_preds, test_targets, test_valid, te_v, te_sig_p), out_dir / "test_predictions.pt")
+        torch.save({
+            "quantiles_cal": torch.from_numpy(cal_res.quantiles_cal), "lower_cal": torch.from_numpy(cal_res.lower_cal),
+            "upper_cal": torch.from_numpy(cal_res.upper_cal), "es_cal": torch.from_numpy(cal_res.es_cal) if cal_res.es_cal is not None else None,
+        }, out_dir / "calibrated_predictions.pt")
 
         combined: dict[str, float] = {
-            **{f"val2_{k}": float(v) for k, v in val2_scores.items()},
-            **{f"test_raw_{k}": float(v) for k, v in test_raw_scores.items()},
-            **{f"cal_{k}": float(v) for k, v in cal_scores.items()},
-            **{f"aci_{k}": float(v) for k, v in cal_res.summary.items()},
+            **{f"val2_{k}": float(v) for k, v in val2_scores.items()}, **{f"test_raw_{k}": float(v) for k, v in test_raw.items()},
+            **{f"cal_{k}": float(v) for k, v in cal_scores.items()}, **{f"aci_{k}": float(v) for k, v in cal_res.summary.items()},
         }
-        if _has_non_finite_metric(combined):
-            nan_detected = True
         last_metrics = dict(combined)
-
-        clean_combined, _ = sanitize_flat_metrics(combined)
-        metrics_payload: dict[str, Any] = {
-            "model": resolved_model,
-            "fit_mode": resolved_fit_mode,
-            "ticker_set": str(ticker_set),
-            "fold": int(fold_id),
-            "lookback": int(lookback),
-            "horizon": int(horizon),
-            **clean_combined,
-        }
-        (out_dir / "metrics.json").write_text(
-            json.dumps(metrics_payload, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-
-        summary_path = write_run_summary(
-            clean_run_id,
-            combined,
-            status="ok",
-            nan_detected=nan_detected,
-            runs_dir=resolved_runs_dir,
-        )
-        log.info("Wrote econometric run summary to %s", summary_path)
+        clean_combined, has_non_finite = sanitize_flat_metrics(combined)
+        meta = {"model": res_mod, "fit_mode": res_fit, "ticker_set": str(ticker_set), "fold": int(fold_id), "lookback": int(lookback), "horizon": int(horizon), **clean_combined}
+        (out_dir / "metrics.json").write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        write_run_summary(clean_run_id, combined, status="ok", nan_detected=has_non_finite, runs_dir=resolved_runs_dir)
         return combined
     except BaseException as exc:
-        exc_status = classify_exception_status(exc)
-        exc_nan = (
-            nan_detected
-            or _exception_indicates_nan(exc)
-            or _has_non_finite_metric(last_metrics)
-        )
-        write_run_summary(
-            clean_run_id,
-            last_metrics,
-            status=exc_status,
-            nan_detected=exc_nan,
-            runs_dir=resolved_runs_dir,
-        )
+        _, has_non_finite = sanitize_flat_metrics(last_metrics)
+        write_run_summary(clean_run_id, last_metrics, status=classify_exception_status(exc), nan_detected=bool(has_non_finite or _is_nan_exc(exc)), runs_dir=resolved_runs_dir)
         raise
+
+
+run_econometric_baseline_fold = run_stage1_econometric_fold

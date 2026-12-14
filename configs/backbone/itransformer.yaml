@@ -1,0 +1,13 @@
+name: itransformer
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+use_instance_norm: false
+norm_scope: target_only
+use_variate_emb: true
+post_ln: false
+exo_subset: vol_macro
+variate_dropout: 0.15
+use_var_gate: false

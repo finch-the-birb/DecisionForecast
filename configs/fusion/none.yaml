@@ -1,0 +1,7 @@
+name: none
+use_news_scale: false
+enable_text_aux: false
+lambda_text_aux: 0.0
+ogm_alpha: 0.0
+ogm_k_min: 0.5
+ogm_ge_std: 0.0
