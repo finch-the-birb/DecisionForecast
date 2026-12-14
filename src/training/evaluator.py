@@ -161,22 +161,23 @@ def _calibrate_test_split(
     tail = cast(TailShiftMode, str(cal_cfg.get("tail_mode", "endpoint_only")).strip().lower())
     vp, vt, vv = val2_t["preds"].numpy(), val2_t["targets"].numpy(), val2_t["valid_mask"].numpy()
     tp, tt, tv = test_t["preds"].numpy(), test_t["targets"].numpy(), test_t["valid_mask"].numpy()
+    v_sig, t_sig = val2_t.get("sigma_panel", val2_t["sigma_h"]), test_t.get("sigma_panel", test_t["sigma_h"])
 
     if mode == "raw":
         cal_res = calibrate_panel_raw_passthrough(tp, tt, quantiles=quantiles, alpha=alpha, test_valid_mask=tv)
     elif mode == "static_split_cqr":
         cal_res = calibrate_panel_static_split_cqr(
             vp, vt, tp, tt, quantiles=quantiles, alpha=alpha, val_valid_mask=vv, test_valid_mask=tv, score_scale_mode=sc_mode,
-            scale_cal=val2_t["sigma_h"].numpy() if sc_mode == "sigma" else None,
-            scale_test=test_t["sigma_h"].numpy() if sc_mode == "sigma" else None, tail_mode=tail,
+            scale_cal=v_sig.numpy() if sc_mode == "sigma" else None,
+            scale_test=t_sig.numpy() if sc_mode == "sigma" else None, tail_mode=tail,
         )
     else:
         eff: ScoreScaleMode = "spread" if (mode == "vol_scaled_cqr_aci" and sc_mode == "none") else sc_mode
         cal_res = calibrate_panel_asymmetric_cqr_aci(
             vp, vt, tp, tt, quantiles=quantiles, alpha=alpha, gamma=gamma, window_size=win, valid_cal=vv, valid_test=tv,
             scale_gamma_by_horizon=sc_gamma, score_scale_mode=eff,
-            scale_cal=val2_t["sigma_h"].numpy() if eff == "sigma" else None,
-            scale_test=test_t["sigma_h"].numpy() if eff == "sigma" else None, tail_mode=tail,
+            scale_cal=v_sig.numpy() if eff == "sigma" else None,
+            scale_test=t_sig.numpy() if eff == "sigma" else None, tail_mode=tail,
         )
     assert cal_res.quantiles_cal is not None
     cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, tt, quantiles=quantiles, alpha=alpha, valid_mask=tv)

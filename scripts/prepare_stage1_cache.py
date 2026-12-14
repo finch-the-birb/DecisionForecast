@@ -81,7 +81,7 @@ def _resolve_clean_universe_manifest_path(cfg: DictConfig, root: Path, cli_manif
     default_name = f"{ticker_set}_universe.json" if ticker_set.startswith("paper_clean") else "paper_clean_universe.json"
     default_path = Path(root) / "cache" / default_name
     raw_c = OmegaConf.to_container(cfg, resolve=False)
-    if isinstance(raw_c, Mapping) and isinstance(rv := raw_c.get("clean_universe_manifest"), str) and rv.strip():
+    if isinstance(raw_c, Mapping) and isinstance(rv := (raw_c.get("universe_manifest") or raw_c.get("clean_universe_manifest")), str) and rv.strip():
         cand = Path(rv.strip().replace("${data.root}", str(root)).replace("${root}", str(root)))
         return default_path if (ticker_set == "paper_clean_300" and cand.name == "paper_clean_universe.json") else cand
     return default_path
@@ -124,6 +124,8 @@ def resolve_ticker_universe(
         )
         written = save_clean_universe_manifest(manifest_path, manifest)
 
+    if ticker_set == "dev" and (dev_t := cfg.get("dev_tickers")):
+        return [str(t) for t in dev_t], written
     if ticker_set in ("dev", "paper"):
         return [str(t) for t in cfg.tickers[ticker_set]], written
     if ticker_set not in ("paper_clean", "paper_clean_300"):
