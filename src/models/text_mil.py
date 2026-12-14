@@ -3,11 +3,96 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import Literal, overload
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from src.stage1.registry import register_text_aggregator
+
+
+def _normalize_bag_inputs(
+    bag_embs: torch.Tensor,
+    bag_mask: torch.Tensor,
+    pos_third: torch.Tensor | None,
+    *,
+    layer_mode: Literal["layer11", "scalar_mix"],
+    msg_count: torch.Tensor | None,
+    bag_age_hours: torch.Tensor | None,
+    bag_is_offhours: torch.Tensor | None,
+) -> tuple[
+    bool,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Normalize 3D ``[K, M, D]`` slot bags or legacy 4D/5D ``[B, L, M, ...]`` window bags."""
+    is_slot_3d = (layer_mode == "layer11" and bag_embs.ndim == 3) or (
+        layer_mode == "scalar_mix" and bag_embs.ndim == 4 and bag_mask.ndim == 2
+    )
+    if is_slot_3d:
+        k_bags, max_items = bag_embs.shape[:2]
+        assert bag_mask.shape == (k_bags, max_items), (
+            f"Expected bag_mask {(k_bags, max_items)}, got {bag_mask.shape}"
+        )
+        ages_2d = bag_age_hours
+        count_1d = msg_count
+        if pos_third is not None:
+            if pos_third.ndim == 2:
+                if pos_third.shape != (k_bags, max_items):
+                    raise ValueError(
+                        f"Expected 2D bag_ages {(k_bags, max_items)}, got {tuple(pos_third.shape)}"
+                    )
+                ages_2d = pos_third
+            elif pos_third.ndim == 1:
+                if pos_third.shape != (k_bags,):
+                    raise ValueError(
+                        f"Expected 1D msg_count {(k_bags,)}, got {tuple(pos_third.shape)}"
+                    )
+                count_1d = pos_third
+            else:
+                raise ValueError(
+                    f"Expected 2D bag_ages {(k_bags, max_items)} or 1D msg_count {(k_bags,)}, "
+                    f"got {tuple(pos_third.shape)}"
+                )
+        if ages_2d is not None and ages_2d.shape != (k_bags, max_items):
+            raise ValueError(
+                f"Expected bag_ages {(k_bags, max_items)}, got {tuple(ages_2d.shape)}"
+            )
+        if bag_is_offhours is not None and bag_is_offhours.shape != (k_bags, max_items):
+            raise ValueError(
+                f"Expected bag_is_offhours {(k_bags, max_items)}, got {tuple(bag_is_offhours.shape)}"
+            )
+        if count_1d is None:
+            count_2d = bag_mask.to(dtype=torch.bool).sum(dim=-1, keepdim=True)
+        else:
+            assert count_1d.shape == (k_bags,), (
+                f"Expected msg_count {(k_bags,)}, got {count_1d.shape}"
+            )
+            count_2d = count_1d.unsqueeze(1)
+        return (
+            True,
+            bag_embs.unsqueeze(1),
+            bag_mask.unsqueeze(1),
+            count_2d,
+            ages_2d.unsqueeze(1) if ages_2d is not None else None,
+            bag_is_offhours.unsqueeze(1) if bag_is_offhours is not None else None,
+        )
+
+    resolved_count = msg_count if msg_count is not None else pos_third
+    if resolved_count is None:
+        resolved_count = bag_mask.to(dtype=torch.bool).sum(dim=-1)
+    return (
+        False,
+        bag_embs,
+        bag_mask,
+        resolved_count,
+        bag_age_hours,
+        bag_is_offhours,
+    )
 
 
 class FinBERTLayerMixer(nn.Module):
@@ -49,6 +134,7 @@ class FinBERTLayerMixer(nn.Module):
         return mixed
 
 
+@register_text_aggregator("gated_mil")
 class GatedAttentionMILTextEncoder(nn.Module):
     """Bottleneck + Gated Attention MIL encoder producing 16D text + ln(1 + MsgVol).
 
@@ -75,12 +161,12 @@ class GatedAttentionMILTextEncoder(nn.Module):
         super().__init__()
         if raw_dim < 1:
             raise ValueError(f"raw_dim must be >= 1, got {raw_dim}")
-        if d_bot not in (32, 64):
-            raise ValueError(f"d_bot must be in {{32, 64}}, got {d_bot}")
+        if d_bot < 1:
+            raise ValueError(f"d_bot must be >= 1, got {d_bot}")
         if d_mil < 1 or d_out < 1:
             raise ValueError(f"d_mil and d_out must be >= 1, got d_mil={d_mil}, d_out={d_out}")
-        if not (0.3 <= float(dropout) <= 0.5):
-            raise ValueError(f"dropout must be in [0.3, 0.5], got {dropout}")
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
         if float(msg_vol_scale) < 0.0:
             raise ValueError(f"msg_vol_scale must be >= 0.0, got {msg_vol_scale}")
         if not math.isfinite(float(alpha_age_init)):
@@ -98,6 +184,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         self.d_bot = int(d_bot)
         self.d_mil = int(d_mil)
         self.d_out = int(d_out)
+        self.out_dim: int = self.d_out + 1
         self.dropout_p = float(dropout)
         self.layer_mode = layer_mode
         self.msg_vol_scale = float(msg_vol_scale)
@@ -148,7 +235,92 @@ class GatedAttentionMILTextEncoder(nn.Module):
             "text_carryover_share": float(self._last_carryover_share),
         }
 
+    @overload
     def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        (
+            is_slot_3d,
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            age_3d,
+            off_3d,
+        ) = _normalize_bag_inputs(
+            bag_embs,
+            bag_mask,
+            bag_ages,
+            layer_mode=self.layer_mode,
+            msg_count=msg_count,
+            bag_age_hours=bag_age_hours,
+            bag_is_offhours=bag_is_offhours,
+        )
+        out = self._forward_4d(
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            bag_age_hours=age_3d,
+            bag_is_offhours=off_3d,
+            return_weights=return_weights,
+        )
+        if not is_slot_3d:
+            return out
+        if isinstance(out, tuple):
+            text_exo_2d = out[0].squeeze(1)
+            weights_2d = out[1].squeeze(1)
+            assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+            return text_exo_2d, weights_2d
+        text_exo_2d = out.squeeze(1)
+        assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+        return text_exo_2d
+
+    def _forward_4d(
         self,
         bag_embs: torch.Tensor,
         bag_mask: torch.Tensor,
@@ -301,6 +473,7 @@ class GatedAttentionMILTextEncoder(nn.Module):
         return text_exo
 
 
+@register_text_aggregator("naive_mean")
 class NaiveMeanTextEncoder(nn.Module):
     """Axis 2 T1 baseline: uniform masked daily mean pooling + regularized projection + ln(1 + MsgVol).
 
@@ -333,6 +506,7 @@ class NaiveMeanTextEncoder(nn.Module):
         self.raw_dim = int(raw_dim)
         self.d_bot = int(d_bot)
         self.d_out = int(d_out)
+        self.out_dim: int = self.d_out + 1
         self.dropout_p = float(dropout)
         self.layer_mode = layer_mode
         self.msg_vol_scale = float(msg_vol_scale)
@@ -351,7 +525,92 @@ class NaiveMeanTextEncoder(nn.Module):
         """Return empty diagnostics dict for uniform encoder interface compatibility."""
         return {}
 
+    @overload
     def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        (
+            is_slot_3d,
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            age_3d,
+            off_3d,
+        ) = _normalize_bag_inputs(
+            bag_embs,
+            bag_mask,
+            bag_ages,
+            layer_mode=self.layer_mode,
+            msg_count=msg_count,
+            bag_age_hours=bag_age_hours,
+            bag_is_offhours=bag_is_offhours,
+        )
+        out = self._forward_4d(
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            bag_age_hours=age_3d,
+            bag_is_offhours=off_3d,
+            return_weights=return_weights,
+        )
+        if not is_slot_3d:
+            return out
+        if isinstance(out, tuple):
+            text_exo_2d = out[0].squeeze(1)
+            weights_2d = out[1].squeeze(1)
+            assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+            return text_exo_2d, weights_2d
+        text_exo_2d = out.squeeze(1)
+        assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+        return text_exo_2d
+
+    def _forward_4d(
         self,
         bag_embs: torch.Tensor,
         bag_mask: torch.Tensor,
@@ -528,6 +787,7 @@ class _SetMAB(nn.Module):
         return out, mean_attn
 
 
+@register_text_aggregator("set_transformer")
 class SetTransformerTextEncoder(nn.Module):
     """Axis 2 T3 Set Transformer text-bag encoder (masked ``SAB + PMA_k`` + post-``SAB``).
 
@@ -601,6 +861,7 @@ class SetTransformerTextEncoder(nn.Module):
         self.raw_dim = int(raw_dim)
         self.d_bot = int(d_bot)
         self.d_out = int(d_out)
+        self.out_dim: int = self.d_out + 1
         self.n_heads = int(n_heads)
         self.n_seeds = int(n_seeds)
         self.dropout_p = float(dropout)
@@ -666,7 +927,92 @@ class SetTransformerTextEncoder(nn.Module):
             diag["text_carryover_share"] = float(self._last_carryover_share)
         return diag
 
+    @overload
     def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        bag_embs: torch.Tensor,
+        bag_mask: torch.Tensor,
+        bag_ages: torch.Tensor | None = None,
+        *,
+        msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None,
+        bag_is_offhours: torch.Tensor | None = None,
+        return_weights: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        (
+            is_slot_3d,
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            age_3d,
+            off_3d,
+        ) = _normalize_bag_inputs(
+            bag_embs,
+            bag_mask,
+            bag_ages,
+            layer_mode=self.layer_mode,
+            msg_count=msg_count,
+            bag_age_hours=bag_age_hours,
+            bag_is_offhours=bag_is_offhours,
+        )
+        out = self._forward_4d(
+            bag_embs_4d,
+            bag_mask_3d,
+            msg_count_2d,
+            bag_age_hours=age_3d,
+            bag_is_offhours=off_3d,
+            return_weights=return_weights,
+        )
+        if not is_slot_3d:
+            return out
+        if isinstance(out, tuple):
+            text_exo_2d = out[0].squeeze(1)
+            weights_2d = out[1].squeeze(1)
+            assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+            return text_exo_2d, weights_2d
+        text_exo_2d = out.squeeze(1)
+        assert text_exo_2d.shape == (bag_embs.shape[0], self.out_dim)
+        return text_exo_2d
+
+    def _forward_4d(
         self,
         bag_embs: torch.Tensor,
         bag_mask: torch.Tensor,
