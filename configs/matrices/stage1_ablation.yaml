@@ -1,0 +1,66 @@
+defaults:
+  ticker_set: paper_clean_300
+  folds: [1, 2, 3]
+  seeds: [42, 123, 456, 789, 2024]
+
+groups:
+  core_5seed:
+    description: "Canonical 5-seed Stage 1 champions and matched unimodal/late controls on c300"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456, 789, 2024]
+    specs:
+      - name: patchtst_none
+        overrides: [backbone=patchtst, fusion=none]
+      - name: patchtst_timemmd
+        overrides: [backbone=patchtst, fusion=timemmd, aggregator=set_transformer]
+      - name: patchtst_msgca
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer]
+      - name: timemixer_none
+        overrides: [backbone=timemixer, fusion=none]
+      - name: timemixer_msgca
+        overrides: [backbone=timemixer, fusion=msgca, aggregator=set_transformer]
+      - name: dlinear_none
+        overrides: [backbone=dlinear, fusion=none]
+      - name: dlinear_msgca
+        overrides: [backbone=dlinear, fusion=msgca, aggregator=set_transformer]
+
+  backbone_fusion_grid:
+    description: "Full 5 backbones x 3 fusions Stage 1 benchmark grid"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456]
+    specs:
+      - {name: dlinear_grid_none, overrides: [backbone=dlinear, fusion=none]}
+      - {name: dlinear_grid_timemmd, overrides: [backbone=dlinear, fusion=timemmd]}
+      - {name: dlinear_grid_msgca, overrides: [backbone=dlinear, fusion=msgca]}
+      - {name: patchtst_grid_none, overrides: [backbone=patchtst, fusion=none]}
+      - {name: patchtst_grid_timemmd, overrides: [backbone=patchtst, fusion=timemmd]}
+      - {name: patchtst_grid_msgca, overrides: [backbone=patchtst, fusion=msgca]}
+      - {name: timemixer_grid_none, overrides: [backbone=timemixer, fusion=none]}
+      - {name: timemixer_grid_timemmd, overrides: [backbone=timemixer, fusion=timemmd]}
+      - {name: timemixer_grid_msgca, overrides: [backbone=timemixer, fusion=msgca]}
+      - {name: itransformer_grid_none, overrides: [backbone=itransformer, fusion=none]}
+      - {name: itransformer_grid_timemmd, overrides: [backbone=itransformer, fusion=timemmd]}
+      - {name: itransformer_grid_msgca, overrides: [backbone=itransformer, fusion=msgca]}
+      - {name: timexer_grid_none, overrides: [backbone=timexer, fusion=none]}
+      - {name: timexer_grid_timemmd, overrides: [backbone=timexer, fusion=timemmd]}
+      - {name: timexer_grid_msgca, overrides: [backbone=timexer, fusion=msgca]}
+
+  aggregator_grid:
+    description: "Text-bag aggregator & intra-bag syndication dedup factorial on PatchTST+MSGCA"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456]
+    specs:
+      - {name: patchtst_msgca_naive_mean, overrides: [backbone=patchtst, fusion=msgca, aggregator=naive_mean]}
+      - {name: patchtst_msgca_gated_mil, overrides: [backbone=patchtst, fusion=msgca, aggregator=gated_mil]}
+      - {name: patchtst_msgca_set_nodedup, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.0]}
+      - {name: patchtst_msgca_set_dedup90, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90]}
+
+  econometric_baselines:
+    description: "Causal fold-isolated econometric baselines (rolling & frozen protocols)"
+    ticker_set: paper_clean_300
+    specs:
+      - {name: qr_ridge, runner: econometric, econometric_model: qr_ridge}
+      - {name: gjr_garch, runner: econometric, econometric_model: gjr_garch}
+      - {name: caviar_as, runner: econometric, econometric_model: caviar_as}
+      - {name: gjr_garch_frozen, runner: econometric, econometric_model: gjr_garch, overrides: ["--fit-mode", "frozen"]}
+      - {name: caviar_as_frozen, runner: econometric, econometric_model: caviar_as, overrides: ["--fit-mode", "frozen"]}

@@ -1,6 +1,6 @@
-"""CLI entry point alias for src.training.train."""
+"""CLI entry point shim delegating to src.training.cli:main."""
 
-import runpy
+from src.training.cli import main
 
 if __name__ == "__main__":
-    runpy.run_module("src.training.train", run_name="__main__")
+    main()

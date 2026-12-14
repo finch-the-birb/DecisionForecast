@@ -1,0 +1,17 @@
+name: timemixer
+d_model: 64
+d_ff: 128
+e_layers: 2
+dropout: 0.1
+down_sampling_layers: 2
+down_sampling_window: 2
+down_sampling_method: avg
+decomp_method: moving_avg
+moving_avg: 15
+top_k: 5
+channel_independence: true
+fmm_pool_mode: mean_last
+pool_mode: mean_last
+exo_subset: vol_macro
+use_instance_norm: false
+norm_scope: target_only

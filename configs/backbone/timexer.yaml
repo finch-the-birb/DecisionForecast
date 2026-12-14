@@ -1,0 +1,16 @@
+name: timexer
+d_model: 64
+n_heads: 4
+e_layers: 2
+d_ff: 256
+dropout: 0.1
+patch_len: ${data.patch_len}
+patch_stride: ${data.patch_stride}
+use_instance_norm: false
+norm_scope: target_only
+exo_norm_scope: none
+exo_subset: vol_macro
+variate_dropout: 0.15
+use_var_gate: false
+use_replication_pad: true
+pool_mode: mean_last
