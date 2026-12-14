@@ -1,9 +1,4 @@
-"""Selective scaling: window RevIN for prices, fixed bounds, train-set robust scale.
-
-Level columns keep a per-window mean and std. Oscillators and calendar cycles
-are not divided by a local std. Stationary columns use the train-period median
-and interquartile range, so a quiet stretch cannot explode.
-"""
+"""Selective RevIN, train-only RobustExoScaler, GJR-GARCH anchor panel, and causal HAR features."""
 
 from __future__ import annotations
 
@@ -13,9 +8,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from scipy import stats
-from scipy.optimize import minimize
-from scipy.signal import lfilter
+from scipy import stats  # type: ignore[import-untyped]
+from scipy.optimize import minimize  # type: ignore[import-untyped]
 
 STD_FLOOR = 1e-8
 IQR_FLOOR = 1e-8
@@ -23,167 +17,33 @@ HTQF_DEFAULT_A: float = 4.0
 HAR_WINDOWS: tuple[int, ...] = (1, 2, 5, 22)
 HAR_FEATURE_DIM: int = 16
 _DEFAULT_STAGE1_QUANTILES: tuple[float, ...] = (
-    0.005,
-    0.01,
-    0.015,
-    0.025,
-    0.035,
-    0.05,
-    0.075,
-    0.10,
-    0.25,
-    0.50,
-    0.75,
-    0.90,
-    0.95,
-    0.975,
-    0.99,
+    0.005, 0.01, 0.015, 0.025, 0.035, 0.05, 0.075, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.975, 0.99,
 )
+_CALENDAR_PREFIXES = ("day_sin", "day_cos", "month_sin", "month_cos")
+_BOUNDED_PREFIXES = ("mrd_", "cgo_", "cfi_")
 
-LEVEL_COLUMNS = frozenset({"close", "open", "high", "low", "vwap"})
-CALENDAR_PREFIXES = ("day_sin", "day_cos", "month_sin", "month_cos")
-BOUNDED_PREFIXES = ("mrd_", "cgo_", "cfi_")
-BOUNDED_COLUMNS = BOUNDED_PREFIXES
-STATIONARY_PREFIXES = (
-    "log_ret_",
-    "parkinson_",
-    "gk_",
-    "natr_",
-    "bb_width_",
-    "volume_z_",
-    "obv_z_",
-    "eii_",
-    "queue_acc_",
-    "fft_harm_",
-)
+
+def _exo_role(name: str) -> str:
+    c = str(name)
+    if c == "rsi" or c.startswith("rsi_"):
+        return "rsi"
+    if c == "bb_pctb" or c.startswith("bb_pctb_"):
+        return "pctb"
+    return "calendar" if c.startswith(_CALENDAR_PREFIXES) else ("bounded" if c.startswith(_BOUNDED_PREFIXES) else "stationary")
 
 
 def _normalize_column(val: np.ndarray, role: str) -> np.ndarray:
-    """Normalize a column based on its role."""
-    if role == "rsi":
-        return (val - 50.0) / 50.0
-    if role == "pctb":
-        return (val - 0.5) * 2.0
-    if role == "bounded":
-        return np.clip(val, -1.0, 1.0)
-    return val
-
-
-def feature_role(name: str) -> str:
-    """Return ``level``, ``rsi``, ``pctb``, ``calendar``, ``bounded``, or ``stationary``."""
-    column = str(name)
-    if column in LEVEL_COLUMNS:
-        return "level"
-    if column == "rsi" or column.startswith("rsi_"):
-        return "rsi"
-    if column == "bb_pctb" or column.startswith("bb_pctb_"):
-        return "pctb"
-    if column.startswith(CALENDAR_PREFIXES):
-        return "calendar"
-    if column.startswith(BOUNDED_PREFIXES) or column in BOUNDED_COLUMNS:
-        return "bounded"
-    if column.startswith(STATIONARY_PREFIXES):
-        return "stationary"
-    return "stationary"
-
-
-def feature_roles(names: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(feature_role(name) for name in names)
-
-
-def apply_static_and_robust(
-    values: np.ndarray,
-    names: list[str] | tuple[str, ...],
-    train_mask: np.ndarray,
-) -> np.ndarray:
-    """Scale non-level columns. Price levels stay raw for window RevIN.
-
-    RSI maps ``[0, 100]`` to ``[-1, 1]``. Bollinger %B maps ``[0, 1]`` to
-    ``[-1, 1]``. Bounded columns (mrd, cgo, cfi) are clamped to ``[-1, 1]``.
-    Calendar sines and cosines are copied. Every other column uses the
-    train-row median and IQR. A zero IQR becomes 1, so a flat train
-    stretch stays finite.
-    """
-    out = np.asarray(values, dtype=np.float64).copy()
-    roles = feature_roles(names)
-    if out.ndim != 2 or out.shape[1] != len(roles):
-        raise ValueError(f"values shape {out.shape} does not match {len(roles)} columns")
-    mask = np.asarray(train_mask, dtype=bool)
-    if mask.shape != (out.shape[0],):
-        raise ValueError("train_mask must have one flag per row")
-    if int(mask.sum()) < 1:
-        raise ValueError("selective robust scale needs at least one train row")
-    stat_idx = [i for i, role in enumerate(roles) if role == "stationary"]
-    if stat_idx:
-        reference = out[mask][:, stat_idx]
-        median = np.median(reference, axis=0)
-        q75 = np.percentile(reference, 75, axis=0)
-        q25 = np.percentile(reference, 25, axis=0)
-        iqr = np.where((q75 - q25) < IQR_FLOOR, 1.0, q75 - q25)
-        out[:, stat_idx] = (out[:, stat_idx] - median) / iqr
-    for index, role in enumerate(roles):
-        if role in ("rsi", "pctb", "bounded"):
-            out[:, index] = _normalize_column(out[:, index], role)
-    return out
-
-
-def selective_window(
-    raw_x: np.ndarray,
-    roles: tuple[str, ...] | list[str],
-    close_idx: int,
-) -> tuple[np.ndarray, float, float]:
-    """RevIN price columns inside one lookback. Return ``x``, close mean, close std.
-
-    A flat price window uses std 1, so the scaled column is 0 rather than NaN.
-    Non-level columns are already scaled and are copied through.
-    """
-    window = np.asarray(raw_x, dtype=np.float64)
-    if window.ndim != 2 or window.shape[1] != len(roles):
-        raise ValueError(f"window shape {window.shape} does not match {len(roles)} roles")
-    if not 0 <= int(close_idx) < window.shape[1]:
-        raise ValueError(f"close_idx {close_idx} is outside {window.shape[1]} columns")
-    scaled = window.copy()
-    for index, role in enumerate(roles):
-        if role != "level":
-            continue
-        column = window[:, index]
-        mean = float(column.mean())
-        std = float(column.std())
-        if std < STD_FLOOR:
-            std = 1.0
-        scaled[:, index] = (column - mean) / std
-    close = window[:, int(close_idx)]
-    target_mean = float(close.mean())
-    target_std = float(close.std())
-    if target_std < STD_FLOOR:
-        target_std = 1.0
-    return scaled.astype(np.float32), target_mean, target_std
+    return (val - 50.0) / 50.0 if role == "rsi" else ((val - 0.5) * 2.0 if role == "pctb" else (np.clip(val, -1.0, 1.0) if role == "bounded" else val))
 
 
 class RobustExoScaler:
-    """Train-only robust median/IQR scaler for numerical exogenous channels.
+    """Train-only robust median/IQR scaler for numerical exogenous channels."""
 
-    Bounded oscillators (``rsi_*``, ``bb_pctb_*``) use fixed affine bounds;
-    stationary channels and ``vix_log_level`` use train-split ``median`` and
-    ``IQR = Q75 - Q25`` (clamped to ``1.0`` when ``IQR < IQR_FLOOR``).
-    When ``sqrt_semivar=True``, ``downside_semivar*`` channels are mapped from
-    variance units to volatility units via ``sign(x) * sqrt(|x|)`` before scaling.
-    """
-
-    def __init__(
-        self,
-        *,
-        iqr_floor: float = IQR_FLOOR,
-        clip_value: float | None = 10.0,
-        sqrt_semivar: bool = True,
-    ) -> None:
-        if iqr_floor <= 0.0:
-            raise ValueError("iqr_floor must be positive")
-        if clip_value is not None and not (clip_value > 0.0):
-            raise ValueError("clip_value must be positive or None")
-        self.iqr_floor = float(iqr_floor)
+    def __init__(self, *, iqr_floor: float = IQR_FLOOR, clip_value: float | None = 10.0, sqrt_semivar: bool = True) -> None:
+        if iqr_floor <= 0.0 or (clip_value is not None and not (clip_value > 0.0)):
+            raise ValueError("iqr_floor and clip_value must be positive.")
+        self.iqr_floor, self.sqrt_semivar = float(iqr_floor), bool(sqrt_semivar)
         self.clip_value: float | None = float(clip_value) if clip_value is not None else None
-        self.sqrt_semivar: bool = bool(sqrt_semivar)
         self.names_: tuple[str, ...] = ()
         self.roles_: tuple[str, ...] = ()
         self.stat_idx_: list[int] = []
@@ -192,1147 +52,327 @@ class RobustExoScaler:
         self.iqr_: np.ndarray | None = None
         self._fitted = False
 
-    def fit(
-        self,
-        values: np.ndarray,
-        names: Sequence[str],
-        train_mask: np.ndarray,
-        *,
-        is_tradable: np.ndarray | None = None,
-    ) -> RobustExoScaler:
-        """Fit robust median/IQR statistics strictly on ``train_mask`` (and ``is_tradable``) rows."""
+    def fit(self, values: np.ndarray, names: Sequence[str], train_mask: np.ndarray, *, is_tradable: np.ndarray | None = None) -> RobustExoScaler:
         arr = np.asarray(values, dtype=np.float64)
-        if arr.ndim not in (2, 3):
-            raise ValueError(f"Expected values [T, C] or [T, N, C], got {arr.shape}")
-        n_cols = arr.shape[-1]
-        name_tuple = tuple(str(n) for n in names)
-        if len(name_tuple) != n_cols:
-            raise ValueError(f"Expected {n_cols} feature names, got {len(name_tuple)}")
-
+        n_cols, name_tuple = (arr.shape[-1] if arr.ndim in (2, 3) else -1), tuple(str(n) for n in names)
+        if arr.ndim not in (2, 3) or len(name_tuple) != n_cols:
+            raise ValueError(f"Expected values [T, (N,) {len(name_tuple)}], got {arr.shape}")
         mask = np.asarray(train_mask, dtype=bool)
         if arr.ndim == 2:
-            if mask.shape != (arr.shape[0],):
-                raise ValueError(f"Expected train_mask ({arr.shape[0]},), got {mask.shape}")
-            if is_tradable is not None:
-                trad_mask = np.asarray(is_tradable, dtype=bool)
-                if trad_mask.shape != (arr.shape[0],):
-                    raise ValueError(
-                        f"Expected is_tradable ({arr.shape[0]},), got {trad_mask.shape}"
-                    )
-                train_rows = arr[mask & trad_mask]
-            else:
-                train_rows = arr[mask]
+            if mask.shape != (arr.shape[0],) or (is_tradable is not None and np.asarray(is_tradable, dtype=bool).shape != (arr.shape[0],)):
+                raise ValueError("2D train_mask / is_tradable shape mismatch")
+            train_rows = arr[mask & np.asarray(is_tradable, dtype=bool)] if is_tradable is not None else arr[mask]
         else:
-            if mask.shape == (arr.shape[0],):
-                mask_2d = np.broadcast_to(mask[:, None], arr.shape[:2])
-            elif mask.shape == arr.shape[:2]:
-                mask_2d = mask
-            else:
-                raise ValueError(
-                    f"Expected train_mask {arr.shape[:1]} or {arr.shape[:2]}, got {mask.shape}"
-                )
+            if mask.shape not in ((arr.shape[0],), arr.shape[:2]):
+                raise ValueError(f"Expected train_mask {arr.shape[:1]} or {arr.shape[:2]}, got {mask.shape}")
+            mask_2d = np.broadcast_to(mask[:, None], arr.shape[:2]) if mask.shape == (arr.shape[0],) else mask
             if is_tradable is not None:
-                trad_mask = np.asarray(is_tradable, dtype=bool)
-                if trad_mask.shape != arr.shape[:2]:
-                    raise ValueError(
-                        f"Expected is_tradable {arr.shape[:2]}, got {trad_mask.shape}"
-                    )
-                eff_mask = mask_2d & trad_mask
-                train_rows = arr[eff_mask]
-            elif mask.shape == (arr.shape[0],):
-                train_rows = arr[mask].reshape(-1, n_cols)
+                trad = np.asarray(is_tradable, dtype=bool)
+                if trad.shape != arr.shape[:2]:
+                    raise ValueError(f"Expected is_tradable {arr.shape[:2]}, got {trad.shape}")
+                train_rows = arr[mask_2d & trad]
             else:
-                train_rows = arr[mask_2d]
-
+                train_rows = arr[mask].reshape(-1, n_cols) if mask.shape == (arr.shape[0],) else arr[mask_2d]
         if train_rows.shape[0] < 1:
             raise ValueError("RobustExoScaler.fit requires at least one train sample")
-
-        semivar_idx = (
-            [i for i, name in enumerate(name_tuple) if name.startswith("downside_semivar")]
-            if self.sqrt_semivar
-            else []
-        )
+        semivar_idx = [i for i, n in enumerate(name_tuple) if n.startswith("downside_semivar")] if self.sqrt_semivar else []
         if semivar_idx:
             train_rows = train_rows.copy()
             with np.errstate(invalid="ignore"):
-                sem_vals = train_rows[:, semivar_idx]
-                train_rows[:, semivar_idx] = np.sign(sem_vals) * np.sqrt(np.abs(sem_vals))
-
-        roles = tuple(feature_role(name) for name in name_tuple)
+                sv = train_rows[:, semivar_idx]
+                train_rows[:, semivar_idx] = np.sign(sv) * np.sqrt(np.abs(sv))
+        roles = tuple(_exo_role(n) for n in name_tuple)
         stat_idx = [i for i, r in enumerate(roles) if r not in ("rsi", "pctb", "bounded", "calendar")]
-
-        self.names_ = name_tuple
-        self.roles_ = roles
-        self.stat_idx_ = stat_idx
-        self.semivar_idx_ = semivar_idx
+        self.names_, self.roles_, self.stat_idx_, self.semivar_idx_ = name_tuple, roles, stat_idx, semivar_idx
         if stat_idx:
             ref = train_rows[:, stat_idx]
-            median = np.nanmedian(ref, axis=0)
-            q75 = np.nanpercentile(ref, 75, axis=0)
-            q25 = np.nanpercentile(ref, 25, axis=0)
-            median = np.where(np.isfinite(median), median, 0.0)
-            raw_iqr = q75 - q25
-            iqr = np.where(np.isfinite(raw_iqr) & (raw_iqr >= self.iqr_floor), raw_iqr, 1.0)
-            self.median_ = median.astype(np.float64)
-            self.iqr_ = iqr.astype(np.float64)
+            med, raw_iqr = np.nanmedian(ref, axis=0), np.nanpercentile(ref, 75, axis=0) - np.nanpercentile(ref, 25, axis=0)
+            self.median_ = np.where(np.isfinite(med), med, 0.0).astype(np.float64)
+            self.iqr_ = np.where(np.isfinite(raw_iqr) & (raw_iqr >= self.iqr_floor), raw_iqr, 1.0).astype(np.float64)
         else:
-            self.median_ = np.zeros(0, dtype=np.float64)
-            self.iqr_ = np.ones(0, dtype=np.float64)
+            self.median_, self.iqr_ = np.zeros(0, dtype=np.float64), np.ones(0, dtype=np.float64)
         self._fitted = True
         return self
 
     def transform(self, values: np.ndarray) -> np.ndarray:
-        """Transform ``[T, C]`` or ``[T, N, C]`` exogenous features using fitted train stats."""
         if not self._fitted:
             raise RuntimeError("RobustExoScaler must be fitted before transform()")
         raw = np.asarray(values)
         out_dtype = raw.dtype if np.issubdtype(raw.dtype, np.floating) else np.float32
         arr = np.asarray(raw, dtype=np.float64).copy()
-        if arr.ndim not in (2, 3):
-            raise ValueError(f"Expected values [T, C] or [T, N, C], got {arr.shape}")
-        if arr.shape[-1] != len(self.roles_):
-            raise ValueError(
-                f"Feature count mismatch: expected {len(self.roles_)}, got {arr.shape[-1]}"
-            )
-
+        if arr.ndim not in (2, 3) or arr.shape[-1] != len(self.roles_):
+            raise ValueError(f"Expected [T, (N,) {len(self.roles_)}], got {arr.shape}")
         if self.sqrt_semivar and self.semivar_idx_:
             with np.errstate(invalid="ignore"):
-                sem_vals = arr[..., self.semivar_idx_]
-                arr[..., self.semivar_idx_] = np.sign(sem_vals) * np.sqrt(np.abs(sem_vals))
-
+                sv = arr[..., self.semivar_idx_]
+                arr[..., self.semivar_idx_] = np.sign(sv) * np.sqrt(np.abs(sv))
         if self.stat_idx_:
             assert self.median_ is not None and self.iqr_ is not None
             arr[..., self.stat_idx_] = (arr[..., self.stat_idx_] - self.median_) / self.iqr_
             if self.clip_value is not None:
-                arr[..., self.stat_idx_] = np.clip(
-                    arr[..., self.stat_idx_], -self.clip_value, self.clip_value
-                )
-
+                arr[..., self.stat_idx_] = np.clip(arr[..., self.stat_idx_], -self.clip_value, self.clip_value)
         for idx, role in enumerate(self.roles_):
             if role in ("rsi", "pctb", "bounded"):
                 arr[..., idx] = _normalize_column(arr[..., idx], role)
-
         return arr.astype(out_dtype)
 
 
 @dataclass(frozen=True)
 class GJRParams:
-    """Stationary GJR(1,1) conditional variance parameters."""
-
     alpha_arch: float = 0.05
     gamma_lev: float = 0.08
     beta_garch: float = 0.90
 
     def __post_init__(self) -> None:
-        for name, val in (
-            ("alpha_arch", self.alpha_arch),
-            ("gamma_lev", self.gamma_lev),
-            ("beta_garch", self.beta_garch),
-        ):
-            if not np.isfinite(val) or float(val) < 0.0:
-                raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
-        pers = self.persistence
-        if not np.isfinite(pers) or not (0.0 < pers < 1.0):
-            raise ValueError(
-                f"persistence (alpha_arch + 0.5 * gamma_lev + beta_garch) must be in (0, 1), got {pers}"
-            )
+        if any(not np.isfinite(v) or float(v) < 0.0 for v in (self.alpha_arch, self.gamma_lev, self.beta_garch)):
+            raise ValueError("GJR parameters must be finite and >= 0.0")
+        if not np.isfinite(self.persistence) or not (0.0 < self.persistence < 1.0):
+            raise ValueError(f"persistence must be in (0, 1), got {self.persistence}")
 
     @property
     def persistence(self) -> float:
-        """Return stationary persistence ``alpha + 0.5 * gamma + beta``."""
         return float(self.alpha_arch + 0.5 * self.gamma_lev + self.beta_garch)
 
 
-def _pooled_gjr_nll(
-    z_series: Sequence[tuple[np.ndarray, np.ndarray]],
-    total_obs: int,
-    alpha_arch: float,
-    gamma_lev: float,
-    beta_garch: float,
-) -> float:
-    """Evaluate average pooled Gaussian GJR(1,1) QML negative log-likelihood."""
-    phi = alpha_arch + 0.5 * gamma_lev + beta_garch
-    omega = max(1.0 - phi, 1e-8)
-    nll = 0.0
-    for z_sq_k, neg_z_sq_k in z_series:
-        u_k = omega + alpha_arch * z_sq_k + gamma_lev * neg_z_sq_k
-        m_len = z_sq_k.shape[0]
-        v = np.empty(m_len, dtype=np.float64)
-        v[0] = 1.0
-        if m_len > 1:
-            out, _ = lfilter([1.0], [1.0, -beta_garch], u_k[:-1], zi=[beta_garch])
-            v[1:] = np.maximum(out, 1e-8)
-        nll += 0.5 * float(np.sum(np.log(v) + z_sq_k / v))
-    return nll / float(total_obs)
-
-
-def fit_train_gjr_ewma_baselines(
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_mask: np.ndarray,
-    *,
-    endo_ret_idx: int = 0,
-    std_floor: float = 1e-4,
-    fit_gjr_params: bool = True,
-    default_params: GJRParams = GJRParams(),
-) -> tuple[np.ndarray, GJRParams]:
-    """Fit train-frozen per-ticker baselines and pooled GJR(1,1) parameters.
-
-    Touches strictly ONLY rows where ``train_mask`` is True.
-    """
-    endo_arr = np.asarray(endo_panel)
-    if endo_arr.ndim != 3:
-        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
-    t_len, n_tickers, d_endo = endo_arr.shape
-    if t_len < 1 or n_tickers < 1 or d_endo < 1:
-        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
-    ret_idx = int(endo_ret_idx)
-    if not 0 <= ret_idx < d_endo:
-        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
-
-    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
-    if tradable_arr.shape != (t_len, n_tickers):
-        raise ValueError(
-            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
-        )
-    mask = np.asarray(train_mask, dtype=bool)
-    if mask.shape != (t_len,):
-        raise ValueError(f"train_mask must have shape ({t_len},), got {mask.shape}")
-    if int(mask.sum()) < 1:
-        raise ValueError("train_mask must contain at least one True row")
-    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
-
-    # Slice strictly only training rows before reading any return values.
-    train_ret = np.asarray(endo_arr[mask, :, ret_idx], dtype=np.float64)
-    train_tradable = np.asarray(tradable_arr[mask], dtype=bool)
-
-    floor = max(float(std_floor), 1e-4)
-    valid_mask = train_tradable & np.isfinite(train_ret)
-    raw_stds = np.full(n_tickers, np.nan, dtype=np.float64)
-    valid_stds: list[float] = []
-    for k in range(n_tickers):
-        vk = valid_mask[:, k]
-        if int(vk.sum()) >= 2:
-            s_k = float(np.std(train_ret[vk, k], ddof=0))
-            if np.isfinite(s_k):
-                raw_stds[k] = s_k
-                valid_stds.append(s_k)
-
-    fallback = float(np.median(valid_stds)) if valid_stds else 0.015
-    sigma_train = np.where(np.isfinite(raw_stds), raw_stds, fallback)
-    sigma_train = np.maximum(sigma_train, floor).astype(np.float64)
-
-    total_valid_obs = int(valid_mask.sum())
-    if not fit_gjr_params or total_valid_obs < 100:
-        return sigma_train, default_params
-
-    z_series: list[tuple[np.ndarray, np.ndarray]] = []
-    total_z_obs = 0
-    for k in range(n_tickers):
-        vk = valid_mask[:, k]
-        if int(vk.sum()) < 2:
-            continue
-        z_k = train_ret[vk, k] / sigma_train[k]
-        z_sq_k = z_k * z_k
-        neg_z_sq_k = np.where(z_k < 0.0, z_sq_k, 0.0)
-        z_series.append((z_sq_k, neg_z_sq_k))
-        total_z_obs += z_k.shape[0]
-
-    if total_z_obs < 100 or not z_series:
-        return sigma_train, default_params
-
-    default_nll = _pooled_gjr_nll(
-        z_series,
-        total_z_obs,
-        default_params.alpha_arch,
-        default_params.gamma_lev,
-        default_params.beta_garch,
-    )
-
-    def _objective(theta: np.ndarray) -> float:
-        alpha_val = float(np.clip(theta[0], 0.01, 0.15))
-        gamma_val = float(np.clip(theta[1], 0.0, 0.25))
-        phi_val = float(np.clip(theta[2], 0.80, 0.995))
-        beta_val = phi_val - alpha_val - 0.5 * gamma_val
-        if beta_val < 0.0:
-            return 1e6 + 1e4 * (-beta_val)
-        return _pooled_gjr_nll(z_series, total_z_obs, alpha_val, gamma_val, beta_val)
-
-    x0 = np.array(
-        [
-            float(np.clip(default_params.alpha_arch, 0.01, 0.15)),
-            float(np.clip(default_params.gamma_lev, 0.0, 0.25)),
-            float(np.clip(default_params.persistence, 0.80, 0.995)),
-        ],
-        dtype=np.float64,
-    )
-    res = minimize(
-        _objective,
-        x0=x0,
-        method="L-BFGS-B",
-        bounds=[(0.01, 0.15), (0.0, 0.25), (0.80, 0.995)],
-        options={"maxiter": 35},
-    )
-    alpha_hat = float(np.clip(res.x[0], 0.01, 0.15))
-    gamma_hat = float(np.clip(res.x[1], 0.0, 0.25))
-    phi_hat = float(np.clip(res.x[2], 0.80, 0.995))
-    beta_hat = float(phi_hat - alpha_hat - 0.5 * gamma_hat)
-    pers_hat = alpha_hat + 0.5 * gamma_hat + beta_hat
-    if (
-        bool(np.isfinite([alpha_hat, gamma_hat, beta_hat, pers_hat]).all())
-        and alpha_hat >= 0.0
-        and gamma_hat >= 0.0
-        and beta_hat >= 0.0
-        and 0.0 < pers_hat < 1.0
-    ):
-        cand_nll = _pooled_gjr_nll(z_series, total_z_obs, alpha_hat, gamma_hat, beta_hat)
-        if np.isfinite(cand_nll) and cand_nll < default_nll:
-            return sigma_train, GJRParams(
-                alpha_arch=alpha_hat,
-                gamma_lev=gamma_hat,
-                beta_garch=beta_hat,
-            )
-
-    return sigma_train, default_params
-
-
-def build_regime_stats(
-    sigma_t: float,
-    sigma_prev: float,
-    sigma_train: float,
-    last_ret: float,
-) -> np.ndarray:
-    """Build stationary 4D regime state vector ``[4]`` float32."""
+def build_regime_stats(sigma_t: float, sigma_prev: float, sigma_train: float, last_ret: float) -> np.ndarray:
     return np.array(
-        [
-            float(np.clip(np.log(sigma_t), -12.0, 2.0)),
-            float(np.clip(np.log(sigma_t / sigma_train), -6.0, 6.0)),
-            float(np.clip(last_ret / sigma_prev, -10.0, 10.0)),
-            float(np.clip(last_ret / sigma_t, -10.0, 10.0)),
-        ],
+        [float(np.clip(np.log(sigma_t), -12.0, 2.0)), float(np.clip(np.log(sigma_t / sigma_train), -6.0, 6.0)), float(np.clip(last_ret / sigma_prev, -10.0, 10.0)), float(np.clip(last_ret / sigma_t, -10.0, 10.0))],
         dtype=np.float32,
     )
 
 
-def compute_gjr_ewma_window_stats(
-    ret: np.ndarray,
-    *,
-    horizon: int = 10,
-    sigma_train: float | None = None,
-    gjr_params: GJRParams = GJRParams(),
-    std_floor: float = 1e-6,
-) -> tuple[float, float, np.ndarray, np.ndarray]:
-    """Causal GJR-EWMA recursion, mean-reverting H-step cum sigma, and 4D regime stats."""
-    if int(horizon) < 1:
-        raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
+def compute_gjr_ewma_window_stats(ret: np.ndarray, *, horizon: int = 10, sigma_train: float | None = None, gjr_params: GJRParams = GJRParams(), std_floor: float = 1e-6) -> tuple[float, float, np.ndarray, np.ndarray]:
+    if int(horizon) < 1 or not np.isfinite(std_floor) or float(std_floor) <= 0.0:
+        raise ValueError("Invalid horizon or std_floor.")
     ret_arr = np.asarray(ret, dtype=np.float64)
     if ret_arr.ndim != 1 or ret_arr.shape[0] < 1:
-        raise ValueError(f"ret must be 1D with length >= 1, got shape {ret_arr.shape}")
+        raise ValueError(f"ret must be 1D with length >= 1, got {ret_arr.shape}")
     if not np.isfinite(ret_arr).all():
         ret_arr = np.nan_to_num(ret_arr, nan=0.0, posinf=0.0, neginf=0.0)
-
     floor_var = float(std_floor) ** 2
-    if sigma_train is not None and np.isfinite(sigma_train) and float(sigma_train) > 0.0:
-        var_bar = max(float(sigma_train) ** 2, floor_var)
-    else:
-        var_bar = max(float(np.var(ret_arr)), floor_var)
-
+    var_bar = max(float(sigma_train) ** 2 if (sigma_train is not None and np.isfinite(sigma_train) and float(sigma_train) > 0.0) else float(np.var(ret_arr)), floor_var)
     phi = min(gjr_params.persistence, 0.999)
     omega = max((1.0 - phi) * var_bar, 0.0)
-    v_curr = max(var_bar, floor_var)
-    v_prev = v_curr
-
-    alpha_arch = gjr_params.alpha_arch
-    gamma_lev = gjr_params.gamma_lev
-    beta_garch = gjr_params.beta_garch
+    v_curr = v_prev = max(var_bar, floor_var)
     for s in range(ret_arr.shape[0]):
-        v_prev = v_curr
-        r_s = float(ret_arr[s])
-        neg = 1.0 if r_s < 0.0 else 0.0
-        v_curr = max(
-            omega + (alpha_arch + gamma_lev * neg) * (r_s * r_s) + beta_garch * v_prev,
-            floor_var,
-        )
-
-    sigma_prev = float(np.sqrt(v_prev))
-    sigma_t = float(np.sqrt(v_curr))
-
-    exponents = np.arange(int(horizon), dtype=np.float64)
-    v_steps = np.maximum(var_bar + (phi**exponents) * (v_curr - var_bar), floor_var)
-    gjr_cum_sigma = np.sqrt(np.cumsum(v_steps)).astype(np.float32)
-
-    regime_stats = build_regime_stats(
-        sigma_t=sigma_t,
-        sigma_prev=sigma_prev,
-        sigma_train=float(np.sqrt(var_bar)),
-        last_ret=float(ret_arr[-1]),
-    )
-    return sigma_t, sigma_prev, gjr_cum_sigma, regime_stats
+        v_prev, r_s = v_curr, float(ret_arr[s])
+        v_curr = max(omega + (gjr_params.alpha_arch + gjr_params.gamma_lev * (1.0 if r_s < 0.0 else 0.0)) * (r_s * r_s) + gjr_params.beta_garch * v_prev, floor_var)
+    sigma_prev, sigma_t = float(np.sqrt(v_prev)), float(np.sqrt(v_curr))
+    v_steps = np.maximum(var_bar + (phi ** np.arange(int(horizon), dtype=np.float64)) * (v_curr - var_bar), floor_var)
+    return sigma_t, sigma_prev, np.sqrt(np.cumsum(v_steps)).astype(np.float32), build_regime_stats(sigma_t, sigma_prev, float(np.sqrt(var_bar)), float(ret_arr[-1]))
 
 
-def normalize_endo_with_sigma(
-    endo: np.ndarray,
-    *,
-    endo_ret_idx: int,
-    sigma: float,
-    zero_drift_denorm: bool = False,
-) -> tuple[np.ndarray, float]:
-    """Normalize endogenous channels with precomputed ``sigma`` without centering volatility channels."""
+def normalize_endo_with_sigma(endo: np.ndarray, *, endo_ret_idx: int, sigma: float, zero_drift_denorm: bool = False) -> tuple[np.ndarray, float]:
     endo_f64 = np.asarray(endo, dtype=np.float64)
-    input_mu = float(np.mean(endo_f64[:, int(endo_ret_idx)]))
-    endo_norm = np.empty_like(endo_f64, dtype=np.float64)
-    for col in range(endo_f64.shape[1]):
-        if col == int(endo_ret_idx):
-            endo_norm[:, col] = (endo_f64[:, col] - input_mu) / sigma
-        else:
-            # Volatility channels are strictly scaled without centering to preserve non-negativity
-            endo_norm[:, col] = endo_f64[:, col] / sigma
-    denorm_mu = 0.0 if zero_drift_denorm else input_mu
-    return endo_norm.astype(np.float32), denorm_mu
+    mu = float(np.mean(endo_f64[:, int(endo_ret_idx)]))
+    endo_norm = endo_f64 / sigma
+    endo_norm[:, int(endo_ret_idx)] = (endo_f64[:, int(endo_ret_idx)] - mu) / sigma
+    return endo_norm.astype(np.float32), (0.0 if zero_drift_denorm else mu)
 
 
-def selective_revin_stage1(
-    x_endo: np.ndarray,
-    x_exo: np.ndarray,
-    *,
-    endo_ret_idx: int = 0,
-    std_floor: float = 1e-6,
-    vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = "window_std",
-    ewma_span: int = 20,
-    zero_drift_denorm: bool = False,
-    sigma_train: float | None = None,
-    gjr_params: GJRParams | None = None,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Stage 1 Selective RevIN [Драфт_отчета_v6.md | Section 3.3; 2308.04791v2.pdf | p. 5].
-
-    Computes ``(mu, sigma)`` exclusively from ``x_endo[:, endo_ret_idx]``,
-    standardizes the return channel as ``(r - mu) / sigma``, divides remaining
-    endogenous volatility channels by ``sigma`` WITHOUT centering, and passes
-    ``x_exo`` through completely untouched by per-window normalization.
-    """
-    if std_floor <= 0.0:
-        raise ValueError("std_floor must be positive")
-    if vol_mode not in ("window_std", "ewma", "gjr_ewma"):
-        raise ValueError(
-            f"Unsupported vol_mode {vol_mode!r}; expected 'window_std', 'ewma', or 'gjr_ewma'"
-        )
-    if int(ewma_span) < 1:
-        raise ValueError("ewma_span must be >= 1")
-    endo = np.asarray(x_endo, dtype=np.float64)
-    exo = np.asarray(x_exo, dtype=np.float32)
-    if endo.ndim != 2:
-        raise ValueError(f"x_endo must be 2D [L, d_endo], got {endo.shape}")
-    if exo.ndim != 2:
-        raise ValueError(f"x_exo must be 2D [L, C_exo_num], got {exo.shape}")
-    if endo.shape[0] != exo.shape[0]:
-        raise ValueError(f"Lookback length mismatch: endo={endo.shape[0]} vs exo={exo.shape[0]}")
-    if endo.shape[0] < 1:
-        raise ValueError("Lookback length L must be >= 1")
-    if not 0 <= int(endo_ret_idx) < endo.shape[1]:
-        raise ValueError(f"endo_ret_idx {endo_ret_idx} out of bounds for d_endo={endo.shape[1]}")
-
+def selective_revin_stage1(x_endo: np.ndarray, x_exo: np.ndarray, *, endo_ret_idx: int = 0, std_floor: float = 1e-6, vol_mode: Literal["window_std", "ewma", "gjr_ewma"] = "window_std", ewma_span: int = 20, zero_drift_denorm: bool = False, sigma_train: float | None = None, gjr_params: GJRParams | None = None) -> tuple[np.ndarray, np.ndarray, float, float]:
+    if std_floor <= 0.0 or vol_mode not in ("window_std", "ewma", "gjr_ewma") or int(ewma_span) < 1:
+        raise ValueError("Invalid selective_revin_stage1 hyperparameters.")
+    endo, exo = np.asarray(x_endo, dtype=np.float64), np.asarray(x_exo, dtype=np.float32)
+    if endo.ndim != 2 or exo.ndim != 2 or endo.shape[0] != exo.shape[0] or endo.shape[0] < 1 or not (0 <= int(endo_ret_idx) < endo.shape[1]):
+        raise ValueError(f"Invalid x_endo {endo.shape} / x_exo {exo.shape} shapes or endo_ret_idx={endo_ret_idx}")
     ret = endo[:, int(endo_ret_idx)]
     if vol_mode == "window_std":
         sigma_raw = float(np.std(ret, ddof=0))
     elif vol_mode == "ewma":
-        alpha = 2.0 / (int(ewma_span) + 1.0)
-        ewma_var = float(ret[0] * ret[0])
+        alpha, v = 2.0 / (int(ewma_span) + 1.0), float(ret[0] * ret[0])
         for s in range(1, ret.shape[0]):
-            ewma_var = (1.0 - alpha) * ewma_var + alpha * float(ret[s] * ret[s])
-        sigma_raw = float(np.sqrt(max(ewma_var, 0.0)))
+            v = (1.0 - alpha) * v + alpha * float(ret[s] * ret[s])
+        sigma_raw = float(np.sqrt(max(v, 0.0)))
     else:
-        sigma_raw, _, _, _ = compute_gjr_ewma_window_stats(
-            ret,
-            horizon=1,
-            sigma_train=sigma_train,
-            gjr_params=gjr_params if gjr_params is not None else GJRParams(),
-            std_floor=std_floor,
-        )
+        sigma_raw, _, _, _ = compute_gjr_ewma_window_stats(ret, horizon=1, sigma_train=sigma_train, gjr_params=gjr_params or GJRParams(), std_floor=std_floor)
     sigma = float(max(sigma_raw, std_floor))
-
-    endo_norm, denorm_mu = normalize_endo_with_sigma(
-        endo,
-        endo_ret_idx=int(endo_ret_idx),
-        sigma=sigma,
-        zero_drift_denorm=zero_drift_denorm,
-    )
-    exo_pass = np.array(exo, dtype=np.float32, copy=True)
-    return endo_norm, exo_pass, denorm_mu, sigma
-
-
-def _clean_returns_1d(returns_1d: np.ndarray) -> np.ndarray:
-    """Return finite 1D float64 returns."""
-    arr = np.asarray(returns_1d, dtype=np.float64).reshape(-1)
-    return arr[np.isfinite(arr)]
+    endo_norm, denorm_mu = normalize_endo_with_sigma(endo, endo_ret_idx=int(endo_ret_idx), sigma=sigma, zero_drift_denorm=zero_drift_denorm)
+    return endo_norm, np.array(exo, dtype=np.float32, copy=True), denorm_mu, sigma
 
 
 def _validate_quantiles_array(quantiles: Sequence[float] | np.ndarray) -> np.ndarray:
-    """Validate 1D quantile grid strictly inside (0, 1)."""
     taus = np.asarray(quantiles, dtype=np.float64)
-    if taus.ndim != 1 or taus.shape[0] < 1:
-        raise ValueError(f"quantiles must be a non-empty 1D sequence, got shape {taus.shape}")
-    if not np.isfinite(taus).all() or not ((taus > 0.0) & (taus < 1.0)).all():
-        raise ValueError("All quantiles must be finite and strictly in (0, 1)")
+    if taus.ndim != 1 or taus.shape[0] < 1 or not np.isfinite(taus).all() or not ((taus > 0.0) & (taus < 1.0)).all():
+        raise ValueError("quantiles must be a finite 1D sequence strictly in (0, 1)")
     return taus
 
 
-def _htqf_basis_from_z(z: np.ndarray, u: float, v: float, a: float) -> np.ndarray:
-    """Evaluate normalized Yan (2018) HTQF basis from standard normal quantiles ``z``."""
-    pos_term = np.exp(np.clip(float(u) * z / float(a), -50.0, 50.0)) + 1.0
-    neg_term = np.exp(np.clip(-float(v) * z / float(a), -50.0, 50.0)) + 1.0
-    return 0.25 * z * pos_term * neg_term
-
-
-def htqf_basis_numpy(
-    taus: np.ndarray | Sequence[float],
-    u: float,
-    v: float,
-    *,
-    a: float = HTQF_DEFAULT_A,
-) -> np.ndarray:
-    """Compute Yan (2018) Eqs. (6)-(9) HTQF basis normalized so (u=0, v=0) equals norm.ppf(taus)."""
-    if not np.isfinite(a) or float(a) <= 0.0:
-        raise ValueError(f"a must be finite and positive, got {a}")
-    taus_arr = np.asarray(taus, dtype=np.float64)
-    if not np.isfinite(taus_arr).all() or not ((taus_arr > 0.0) & (taus_arr < 1.0)).all():
-        raise ValueError("All taus must be finite and strictly in (0, 1)")
-    z = np.asarray(stats.norm.ppf(taus_arr), dtype=np.float64)
-    return _htqf_basis_from_z(z, float(u), float(v), float(a))
-
-
-def _trapezoidal_quantile_weights(taus: np.ndarray) -> np.ndarray:
-    """Compute trapezoidal cell weights on [0, 1] summing to 1.0 for sorted ``taus``."""
-    q_len = taus.shape[0]
-    if q_len == 1:
-        return np.ones(1, dtype=np.float64)
-    if not np.all(np.diff(taus) > 0.0):
-        raise ValueError("taus must be strictly increasing for trapezoidal weighting")
-    w = np.empty(q_len, dtype=np.float64)
-    w[0] = taus[0] + 0.5 * (taus[1] - taus[0])
-    if q_len > 2:
-        w[1:-1] = 0.5 * (taus[2:] - taus[:-2])
-    w[-1] = (1.0 - taus[-1]) + 0.5 * (taus[-1] - taus[-2])
-    return np.maximum(w, 0.0)
-
-
-def fit_htqf_params_to_quantiles(
-    z_target: np.ndarray,
-    taus: Sequence[float] | np.ndarray = _DEFAULT_STAGE1_QUANTILES,
-    *,
-    a: float = HTQF_DEFAULT_A,
-) -> tuple[float, float, float, float]:
-    """Fit ``(m, s, u, v)`` via L-BFGS-B minimizing trapezoidal-weighted squared quantile error."""
-    if not np.isfinite(a) or float(a) <= 0.0:
-        raise ValueError(f"a must be finite and positive, got {a}")
-    taus_arr = _validate_quantiles_array(taus)
-    z_arr = np.asarray(z_target, dtype=np.float64)
-    if z_arr.shape != taus_arr.shape:
-        raise ValueError(
-            f"z_target shape {z_arr.shape} must match taus shape {taus_arr.shape}"
-        )
-    w_trapz = _trapezoidal_quantile_weights(taus_arr)
-    fallback = (0.0, 1.0, 0.0, 0.0)
-    if not np.isfinite(z_arr).all():
-        return fallback
-
+def _fit_htqf(z_target: np.ndarray, taus_arr: np.ndarray, a: float = HTQF_DEFAULT_A) -> tuple[float, float, float, float]:
+    q_len = taus_arr.shape[0]
+    w = np.ones(1, dtype=np.float64) if q_len == 1 else np.empty(q_len, dtype=np.float64)
+    if q_len > 1:
+        w[0], w[-1] = taus_arr[0] + 0.5 * (taus_arr[1] - taus_arr[0]), (1.0 - taus_arr[-1]) + 0.5 * (taus_arr[-1] - taus_arr[-2])
+        if q_len > 2:
+            w[1:-1] = 0.5 * (taus_arr[2:] - taus_arr[:-2])
+        w = np.maximum(w, 0.0)
+    if not np.isfinite(z_target).all():
+        return (0.0, 1.0, 0.0, 0.0)
     z_norm = np.asarray(stats.norm.ppf(taus_arr), dtype=np.float64)
-    a_val = float(a)
-
-    def _loss(theta: np.ndarray) -> float:
-        m_val, s_val, u_val, v_val = (
-            float(theta[0]),
-            float(theta[1]),
-            float(theta[2]),
-            float(theta[3]),
-        )
-        pred = m_val + s_val * _htqf_basis_from_z(z_norm, u_val, v_val, a_val)
-        diff = pred - z_arr
-        return float(np.sum(w_trapz * diff * diff))
-
-    bounds = [(-1.5, 1.5), (0.15, 2.0), (0.0, 2.5), (0.0, 2.5)]
-    base_loss = _loss(np.array(fallback, dtype=np.float64))
-    res = minimize(
-        _loss,
-        x0=np.array([0.0, 1.0, 0.1, 0.1], dtype=np.float64),
-        method="L-BFGS-B",
-        bounds=bounds,
-    )
-    cand = (
-        float(np.clip(res.x[0], -1.5, 1.5)),
-        float(np.clip(res.x[1], 0.15, 2.0)),
-        float(np.clip(res.x[2], 0.0, 2.5)),
-        float(np.clip(res.x[3], 0.0, 2.5)),
-    )
-    if not np.isfinite(cand).all():
-        return fallback
-    cand_loss = _loss(np.array(cand, dtype=np.float64))
-    if not np.isfinite(cand_loss) or cand_loss > base_loss:
-        return fallback
-    return cand
+    loss_fn = lambda th: float(np.sum(w * ((th[0] + th[1] * 0.25 * z_norm * (np.exp(np.clip(th[2] * z_norm / a, -50.0, 50.0)) + 1.0) * (np.exp(np.clip(-th[3] * z_norm / a, -50.0, 50.0)) + 1.0)) - z_target) ** 2))
+    base = loss_fn(np.array([0.0, 1.0, 0.0, 0.0]))
+    res = minimize(loss_fn, x0=np.array([0.0, 1.0, 0.1, 0.1]), method="L-BFGS-B", bounds=[(-1.5, 1.5), (0.15, 2.0), (0.0, 2.5), (0.0, 2.5)])
+    cand = (float(np.clip(res.x[0], -1.5, 1.5)), float(np.clip(res.x[1], 0.15, 2.0)), float(np.clip(res.x[2], 0.0, 2.5)), float(np.clip(res.x[3], 0.0, 2.5)))
+    return cand if (np.isfinite(cand).all() and loss_fn(np.array(cand)) <= base) else (0.0, 1.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
 class FrozenGJRAnchorPanel:
-    """Precomputed causal GJR(1,1) anchor forecasts, exact Skew-t quantiles, and HTQF tail params."""
-
-    anchor_mu: np.ndarray  # [T_dates, N, H], float32
-    anchor_sigma: np.ndarray  # [T_dates, N, H], float32
-    anchor_gjr_sigma: np.ndarray  # [T_dates, N, H], float32
-    anchor_u_init: np.ndarray  # [N], float32
-    anchor_v_init: np.ndarray  # [N], float32
-    sigma_train_per_ticker: np.ndarray  # [N], float64
-    anchor_gjr_mu: np.ndarray | None = None  # [T_dates, N, H], float32
-    anchor_z_q: np.ndarray | None = None  # [N, Q], float32
+    anchor_mu: np.ndarray
+    anchor_sigma: np.ndarray
+    anchor_gjr_sigma: np.ndarray
+    anchor_u_init: np.ndarray
+    anchor_v_init: np.ndarray
+    sigma_train_per_ticker: np.ndarray
+    anchor_gjr_mu: np.ndarray | None = None
+    anchor_z_q: np.ndarray | None = None
 
 
-def _filter_and_forecast_gjr_ticker(
-    returns_k: np.ndarray,
-    tradable_k: np.ndarray,
-    *,
-    mu_k: float,
-    omega_k: float,
-    alpha_k: float,
-    gamma_k: float,
-    beta_k: float,
-    v_init: float,
-    m_k: float,
-    s_k: float,
-    horizon: int,
-    floor_var: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run causal GJR(1,1) recursion and exact analytic H-step anchor forecasts for one ticker."""
-    t_len = returns_k.shape[0]
-    anchor_mu_k = np.empty((t_len, horizon), dtype=np.float32)
-    anchor_sigma_k = np.empty((t_len, horizon), dtype=np.float32)
-    anchor_gjr_k = np.empty((t_len, horizon), dtype=np.float32)
-    anchor_gjr_mu_k = np.empty((t_len, horizon), dtype=np.float32)
-
-    pers_k = alpha_k + 0.5 * gamma_k + beta_k
-    h_steps = np.arange(1, horizon + 1, dtype=np.float64)
-    mu_cum = h_steps * mu_k
-    anchor_gjr_mu_k[:] = mu_cum.astype(np.float32)[None, :]
-    v_curr = max(float(v_init), floor_var)
-    v_steps = np.empty(horizon, dtype=np.float64)
-
-    for t in range(t_len):
-        if tradable_k[t] and np.isfinite(returns_k[t]):
-            eps_t = float(returns_k[t]) - mu_k
-            neg_t = 1.0 if eps_t < 0.0 else 0.0
-            v_curr = max(
-                omega_k + (alpha_k + gamma_k * neg_t) * (eps_t * eps_t) + beta_k * v_curr,
-                floor_var,
-            )
-        v_steps[0] = v_curr
-        for j in range(1, horizon):
-            v_steps[j] = max(omega_k + pers_k * v_steps[j - 1], floor_var)
-
-        sigma_cum = np.sqrt(np.cumsum(v_steps))
-        anchor_mu_k[t] = (mu_cum + m_k * sigma_cum).astype(np.float32)
-        anchor_sigma_k[t] = (s_k * sigma_cum).astype(np.float32)
-        anchor_gjr_k[t] = sigma_cum.astype(np.float32)
-
-    return anchor_mu_k, anchor_sigma_k, anchor_gjr_k, anchor_gjr_mu_k
-
-
-def precompute_frozen_gjr_anchor_panel(
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    train_mask: np.ndarray,
-    *,
-    horizon: int = 10,
-    quantiles: Sequence[float] = _DEFAULT_STAGE1_QUANTILES,
-    min_history: int = 60,
-    htqf_a: float = HTQF_DEFAULT_A,
-    std_floor: float = 1e-6,
-    endo_ret_idx: int = 0,
-) -> FrozenGJRAnchorPanel:
-    """Fit train-frozen GJR(1,1)-Skew-t + HTQF per ticker and filter causally over [0, T_dates)."""
-    from arch import arch_model
-
-    endo_arr = np.asarray(endo_panel)
-    if endo_arr.ndim != 3:
-        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
-    t_len, n_tickers, d_endo = endo_arr.shape
-    if t_len < 1 or n_tickers < 1 or d_endo < 1:
-        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
+def _validate_endo_panel(endo_panel: np.ndarray, is_tradable_panel: np.ndarray | None, endo_ret_idx: int) -> tuple[np.ndarray, np.ndarray, int, int, int, int]:
+    endo = np.asarray(endo_panel)
+    if endo.ndim != 3 or min(endo.shape) < 1:
+        raise ValueError(f"endo_panel must be 3D [T, N, d_endo] with positive dims, got {endo.shape}")
+    t_len, n_tickers, d_endo = endo.shape
     ret_idx = int(endo_ret_idx)
-    if not 0 <= ret_idx < d_endo:
+    if not (0 <= ret_idx < d_endo):
         raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
+    trad = np.ones((t_len, n_tickers), dtype=bool) if is_tradable_panel is None else np.asarray(is_tradable_panel, dtype=bool)
+    if trad.shape != (t_len, n_tickers):
+        raise ValueError(f"is_tradable_panel shape {trad.shape} != ({t_len}, {n_tickers})")
+    return endo, trad, t_len, n_tickers, d_endo, ret_idx
 
-    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
-    if tradable_arr.shape != (t_len, n_tickers):
-        raise ValueError(
-            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
-        )
+
+def precompute_frozen_gjr_anchor_panel(endo_panel: np.ndarray, is_tradable_panel: np.ndarray, train_mask: np.ndarray, *, horizon: int = 10, quantiles: Sequence[float] = _DEFAULT_STAGE1_QUANTILES, min_history: int = 60, htqf_a: float = HTQF_DEFAULT_A, std_floor: float = 1e-6, endo_ret_idx: int = 0) -> FrozenGJRAnchorPanel:
+    from arch import arch_model  # type: ignore[import-untyped]
+
+    endo, trad, t_len, n_tickers, _, ret_idx = _validate_endo_panel(endo_panel, is_tradable_panel, endo_ret_idx)
     mask_raw = np.asarray(train_mask, dtype=bool)
-    if mask_raw.shape == (t_len,):
-        mask_2d = np.broadcast_to(mask_raw[:, None], (t_len, n_tickers))
-    elif mask_raw.shape == (t_len, n_tickers):
-        mask_2d = mask_raw
-    else:
-        raise ValueError(
-            f"train_mask must have shape ({t_len},) or ({t_len}, {n_tickers}), got {mask_raw.shape}"
-        )
-    if int(mask_2d.sum()) < 1:
-        raise ValueError("train_mask must contain at least one True entry")
-    if int(horizon) < 1:
-        raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if int(min_history) < 1:
-        raise ValueError(f"min_history must be >= 1, got {min_history}")
-    if not np.isfinite(htqf_a) or float(htqf_a) <= 0.0:
-        raise ValueError(f"htqf_a must be finite and positive, got {htqf_a}")
-    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
-
+    mask_2d = np.broadcast_to(mask_raw[:, None], (t_len, n_tickers)) if mask_raw.shape == (t_len,) else mask_raw
+    if mask_2d.shape != (t_len, n_tickers) or int(mask_2d.sum()) < 1 or int(horizon) < 1 or int(min_history) < 1 or not np.isfinite(htqf_a) or htqf_a <= 0.0 or not np.isfinite(std_floor) or std_floor <= 0.0:
+        raise ValueError("Invalid precompute_frozen_gjr_anchor_panel arguments")
     taus_arr = _validate_quantiles_array(quantiles)
     if taus_arr.shape[0] > 1 and not bool(np.all(np.diff(taus_arr) > 0.0)):
         raise ValueError("quantiles must be strictly increasing")
     z_norm_f32 = np.asarray(stats.norm.ppf(taus_arr), dtype=np.float64).astype(np.float32)
-    q_len = int(taus_arr.shape[0])
-    floor = float(std_floor)
-    floor_var = floor * floor
-    h_int = int(horizon)
-    returns_panel = np.asarray(endo_arr[:, :, ret_idx], dtype=np.float64)
+    floor, floor_var, h_int = float(std_floor), float(std_floor) ** 2, int(horizon)
+    returns_panel = np.asarray(endo[:, :, ret_idx], dtype=np.float64)
 
-    # First pass: train-only per-ticker unconditional volatility (strictly within train_mask).
-    raw_stds = np.full(n_tickers, np.nan, dtype=np.float64)
-    valid_stds: list[float] = []
-    train_returns_list: list[np.ndarray] = []
+    raw_stds, valid_stds, train_rets = np.full(n_tickers, np.nan, dtype=np.float64), [], []
     for k in range(n_tickers):
-        r_tr = _clean_returns_1d(returns_panel[:, k][mask_2d[:, k] & tradable_arr[:, k]])
-        train_returns_list.append(r_tr)
-        if r_tr.size >= 2:
-            s_k = float(np.std(r_tr, ddof=0))
-            if np.isfinite(s_k):
-                raw_stds[k] = s_k
-                if s_k > 0.0:
-                    valid_stds.append(s_k)
+        rk = returns_panel[:, k][mask_2d[:, k] & trad[:, k]]
+        rk = rk[np.isfinite(rk)]
+        train_rets.append(rk)
+        if rk.size >= 2 and np.isfinite(s_k := float(np.std(rk, ddof=0))):
+            raw_stds[k] = s_k
+            if s_k > 0.0:
+                valid_stds.append(s_k)
+    sigma_train = np.maximum(np.where(np.isfinite(raw_stds), raw_stds, float(np.median(valid_stds)) if valid_stds else 0.015), floor).astype(np.float64)
 
-    fallback_std = float(np.median(valid_stds)) if valid_stds else 0.015
-    sigma_train = np.where(np.isfinite(raw_stds), raw_stds, fallback_std)
-    sigma_train = np.maximum(sigma_train, floor).astype(np.float64)
-
-    anchor_mu = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
-    anchor_sigma = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
-    anchor_gjr_sigma = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
-    anchor_gjr_mu = np.empty((t_len, n_tickers, h_int), dtype=np.float32)
-    anchor_u_init = np.zeros(n_tickers, dtype=np.float32)
-    anchor_v_init = np.zeros(n_tickers, dtype=np.float32)
-    anchor_z_q = np.empty((n_tickers, q_len), dtype=np.float32)
-
-    default_gjr = GJRParams()
-    default_pers = default_gjr.persistence
+    anchor_mu, anchor_sigma = np.empty((t_len, n_tickers, h_int), dtype=np.float32), np.empty((t_len, n_tickers, h_int), dtype=np.float32)
+    anchor_gjr_sigma, anchor_gjr_mu = np.empty((t_len, n_tickers, h_int), dtype=np.float32), np.empty((t_len, n_tickers, h_int), dtype=np.float32)
+    anchor_u_init, anchor_v_init = np.zeros(n_tickers, dtype=np.float32), np.zeros(n_tickers, dtype=np.float32)
+    anchor_z_q = np.empty((n_tickers, int(taus_arr.shape[0])), dtype=np.float32)
+    def_gjr, h_steps = GJRParams(), np.arange(1, h_int + 1, dtype=np.float64)
 
     for k in range(n_tickers):
-        r_train = train_returns_list[k]
-        mu_fb = float(np.mean(r_train)) if r_train.size > 0 else 0.0
-        if not np.isfinite(mu_fb):
-            mu_fb = 0.0
-        var_fb = (
-            max(float(np.var(r_train, ddof=0)), floor_var)
-            if r_train.size > 0
-            else max(float(sigma_train[k] ** 2), floor_var)
-        )
-        omega_fb = max((1.0 - default_pers) * var_fb, 0.0)
-
-        fit_params: tuple[float, float, float, float, float, float, float, float, float, float] | None = None
-        z_q_k: np.ndarray = z_norm_f32
-        if r_train.size >= int(min_history) and not np.allclose(r_train, r_train[0]):
-            std_r = float(np.std(r_train, ddof=0))
-            if np.isfinite(std_r) and std_r >= 1e-8:
-                try:
-                    am = arch_model(
-                        r_train * 100.0,
-                        mean="Constant",
-                        vol="GARCH",
-                        p=1,
-                        o=1,
-                        q=1,
-                        dist="skewt",
-                    )
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore")
-                        res_tr = am.fit(disp="off", show_warning=False)
-
-                    mu_k = float(res_tr.params["mu"]) / 100.0
-                    omega_k = float(res_tr.params["omega"]) / 10000.0
-                    alpha_k = float(res_tr.params["alpha[1]"])
-                    gamma_k = float(res_tr.params["gamma[1]"])
-                    beta_k = float(res_tr.params["beta[1]"])
-                    eta = float(res_tr.params["eta"])
-                    lam = float(res_tr.params["lambda"])
-                    z_q = np.asarray(
-                        am.distribution.ppf(taus_arr.tolist(), [eta, lam]), dtype=np.float64
-                    )
-                    resids_tr = r_train - mu_k
-                    tau_bc = min(75, int(resids_tr.shape[0]))
-                    if tau_bc > 0:
-                        w_bc = 0.94 ** np.arange(tau_bc, dtype=np.float64)
-                        w_bc /= float(np.sum(w_bc))
-                        backcast_k = float(np.sum((resids_tr[:tau_bc] ** 2) * w_bc))
-                        pers_init = alpha_k + 0.5 * gamma_k + beta_k
-                        v_init = max(omega_k + pers_init * backcast_k, floor_var)
-                    else:
-                        v_init = var_fb
-                    scalars = (mu_k, omega_k, alpha_k, gamma_k, beta_k, eta, lam, v_init)
-                    if (
-                        np.isfinite(scalars).all()
-                        and np.isfinite(z_q).all()
-                        and omega_k >= -1e-8
-                        and alpha_k >= -1e-6
-                        and beta_k >= -1e-6
-                        and (alpha_k + min(gamma_k, 0.0)) >= -1e-5
-                    ):
-                        m_k, s_k, u_k, v_k = fit_htqf_params_to_quantiles(
-                            z_q, taus_arr, a=float(htqf_a)
-                        )
-                        z_q_k = np.sort(z_q).astype(np.float32)
-                        fit_params = (
-                            mu_k,
-                            omega_k,
-                            alpha_k,
-                            gamma_k,
-                            beta_k,
-                            v_init,
-                            m_k,
-                            s_k,
-                            u_k,
-                            v_k,
-                        )
-                except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
-                    fit_params = None
-
-        if fit_params is None:
-            mu_k = mu_fb
-            omega_k = omega_fb
-            alpha_k = default_gjr.alpha_arch
-            gamma_k = default_gjr.gamma_lev
-            beta_k = default_gjr.beta_garch
-            v_init = var_fb
-            m_k, s_k, u_k, v_k = 0.0, 1.0, 0.0, 0.0
-            z_q_k = z_norm_f32
-        else:
-            (
-                mu_k,
-                omega_k,
-                alpha_k,
-                gamma_k,
-                beta_k,
-                v_init,
-                m_k,
-                s_k,
-                u_k,
-                v_k,
-            ) = fit_params
-
-        mu_arr_k, sig_arr_k, gjr_arr_k, gjr_mu_arr_k = _filter_and_forecast_gjr_ticker(
-            returns_panel[:, k],
-            tradable_arr[:, k],
-            mu_k=mu_k,
-            omega_k=omega_k,
-            alpha_k=alpha_k,
-            gamma_k=gamma_k,
-            beta_k=beta_k,
-            v_init=v_init,
-            m_k=m_k,
-            s_k=s_k,
-            horizon=h_int,
-            floor_var=floor_var,
-        )
-        anchor_mu[:, k, :] = mu_arr_k
-        anchor_sigma[:, k, :] = sig_arr_k
-        anchor_gjr_sigma[:, k, :] = gjr_arr_k
-        anchor_gjr_mu[:, k, :] = gjr_mu_arr_k
-        anchor_u_init[k] = np.float32(u_k)
-        anchor_v_init[k] = np.float32(v_k)
-        anchor_z_q[k] = z_q_k
-
-    return FrozenGJRAnchorPanel(
-        anchor_mu=anchor_mu,
-        anchor_sigma=anchor_sigma,
-        anchor_gjr_sigma=anchor_gjr_sigma,
-        anchor_u_init=anchor_u_init,
-        anchor_v_init=anchor_v_init,
-        sigma_train_per_ticker=sigma_train,
-        anchor_gjr_mu=anchor_gjr_mu,
-        anchor_z_q=anchor_z_q,
-    )
+        r_tr = train_rets[k]
+        mu_fb = float(np.mean(r_tr)) if (r_tr.size > 0 and np.isfinite(np.mean(r_tr))) else 0.0
+        var_fb = max(float(np.var(r_tr, ddof=0)) if r_tr.size > 0 else float(sigma_train[k] ** 2), floor_var)
+        mu_k, omega_k, alpha_k, gamma_k, beta_k, v_init = mu_fb, max((1.0 - def_gjr.persistence) * var_fb, 0.0), def_gjr.alpha_arch, def_gjr.gamma_lev, def_gjr.beta_garch, var_fb
+        m_k, s_k, u_k, v_k, z_q_k = 0.0, 1.0, 0.0, 0.0, z_norm_f32
+        if r_tr.size >= int(min_history) and not np.allclose(r_tr, r_tr[0]) and float(np.std(r_tr, ddof=0)) >= 1e-8:
+            try:
+                am = arch_model(r_tr * 100.0, mean="Constant", vol="GARCH", p=1, o=1, q=1, dist="skewt")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    res = am.fit(disp="off", show_warning=False)
+                c_mu, c_om, c_al, c_ga, c_be = float(res.params["mu"]) / 100.0, float(res.params["omega"]) / 10000.0, float(res.params["alpha[1]"]), float(res.params["gamma[1]"]), float(res.params["beta[1]"])
+                eta, lam = float(res.params["eta"]), float(res.params["lambda"])
+                z_q = np.asarray(am.distribution.ppf(taus_arr.tolist(), [eta, lam]), dtype=np.float64)
+                resids = r_tr - c_mu
+                tau_bc = min(75, int(resids.shape[0]))
+                w_bc = 0.94 ** np.arange(tau_bc, dtype=np.float64)
+                c_vi = max(c_om + (c_al + 0.5 * c_ga + c_be) * float(np.sum((resids[:tau_bc] ** 2) * (w_bc / np.sum(w_bc)))), floor_var) if tau_bc > 0 else var_fb
+                if np.isfinite((c_mu, c_om, c_al, c_ga, c_be, eta, lam, c_vi)).all() and np.isfinite(z_q).all() and c_om >= -1e-8 and c_al >= -1e-6 and c_be >= -1e-6 and (c_al + min(c_ga, 0.0)) >= -1e-5:
+                    m_k, s_k, u_k, v_k = _fit_htqf(z_q, taus_arr, a=float(htqf_a))
+                    mu_k, omega_k, alpha_k, gamma_k, beta_k, v_init, z_q_k = c_mu, c_om, c_al, c_ga, c_be, c_vi, np.sort(z_q).astype(np.float32)
+            except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
+                pass
+        pers_k, mu_cum = alpha_k + 0.5 * gamma_k + beta_k, h_steps * mu_k
+        anchor_gjr_mu[:, k, :] = mu_cum.astype(np.float32)[None, :]
+        v_curr, v_steps = max(float(v_init), floor_var), np.empty(h_int, dtype=np.float64)
+        ret_k, trad_k = returns_panel[:, k], trad[:, k]
+        for t in range(t_len):
+            if trad_k[t] and np.isfinite(ret_k[t]):
+                eps = float(ret_k[t]) - mu_k
+                v_curr = max(omega_k + (alpha_k + gamma_k * (1.0 if eps < 0.0 else 0.0)) * (eps * eps) + beta_k * v_curr, floor_var)
+            v_steps[0] = v_curr
+            for j in range(1, h_int):
+                v_steps[j] = max(omega_k + pers_k * v_steps[j - 1], floor_var)
+            sig_cum = np.sqrt(np.cumsum(v_steps))
+            anchor_mu[t, k], anchor_sigma[t, k], anchor_gjr_sigma[t, k] = (mu_cum + m_k * sig_cum).astype(np.float32), (s_k * sig_cum).astype(np.float32), sig_cum.astype(np.float32)
+        anchor_u_init[k], anchor_v_init[k], anchor_z_q[k] = np.float32(u_k), np.float32(v_k), z_q_k
+    return FrozenGJRAnchorPanel(anchor_mu, anchor_sigma, anchor_gjr_sigma, anchor_u_init, anchor_v_init, sigma_train, anchor_gjr_mu, anchor_z_q)
 
 
-def compute_har_range_vol_panel(
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    sigma_train_per_ticker: np.ndarray,
-    *,
-    windows: tuple[int, ...] = HAR_WINDOWS,
-    clip_max: float = 10.0,
-    std_floor: float = 1e-6,
-    endo_ret_idx: int = 0,
-) -> np.ndarray:
-    """Compute causal HAR multi-scale range-volatility features ``[T_dates, N, 4 * len(windows)]``."""
-    endo_arr = np.asarray(endo_panel)
-    if endo_arr.ndim != 3:
-        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
-    t_len, n_tickers, d_endo = endo_arr.shape
-    if t_len < 1 or n_tickers < 1 or d_endo < 1:
-        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
-    ret_idx = int(endo_ret_idx)
-    if not 0 <= ret_idx < d_endo:
-        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
-
-    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
-    if tradable_arr.shape != (t_len, n_tickers):
-        raise ValueError(
-            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
-        )
-    sigma_arr = np.asarray(sigma_train_per_ticker, dtype=np.float64)
-    if sigma_arr.shape != (n_tickers,):
-        raise ValueError(
-            f"sigma_train_per_ticker must have shape ({n_tickers},), got {sigma_arr.shape}"
-        )
-    if not np.isfinite(sigma_arr).all() or not (sigma_arr > 0.0).all():
-        raise ValueError("sigma_train_per_ticker must contain strictly finite positive values")
-    if not windows or any(int(w) < 1 for w in windows):
-        raise ValueError(f"windows must be a non-empty tuple of ints >= 1, got {windows}")
-    if not np.isfinite(clip_max) or float(clip_max) <= 0.0:
-        raise ValueError(f"clip_max must be finite and positive, got {clip_max}")
-    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
-
-    endo_f64 = np.asarray(endo_arr, dtype=np.float64)
-    log_ret = endo_f64[:, :, ret_idx]
-    parkinson = endo_f64[:, :, 1] if d_endo > 1 else np.abs(log_ret)
-    gk = endo_f64[:, :, 2] if d_endo > 2 else parkinson
-
-    channels = np.stack(
-        [gk, parkinson, np.abs(log_ret), np.maximum(-log_ret, 0.0)],
-        axis=-1,
-    )  # [T, N, 4]
-    valid = tradable_arr[:, :, None] & np.isfinite(channels)
-    clean = np.where(valid, channels, 0.0)
-    denom = valid.astype(np.float64)
-    sigma_norm = np.maximum(sigma_arr, float(std_floor))[None, :, None]
-    clip_hi = float(clip_max)
-
-    blocks: list[np.ndarray] = []
-    for w_raw in windows:
-        w = int(w_raw)
-        if w == 1:
-            roll_mean = clean
-        else:
-            pad_num = np.pad(clean, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
-            pad_den = np.pad(denom, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
-            win_num = np.lib.stride_tricks.sliding_window_view(pad_num, w, axis=0).sum(axis=-1)
-            win_den = np.lib.stride_tricks.sliding_window_view(pad_den, w, axis=0).sum(axis=-1)
-            roll_mean = np.where(win_den > 0.0, win_num / np.maximum(win_den, 1.0), 0.0)
-        normed = np.clip(roll_mean / sigma_norm, 0.0, clip_hi)
-        blocks.append(normed)
-
-    out = np.concatenate(blocks, axis=-1)
-    return np.ascontiguousarray(out, dtype=np.float32)
+def _causal_roll_mean(clean: np.ndarray, denom: np.ndarray, w: int) -> np.ndarray:
+    if w == 1:
+        return clean
+    wn = np.lib.stride_tricks.sliding_window_view(np.pad(clean, ((w - 1, 0), (0, 0), (0, 0))), w, axis=0).sum(axis=-1)
+    wd = np.lib.stride_tricks.sliding_window_view(np.pad(denom, ((w - 1, 0), (0, 0), (0, 0))), w, axis=0).sum(axis=-1)
+    return np.where(wd > 0.0, wn / np.maximum(wd, 1.0), 0.0)
 
 
-def compute_stationary_har_features_panel(
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray,
-    *,
-    clip_val: float = 6.0,
-    std_floor: float = 1e-6,
-    endo_ret_idx: int = 0,
-) -> np.ndarray:
-    """Compute strictly causal, scale-invariant 16D multi-scale HAR log-ratio features.
+def compute_har_range_vol_panel(endo_panel: np.ndarray, is_tradable_panel: np.ndarray, sigma_train_per_ticker: np.ndarray, *, windows: tuple[int, ...] = HAR_WINDOWS, clip_max: float = 10.0, std_floor: float = 1e-6, endo_ret_idx: int = 0) -> np.ndarray:
+    endo, trad, _, n_tickers, d_endo, ret_idx = _validate_endo_panel(endo_panel, is_tradable_panel, endo_ret_idx)
+    sig = np.asarray(sigma_train_per_ticker, dtype=np.float64)
+    if sig.shape != (n_tickers,) or not np.isfinite(sig).all() or not (sig > 0.0).all() or not windows or any(int(w) < 1 for w in windows) or not np.isfinite(clip_max) or clip_max <= 0.0 or not np.isfinite(std_floor) or std_floor <= 0.0:
+        raise ValueError("Invalid compute_har_range_vol_panel arguments")
+    endo_f64 = np.asarray(endo, dtype=np.float64)
+    lr = endo_f64[:, :, ret_idx]
+    pk = endo_f64[:, :, 1] if d_endo > 1 else np.abs(lr)
+    gk = endo_f64[:, :, 2] if d_endo > 2 else pk
+    ch = np.stack([gk, pk, np.abs(lr), np.maximum(-lr, 0.0)], axis=-1)
+    valid = trad[:, :, None] & np.isfinite(ch)
+    clean, denom, sig_norm = np.where(valid, ch, 0.0), valid.astype(np.float64), np.maximum(sig, float(std_floor))[None, :, None]
+    return np.ascontiguousarray(np.concatenate([np.clip(_causal_roll_mean(clean, denom, int(w)) / sig_norm, 0.0, float(clip_max)) for w in windows], axis=-1), dtype=np.float32)
 
-    Grounded in Reisenhofer et al. (2022) HARNet Eqs. (15)-(20) and Ye et al. (2026)
-    RG-ResMoE cross-sectional volatility regime ratios. Returns ``[T_dates, N, 16]``
-    ``float32`` clipped to ``[-clip_val, clip_val]``.
-    """
-    endo_arr = np.asarray(endo_panel)
-    if endo_arr.ndim != 3:
-        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
-    t_len, n_tickers, d_endo = endo_arr.shape
-    if t_len < 1 or n_tickers < 1 or d_endo < 1:
-        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
-    ret_idx = int(endo_ret_idx)
-    if not 0 <= ret_idx < d_endo:
-        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
 
-    tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
-    if tradable_arr.shape != (t_len, n_tickers):
-        raise ValueError(
-            f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
-        )
-    if not np.isfinite(clip_val) or float(clip_val) <= 0.0:
-        raise ValueError(f"clip_val must be finite and positive, got {clip_val}")
-    if not np.isfinite(std_floor) or float(std_floor) <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
-
-    floor = float(std_floor)
-    clip_hi = float(clip_val)
-
-    endo_f64 = np.asarray(endo_arr, dtype=np.float64)
-    log_ret = endo_f64[:, :, ret_idx]
-    park_raw = endo_f64[:, :, 1] if d_endo > 1 else np.abs(log_ret)
-    gk_raw = endo_f64[:, :, 2] if d_endo > 2 else park_raw
-
-    valid_bar = (
-        tradable_arr
-        & np.isfinite(log_ret)
-        & np.isfinite(park_raw)
-        & np.isfinite(gk_raw)
-    )
-    safe_ret = np.where(valid_bar, log_ret, 0.0)
-    safe_park = np.where(valid_bar, park_raw, 0.0)
-    safe_gk = np.where(valid_bar, gk_raw, 0.0)
-
-    clean = np.stack(
-        [
-            np.maximum(safe_gk, 0.0),
-            np.maximum(safe_park, 0.0),
-            np.abs(safe_ret),
-            np.maximum(-safe_ret, 0.0),
-            np.maximum(safe_ret, 0.0),
-        ],
-        axis=-1,
-    )  # [T, N, 5]
-    denom = valid_bar.astype(np.float64)[:, :, None]  # [T, N, 1]
-
-    gk_win: dict[int, np.ndarray] = {}
-    park_win: dict[int, np.ndarray] = {}
-    abs_win: dict[int, np.ndarray] = {}
-    neg_win: dict[int, np.ndarray] = {}
-    pos_win: dict[int, np.ndarray] = {}
-
+def compute_stationary_har_features_panel(endo_panel: np.ndarray, is_tradable_panel: np.ndarray, *, clip_val: float = 6.0, std_floor: float = 1e-6, endo_ret_idx: int = 0) -> np.ndarray:
+    endo, trad, t_len, n_tickers, d_endo, ret_idx = _validate_endo_panel(endo_panel, is_tradable_panel, endo_ret_idx)
+    if not np.isfinite(clip_val) or clip_val <= 0.0 or not np.isfinite(std_floor) or std_floor <= 0.0:
+        raise ValueError("Invalid clip_val or std_floor")
+    floor, endo_f64 = float(std_floor), np.asarray(endo, dtype=np.float64)
+    lr = endo_f64[:, :, ret_idx]
+    pk = endo_f64[:, :, 1] if d_endo > 1 else np.abs(lr)
+    gk = endo_f64[:, :, 2] if d_endo > 2 else pk
+    vb = trad & np.isfinite(lr) & np.isfinite(pk) & np.isfinite(gk)
+    sr, sp, sg = np.where(vb, lr, 0.0), np.where(vb, pk, 0.0), np.where(vb, gk, 0.0)
+    clean = np.stack([np.maximum(sg, 0.0), np.maximum(sp, 0.0), np.abs(sr), np.maximum(-sr, 0.0), np.maximum(sr, 0.0)], axis=-1)
+    denom = vb.astype(np.float64)[:, :, None]
+    gw, pw, aw, nw, posw = {}, {}, {}, {}, {}
     for w in HAR_WINDOWS:
-        if w == 1:
-            roll_mean = clean
-        else:
-            pad_num = np.pad(clean, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
-            pad_den = np.pad(denom, ((w - 1, 0), (0, 0), (0, 0)), mode="constant")
-            win_num = np.lib.stride_tricks.sliding_window_view(pad_num, w, axis=0).sum(axis=-1)
-            win_den = np.lib.stride_tricks.sliding_window_view(pad_den, w, axis=0).sum(axis=-1)
-            roll_mean = np.where(win_den > 0.0, win_num / np.maximum(win_den, 1.0), 0.0)
-
-        gk_win[w] = np.maximum(roll_mean[:, :, 0], floor)
-        park_win[w] = np.maximum(roll_mean[:, :, 1], floor)
-        abs_win[w] = np.maximum(roll_mean[:, :, 2], 0.0)
-        neg_win[w] = np.maximum(roll_mean[:, :, 3], 0.0)
-        pos_win[w] = np.maximum(roll_mean[:, :, 4], 0.0)
-
-    feats = np.stack(
-        [
-            np.log(gk_win[1] / gk_win[22]),
-            np.log(gk_win[2] / gk_win[22]),
-            np.log(gk_win[5] / gk_win[22]),
-            np.log(gk_win[1] / gk_win[5]),
-            np.log(park_win[1] / park_win[22]),
-            np.log(park_win[2] / park_win[22]),
-            np.log(park_win[5] / park_win[22]),
-            np.log(park_win[1] / park_win[5]),
-            np.log((abs_win[1] + floor) / gk_win[22]),
-            np.log((abs_win[5] + floor) / gk_win[22]),
-            np.log((abs_win[22] + floor) / gk_win[22]),
-            np.log(gk_win[1] / park_win[1]),
-            np.log(gk_win[5] / park_win[5]),
-            (neg_win[1] - pos_win[1]) / gk_win[22],
-            (neg_win[5] - pos_win[5]) / gk_win[22],
-            (neg_win[22] - pos_win[22]) / gk_win[22],
-        ],
-        axis=-1,
-    )
+        rm = _causal_roll_mean(clean, denom, w)
+        gw[w], pw[w], aw[w], nw[w], posw[w] = np.maximum(rm[:, :, 0], floor), np.maximum(rm[:, :, 1], floor), np.maximum(rm[:, :, 2], 0.0), np.maximum(rm[:, :, 3], 0.0), np.maximum(rm[:, :, 4], 0.0)
+    feats = np.stack([np.log(gw[1] / gw[22]), np.log(gw[2] / gw[22]), np.log(gw[5] / gw[22]), np.log(gw[1] / gw[5]), np.log(pw[1] / pw[22]), np.log(pw[2] / pw[22]), np.log(pw[5] / pw[22]), np.log(pw[1] / pw[5]), np.log((aw[1] + floor) / gw[22]), np.log((aw[5] + floor) / gw[22]), np.log((aw[22] + floor) / gw[22]), np.log(gw[1] / pw[1]), np.log(gw[5] / pw[5]), (nw[1] - posw[1]) / gw[22], (nw[5] - posw[5]) / gw[22], (nw[22] - posw[22]) / gw[22]], axis=-1)
     assert feats.shape == (t_len, n_tickers, HAR_FEATURE_DIM)
-    out = np.clip(feats, -clip_hi, clip_hi)
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return np.ascontiguousarray(np.clip(feats, -float(clip_val), float(clip_val)), dtype=np.float32)
 
 
-def compute_causal_prefix_vol_panel(
-    endo_panel: np.ndarray,
-    is_tradable_panel: np.ndarray | None = None,
-    *,
-    mode: Literal["ewma_full", "pdv_asym"] = "ewma_full",
-    ewma_span: int = 20,
-    std_floor: float = 1e-6,
-    endo_ret_idx: int = 0,
-    asym_w0: float = 0.70,
-    asym_w_neg: float = 0.60,
-) -> np.ndarray:
-    """Compute strictly causal full-history prefix volatility ``[T, N]`` (``float64``).
-
-    Grounded in:
-    - [models/probabilistic_finance/Liu_2025_Path_Dependent_Realized_Volatility_HAR_PD.pdf | pp. 5-6 | Eqs. (5)-(6)]
-    - [models/architecture_audit/Liu_Luger_2026_Quantile_Scale_Dynamics_VaR_ES.pdf | pp. 9-10 | Eqs. (12)-(13)]
-
-    Computes ``sigma_{t, k} = max(sqrt(v_hat_{t, k}), std_floor)`` over ``t = 0 .. T - 1``
-    with ``alpha = 2 / (ewma_span + 1)``. Before a ticker's first valid (tradable and finite)
-    bar, outputs ``std_floor``. Non-tradable or non-finite bars carry forward ``v_hat_{t-1, k}``
-    without updating on synthetic zeros.
-    """
-    endo_arr = np.asarray(endo_panel)
-    if endo_arr.ndim != 3:
-        raise ValueError(f"endo_panel must be 3D [T, N, d_endo], got {endo_arr.shape}")
-    t_len, n_tickers, d_endo = endo_arr.shape
-    if t_len < 1 or n_tickers < 1 or d_endo < 1:
-        raise ValueError(f"endo_panel dimensions must be positive, got {endo_arr.shape}")
-    ret_idx = int(endo_ret_idx)
-    if not 0 <= ret_idx < d_endo:
-        raise ValueError(f"endo_ret_idx {ret_idx} out of bounds for d_endo={d_endo}")
-
-    if is_tradable_panel is None:
-        tradable_arr = np.ones((t_len, n_tickers), dtype=bool)
-    else:
-        tradable_arr = np.asarray(is_tradable_panel, dtype=bool)
-        if tradable_arr.shape != (t_len, n_tickers):
-            raise ValueError(
-                f"is_tradable_panel must have shape ({t_len}, {n_tickers}), got {tradable_arr.shape}"
-            )
-
-    if mode not in ("ewma_full", "pdv_asym"):
-        raise ValueError(f"mode must be 'ewma_full' or 'pdv_asym', got {mode!r}")
-    span = int(ewma_span)
-    if span < 1:
-        raise ValueError(f"ewma_span must be >= 1, got {ewma_span}")
-    floor = float(std_floor)
-    if not np.isfinite(floor) or floor <= 0.0:
-        raise ValueError(f"std_floor must be finite and positive, got {std_floor}")
-    w0 = float(asym_w0)
-    if not np.isfinite(w0) or w0 <= 0.0:
-        raise ValueError(f"asym_w0 must be finite and positive, got {asym_w0}")
-    w_neg = float(asym_w_neg)
-    if not np.isfinite(w_neg) or w_neg < 0.0:
-        raise ValueError(f"asym_w_neg must be finite and >= 0.0, got {asym_w_neg}")
-
-    alpha = 2.0 / (float(span) + 1.0)
-    one_minus_alpha = 1.0 - alpha
-
-    returns = np.asarray(endo_arr[:, :, ret_idx], dtype=np.float64)
-    valid = tradable_arr & np.isfinite(returns)
-
-    initialized = np.zeros(n_tickers, dtype=bool)
-    v_curr = np.zeros(n_tickers, dtype=np.float64)
+def compute_causal_prefix_vol_panel(endo_panel: np.ndarray, is_tradable_panel: np.ndarray | None = None, *, mode: Literal["ewma_full", "pdv_asym"] = "ewma_full", ewma_span: int = 20, std_floor: float = 1e-6, endo_ret_idx: int = 0, asym_w0: float = 0.70, asym_w_neg: float = 0.60) -> np.ndarray:
+    endo, trad, t_len, n_tickers, _, ret_idx = _validate_endo_panel(endo_panel, is_tradable_panel, endo_ret_idx)
+    if mode not in ("ewma_full", "pdv_asym") or int(ewma_span) < 1 or not np.isfinite(std_floor) or std_floor <= 0.0 or not np.isfinite(asym_w0) or asym_w0 <= 0.0 or not np.isfinite(asym_w_neg) or asym_w_neg < 0.0:
+        raise ValueError("Invalid compute_causal_prefix_vol_panel parameters")
+    floor, alpha = float(std_floor), 2.0 / (float(int(ewma_span)) + 1.0)
+    returns = np.asarray(endo[:, :, ret_idx], dtype=np.float64)
+    valid, init, v_curr = trad & np.isfinite(returns), np.zeros(n_tickers, dtype=bool), np.zeros(n_tickers, dtype=np.float64)
     out = np.full((t_len, n_tickers), floor, dtype=np.float64)
-
     for t in range(t_len):
-        v_mask = valid[t]
-        if v_mask.any():
-            r_t = np.where(v_mask, returns[t], 0.0)
-            r_sq = r_t * r_t
-            if mode == "pdv_asym":
-                r_sq = (w0 + w_neg * (r_t < 0.0)) * r_sq
-            first_mask = v_mask & (~initialized)
-            update_mask = v_mask & initialized
-            v_curr = np.where(
-                first_mask,
-                r_sq,
-                np.where(update_mask, one_minus_alpha * v_curr + alpha * r_sq, v_curr),
-            )
-            initialized = initialized | first_mask
-        out[t] = np.where(
-            initialized,
-            np.maximum(np.sqrt(np.maximum(v_curr, 0.0)), floor),
-            floor,
-        )
-
-    assert out.shape == (t_len, n_tickers)
+        vm = valid[t]
+        if vm.any():
+            rt = np.where(vm, returns[t], 0.0)
+            rsq = (float(asym_w0) + float(asym_w_neg) * (rt < 0.0)) * (rt * rt) if mode == "pdv_asym" else (rt * rt)
+            v_curr = np.where(vm & (~init), rsq, np.where(vm & init, (1.0 - alpha) * v_curr + alpha * rsq, v_curr))
+            init = init | vm
+        out[t] = np.where(init, np.maximum(np.sqrt(np.maximum(v_curr, 0.0)), floor), floor)
     return np.ascontiguousarray(out, dtype=np.float64)

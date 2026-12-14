@@ -18,23 +18,17 @@ def resolve_device(device_cfg: str) -> torch.device:
 
 
 def log_torch_device(device: torch.device, *, role: str = "train") -> None:
-    log.info("%s device: %s", role, device)
-    log.info("torch.cuda.is_available=%s", torch.cuda.is_available())
+    log.info("%s device: %s (cuda=%s)", role, device, torch.cuda.is_available())
     if device.type != "cuda":
         log.warning("%s is on CPU — embeddings/train will not use the GPU", role)
         return
     idx = device.index if device.index is not None else 0
-    log.info("GPU name: %s", torch.cuda.get_device_name(idx))
     cap = torch.cuda.get_device_capability(idx)
-    log.info("CUDA capability: %s.%s", cap[0], cap[1])
+    log.info("GPU: %s (CUDA %s.%s)", torch.cuda.get_device_name(idx), cap[0], cap[1])
 
 
 def log_cuda_memory(tag: str) -> None:
     if not torch.cuda.is_available():
-        log.info("%s CUDA mem: n/a (no CUDA)", tag)
         return
-    allocated = torch.cuda.memory_allocated() / (1024**2)
-    reserved = torch.cuda.memory_reserved() / (1024**2)
-    log.info("%s CUDA mem allocated=%.1f MiB reserved=%.1f MiB", tag, allocated, reserved)
-    if allocated < 1.0:
-        log.warning("%s CUDA allocated < 1 MiB — tensors may still be on CPU", tag)
+    alloc, res = torch.cuda.memory_allocated() / (1024**2), torch.cuda.memory_reserved() / (1024**2)
+    log.info("%s CUDA mem allocated=%.1f MiB reserved=%.1f MiB", tag, alloc, res)
