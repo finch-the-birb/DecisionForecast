@@ -95,21 +95,21 @@ def test_declarative_matrix_runner_specs_sha_resume_and_dry_run_cli(
     all_jobs = matrix_mod.build_stage1_matrix_jobs(runs_dir=tmp_path / "runs", outputs_root=tmp_path / "out")
     neural_jobs = [j for j in all_jobs if j.runner == "neural"]
     econ_jobs = [j for j in all_jobs if j.runner == "econometric"]
-    assert len(all_jobs) == 291 and len(neural_jobs) == 276 and len(econ_jobs) == 15
+    assert len(all_jobs) == 303 and len(neural_jobs) == 276 and len(econ_jobs) == 27
 
     # Verify resume partitioning checks status=='ok', nan_detected==False, and git SHA match
     sub_jobs = matrix_mod.build_stage1_matrix_jobs(
         groups=["econometric_baselines"], folds=[3], runs_dir=tmp_path / "runs", outputs_root=tmp_path / "out",
     )
-    assert len(sub_jobs) == 5
+    assert len(sub_jobs) == 9
     head_sha = resolve_git_sha(matrix_mod.REPO_ROOT)
     write_run_summary(sub_jobs[0].run_id, {"cal_crps": 0.02}, status="ok", nan_detected=False, runs_dir=tmp_path / "runs")
 
     pending, skipped = matrix_mod.partition_resume_jobs(sub_jobs, expected_git_sha=head_sha)
-    assert len(skipped) == 1 and skipped[0].run_id == sub_jobs[0].run_id and len(pending) == 4
+    assert len(skipped) == 1 and skipped[0].run_id == sub_jobs[0].run_id and len(pending) == 8
 
     pending_mismatch, skipped_mismatch = matrix_mod.partition_resume_jobs(sub_jobs, expected_git_sha="deadbeef0000")
-    assert len(skipped_mismatch) == 0 and len(pending_mismatch) == 5
+    assert len(skipped_mismatch) == 0 and len(pending_mismatch) == 9
 
     rc = matrix_mod.main([
         "--dry-run",

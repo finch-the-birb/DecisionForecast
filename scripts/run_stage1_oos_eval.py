@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pandas as pd
+import pandas as pd  # type: ignore[import-untyped]
 import torch
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 from src.data.selective_norm import (
     FrozenGJRAnchorPanel,
@@ -22,9 +22,18 @@ from src.data.stage1_cache import load_stage1_panel_cache, stage1_panel_cache_pa
 from src.data.walk_forward import (
     DEFAULT_FOLDS,
     EMBARGO_BARS,
+    FourStageFoldWindows,
     stage1_walk_forward_splits,
 )
-from src.evaluation.asymmetric_cqr_aci import CALIBRATION_MODES
+from src.evaluation.asymmetric_cqr_aci import (
+    _TAIL_SHIFT_MODES,
+    CALIBRATION_MODES,
+    UNIFIED_CAL_SCALE_MODES,
+    ScoreScaleMode,
+    compute_shared_ewma_calibration_scale,
+    evaluate_aci_gamma_grid,
+)
+from src.evaluation.econometric_tests import VALID_HAC_MODES
 from src.evaluation.oos_pipeline import (
     FoldPredictions,
     run_oos_evaluation_and_emit_summary,
@@ -115,116 +124,98 @@ def _read_optional_fold_split_hints(fold_dir: Path | None) -> tuple[int | None, 
     return None, EMBARGO_BARS
 
 
-def reconstruct_fold_anchor_gjr_sigma(
-    data_root: Path,
-    *,
-    ticker_set: str,
-    fold_id: int,
-    t_val2: int,
-    t_test: int,
-    n_tickers: int,
-    horizon: int,
-    fold_dir: Path | None = None,
-    anchor_cache: dict[tuple[Any, ...], Any] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Reconstruct exact causal 3D ``[T_val2, N, H]`` & ``[T_test, N, H]`` ``anchor_gjr_sigma``."""
+def _load_aligned_fold_panel(
+    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    n_tickers: int, horizon: int, fold_dir: Path | None, anchor_cache: dict[tuple[Any, ...], Any] | None,
+) -> tuple[Path, pd.DatetimeIndex, np.ndarray, np.ndarray, FourStageFoldWindows]:
     if fold_id < 1 or fold_id > len(DEFAULT_FOLDS):
         raise ValueError(f"Unsupported Stage 1 fold_id={fold_id}; expected 1..{len(DEFAULT_FOLDS)}")
     cache_path = _resolve_panel_cache_file(Path(data_root), ticker_set, fold_id)
     if not cache_path.is_file():
-        raise FileNotFoundError(
-            f"Stage 1 panel cache not found at {cache_path} for reconstructing anchor_gjr_sigma"
-        )
-
-    resolved_cache_path = cache_path.resolve()
-    slice_key = ("slice", str(resolved_cache_path), int(fold_id), int(t_val2), int(t_test), int(n_tickers), int(horizon))
-    if anchor_cache is not None and slice_key in anchor_cache:
-        cached_pair = anchor_cache[slice_key]
-        return cached_pair[0], cached_pair[1]
-
-    panel_key = ("panel", str(resolved_cache_path))
+        raise FileNotFoundError(f"Stage 1 panel cache not found at {cache_path}")
+    resolved = cache_path.resolve()
+    panel_key = ("panel", str(resolved))
     if anchor_cache is not None and panel_key in anchor_cache:
         panel = anchor_cache[panel_key]
     else:
         panel = load_stage1_panel_cache(cache_path)
         if anchor_cache is not None:
             anchor_cache[panel_key] = panel
-
     calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
     endo_panel = np.asarray(panel["endo_panel"], dtype=np.float32)
     is_tradable_panel = np.asarray(panel["is_tradable_panel"], dtype=bool)
     if endo_panel.shape[1] != n_tickers:
-        raise ValueError(
-            f"Cached panel tickers N={endo_panel.shape[1]} in {cache_path} do not match prediction N={n_tickers}"
-        )
-
+        raise ValueError(f"Cached panel tickers N={endo_panel.shape[1]} in {cache_path} != prediction N={n_tickers}")
     hint_lb, embargo = _read_optional_fold_split_hints(fold_dir)
-    candidate_lbs: list[int] = []
-    if hint_lb is not None and hint_lb >= 1:
-        candidate_lbs.append(hint_lb)
-    for lb in (96, 60, 36, 20, 10, 5, 1):
-        if lb not in candidate_lbs:
-            candidate_lbs.append(lb)
-
-    selected_fw = None
-    fallback_fw = None
-    for lb in candidate_lbs:
+    cands = ([hint_lb] if (hint_lb is not None and hint_lb >= 1) else []) + [lb for lb in (96, 60, 36, 20, 10, 5, 1) if lb != hint_lb]
+    selected_fw: FourStageFoldWindows | None = None
+    fallback_fw: FourStageFoldWindows | None = None
+    for lb in cands:
         try:
-            fw = stage1_walk_forward_splits(
-                calendar,
-                horizon=int(horizon),
-                embargo=int(embargo),
-                lookback=int(lb),
-                folds=(DEFAULT_FOLDS[int(fold_id) - 1],),
-            )[0]
+            fw = stage1_walk_forward_splits(calendar, horizon=int(horizon), embargo=int(embargo), lookback=int(lb), folds=(DEFAULT_FOLDS[int(fold_id) - 1],))[0]
         except ValueError:
             continue
         if int(fw.val2_end_idx.size) == int(t_val2) and int(fw.test_end_idx.size) == int(t_test):
             selected_fw = fw
             break
-        if (
-            fallback_fw is None
-            and int(fw.val2_end_idx.size) >= int(t_val2)
-            and int(fw.test_end_idx.size) >= int(t_test)
-        ):
+        if fallback_fw is None and int(fw.val2_end_idx.size) >= int(t_val2) and int(fw.test_end_idx.size) >= int(t_test):
             fallback_fw = fw
-
     fw_use = selected_fw if selected_fw is not None else fallback_fw
     if fw_use is None:
-        raise ValueError(
-            f"Could not align fold {fold_id} splits in {cache_path} to T_val2={t_val2}, T_test={t_test}"
-        )
+        raise ValueError(f"Could not align fold {fold_id} splits in {cache_path} to T_val2={t_val2}, T_test={t_test}")
+    return resolved, calendar, endo_panel, is_tradable_panel, fw_use
 
+
+def reconstruct_fold_anchor_gjr_sigma(
+    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    n_tickers: int, horizon: int, fold_dir: Path | None = None,
+    anchor_cache: dict[tuple[Any, ...], Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct exact causal 3D ``[T_val2, N, H]`` & ``[T_test, N, H]`` ``anchor_gjr_sigma``."""
+    resolved, calendar, endo_panel, is_tradable_panel, fw_use = _load_aligned_fold_panel(
+        data_root, ticker_set=ticker_set, fold_id=fold_id, t_val2=t_val2, t_test=t_test,
+        n_tickers=n_tickers, horizon=horizon, fold_dir=fold_dir, anchor_cache=anchor_cache,
+    )
+    slice_key = ("slice", str(resolved), int(fold_id), int(t_val2), int(t_test), int(n_tickers), int(horizon))
+    if anchor_cache is not None and slice_key in anchor_cache:
+        cached_pair = anchor_cache[slice_key]
+        return cached_pair[0], cached_pair[1]
     train_last = int(fw_use.train_end_idx.max())
-    anchor_key = ("anchor", str(resolved_cache_path), int(fold_id), train_last, int(horizon))
+    anchor_key = ("anchor", str(resolved), int(fold_id), train_last, int(horizon))
     if anchor_cache is not None and anchor_key in anchor_cache:
         anchor_panel: FrozenGJRAnchorPanel = anchor_cache[anchor_key]
     else:
         train_mask = np.zeros(len(calendar), dtype=bool)
         train_mask[:train_last] = True
-        anchor_panel = precompute_frozen_gjr_anchor_panel(
-            endo_panel,
-            is_tradable_panel,
-            train_mask,
-            horizon=int(horizon),
-            quantiles=STAGE1_QUANTILES,
-        )
+        anchor_panel = precompute_frozen_gjr_anchor_panel(endo_panel, is_tradable_panel, train_mask, horizon=int(horizon), quantiles=STAGE1_QUANTILES)
         if anchor_cache is not None:
             anchor_cache[anchor_key] = anchor_panel
-
-    val2_origins = fw_use.val2_end_idx[: int(t_val2)] - 1
-    test_origins = fw_use.test_end_idx[: int(t_test)] - 1
-    sigma_val2 = np.maximum(
-        np.asarray(anchor_panel.anchor_gjr_sigma[val2_origins], dtype=np.float64),
-        1e-6,
-    )
-    sigma_test = np.maximum(
-        np.asarray(anchor_panel.anchor_gjr_sigma[test_origins], dtype=np.float64),
-        1e-6,
-    )
+    sigma_val2 = np.maximum(np.asarray(anchor_panel.anchor_gjr_sigma[fw_use.val2_end_idx[: int(t_val2)] - 1], dtype=np.float64), 1e-6)
+    sigma_test = np.maximum(np.asarray(anchor_panel.anchor_gjr_sigma[fw_use.test_end_idx[: int(t_test)] - 1], dtype=np.float64), 1e-6)
     if anchor_cache is not None:
         anchor_cache[slice_key] = (sigma_val2, sigma_test)
     return sigma_val2, sigma_test
+
+
+def reconstruct_fold_shared_ewma_scale(
+    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    n_tickers: int, horizon: int, fold_dir: Path | None = None,
+    anchor_cache: dict[tuple[Any, ...], Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct shared causal EWMA ``sqrt(h)*sigma_EWMA`` scale ``[T_val2, N, H]`` & ``[T_test, N, H]``."""
+    resolved, _, endo_panel, is_tradable_panel, fw_use = _load_aligned_fold_panel(
+        data_root, ticker_set=ticker_set, fold_id=fold_id, t_val2=t_val2, t_test=t_test,
+        n_tickers=n_tickers, horizon=horizon, fold_dir=fold_dir, anchor_cache=anchor_cache,
+    )
+    ewma_key = ("ewma_full", str(resolved), int(horizon))
+    if anchor_cache is not None and ewma_key in anchor_cache:
+        ewma_full: np.ndarray = anchor_cache[ewma_key]
+    else:
+        rets_2d = np.where(is_tradable_panel, endo_panel[:, :, 0].astype(np.float64), np.nan)
+        ewma_full = compute_shared_ewma_calibration_scale(rets_2d, horizon=int(horizon))
+        if anchor_cache is not None:
+            anchor_cache[ewma_key] = ewma_full
+    return ewma_full[fw_use.val2_end_idx[: int(t_val2)] - 1], ewma_full[fw_use.test_end_idx[: int(t_test)] - 1]
 
 
 def _extract_bundle_sigma(bundle: dict[str, Any], fallback_key: str) -> np.ndarray | None:
@@ -325,115 +316,61 @@ def _parse_anchor_horizons(raw: str) -> tuple[int, ...]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Run Stage 1 fold-isolated CQR+ACI OOS stitching and econometric evaluation."
-    )
-    parser.add_argument(
-        "--run-id",
-        required=True,
-        help="Run identifier for artifacts/runs/<run_id>/{summary.json,oos_report.json}.",
-    )
-    parser.add_argument(
-        "--model-spec",
-        nargs="+",
-        action="extend",
-        required=True,
-        help="Model fold directories as NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR.",
-    )
-    parser.add_argument(
-        "--reference-model",
-        default=None,
-        help="Reference model name for pairwise DM/GW tests (defaults to first --model-spec).",
-    )
-    parser.add_argument(
-        "--runs-dir",
-        type=Path,
-        default=Path("artifacts/runs"),
-        help="Output root directory for run summaries (default: artifacts/runs).",
-    )
-    parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.10,
-        help="Two-sided miscoverage level (default: 0.10 -> beta=0.05 per tail).",
-    )
-    parser.add_argument(
-        "--gamma",
-        type=float,
-        default=0.005,
-        help="Online ACI step size (default: 0.005).",
-    )
-    parser.add_argument(
-        "--window-size",
-        type=int,
-        default=250,
-        help="Rolling conformal residual window size M (default: 250).",
-    )
-    parser.add_argument(
-        "--calibration-mode",
-        choices=("raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"),
-        default="asymmetric_cqr_aci",
-        help=(
-            "Axis 4 calibration mode: raw (C0), static_split_cqr (C1), "
-            "asymmetric_cqr_aci (C2, default), or vol_scaled_cqr_aci."
-        ),
-    )
-    parser.add_argument(
-        "--score-scale-mode",
-        choices=("none", "spread", "sigma"),
-        default="none",
-        help="Optional conformity score scale normalization: none (default), spread, or sigma.",
-    )
-    parser.add_argument(
-        "--tail-mode",
-        choices=("flat", "proportional", "endpoint_only"),
-        default="flat",
-        help="Tail quantile shift rule: flat (default), proportional, or endpoint_only.",
-    )
-    parser.add_argument(
-        "--data-root",
-        type=Path,
-        default=None,
-        help="Optional FNSPID data root to reconstruct 3D anchor_gjr_sigma per fold when score_scale_mode=sigma.",
-    )
-    parser.add_argument(
-        "--ticker-set",
-        default="paper",
-        help="Stage 1 panel cache ticker_set name when --data-root is supplied (default: paper).",
-    )
-    parser.add_argument(
-        "--mc-samples",
-        type=int,
-        default=500,
-        help="Monte-Carlo draws for non-overlapping CC/DQ HMP tests (default: 500).",
-    )
-    parser.add_argument(
-        "--n-boot",
-        type=int,
-        default=1000,
-        help="Block bootstrap replications for Hansen MCS (default: 1000).",
-    )
-    parser.add_argument(
-        "--anchor-horizons",
-        default="1,5,10",
-        help="Comma-separated 1-based anchor horizons (default: 1,5,10).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="Deterministic PRNG seed for Monte-Carlo HMP and MCS bootstrap (default: 0).",
-    )
+    parser = argparse.ArgumentParser(description="Run Stage 1 fold-isolated CQR+ACI OOS stitching and econometric evaluation.")
+    parser.add_argument("--run-id", required=True, help="Run identifier for artifacts/runs/<run_id>/{summary.json,oos_report.json}.")
+    parser.add_argument("--model-spec", nargs="+", action="extend", required=True, help="Model fold directories as NAME=FOLD1_DIR,FOLD2_DIR,FOLD3_DIR.")
+    parser.add_argument("--reference-model", default=None, help="Primary reference model name for pairwise DM/GW tests.")
+    parser.add_argument("--reference-models", nargs="*", default=None, help="Optional additional reference model names for multi-reference DM/GW suites.")
+    parser.add_argument("--runs-dir", type=Path, default=Path("artifacts/runs"), help="Output root directory for run summaries.")
+    parser.add_argument("--alpha", type=float, default=0.10, help="Two-sided miscoverage level (default: 0.10 -> beta=0.05 per tail).")
+    parser.add_argument("--gamma", type=float, default=0.005, help="Online ACI step size (default: 0.005).")
+    parser.add_argument("--aci-gamma-grid", default=None, help="Optional comma-separated ACI gamma grid (e.g. 0.0,0.002,0.005,0.01).")
+    parser.add_argument("--window-size", type=int, default=250, help="Rolling conformal residual window size M (default: 250).")
+    parser.add_argument("--calibration-mode", choices=("raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"), default="asymmetric_cqr_aci", help="Axis 4 calibration mode.")
+    parser.add_argument("--score-scale-mode", choices=("none", "spread", "sigma"), default="none", help="Conformity score scale normalization.")
+    parser.add_argument("--unified-cal-scale", choices=UNIFIED_CAL_SCALE_MODES, default="model_native", help="Scale source: model_native or ewma_shared.")
+    parser.add_argument("--pool-shrink-lambda", type=float, default=0.0, help="Panel conformal quantile shrinkage lambda in [0, 1] (default: 0.0).")
+    parser.add_argument("--non-overlapping-blocks", action="store_true", help="Thin conformal score buffer to non-overlapping stride-h blocks.")
+    parser.add_argument("--tail-mode", choices=_TAIL_SHIFT_MODES, default="flat", help="Tail quantile shift rule (flat, proportional, endpoint_only, left_tail_smooth).")
+    parser.add_argument("--hac-mode", choices=VALID_HAC_MODES, default="auto_nw94", help="HAC lag rule for DM/GW/Z2 (default: auto_nw94).")
+    parser.add_argument("--no-hln-adjust", action="store_true", help="Disable Harvey-Leybourne-Newbold finite-sample DM scaling.")
+    parser.add_argument("--data-root", type=Path, default=None, help="Optional FNSPID data root for anchor_gjr_sigma or ewma_shared reconstruction.")
+    parser.add_argument("--ticker-set", default="paper", help="Stage 1 panel cache ticker_set name when --data-root is supplied.")
+    parser.add_argument("--mc-samples", type=int, default=500, help="Monte-Carlo draws for non-overlapping CC/DQ HMP tests.")
+    parser.add_argument("--n-boot", type=int, default=1000, help="Block bootstrap replications for Hansen MCS.")
+    parser.add_argument("--anchor-horizons", default="1,5,10", help="Comma-separated 1-based anchor horizons (default: 1,5,10).")
+    parser.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed for Monte-Carlo HMP and MCS bootstrap.")
     return parser
 
 
+def _eval_model_gamma_grid(
+    folds: Sequence[FoldPredictions], gammas: Sequence[float], *, alpha: float, window_size: int,
+    eff_sm: ScoreScaleMode, tail_mode: Any, pool_shrink_lambda: float, non_overlapping_blocks: bool,
+    shared_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] | None,
+) -> dict[str, Any]:
+    by_fold: dict[str, dict[str, dict[str, float]]] = {}
+    for fold in folds:
+        sc, st = shared_by_fold[fold.fold_id] if (shared_by_fold is not None and fold.fold_id in shared_by_fold) else (fold.sigma_cal, fold.sigma_test)
+        if eff_sm != "sigma":
+            sc = st = None
+        by_fold[f"fold_{fold.fold_id}"] = evaluate_aci_gamma_grid(
+            fold.val2_preds, fold.val2_targets, fold.test_preds, fold.test_targets, gammas=gammas,
+            quantiles=STAGE1_QUANTILES, alpha=alpha, window_size=window_size, valid_cal=fold.val2_valid,
+            valid_test=fold.test_valid, score_scale_mode=eff_sm, scale_cal=sc, scale_test=st,
+            tail_mode=tail_mode, pool_shrink_lambda=pool_shrink_lambda, non_overlapping_blocks=non_overlapping_blocks,
+        )
+    first_f = next(iter(by_fold.values()))
+    agg: dict[str, Any] = {
+        gk: {mk: float(np.mean([fg[gk][mk] for fg in by_fold.values()])) for mk in g_rec}
+        for gk, g_rec in first_f.items()
+    }
+    agg["by_fold"] = by_fold
+    return agg
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-    )
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
 
     summary_emitted = False
     try:
@@ -444,56 +381,63 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(f"Duplicate model name {name!r} in --model-spec")
             model_specs[name] = fold_dirs
 
-        reference_model = (
-            str(args.reference_model).strip()
-            if args.reference_model is not None
-            else next(iter(model_specs.keys()))
-        )
-        if reference_model not in model_specs:
-            raise KeyError(
-                f"--reference-model {reference_model!r} not found in {list(model_specs.keys())}"
-            )
+        reference_model = str(args.reference_model).strip() if args.reference_model is not None else next(iter(model_specs.keys()))
+        extra_refs = [p.strip() for raw in (args.reference_models or ()) for p in str(raw).split(",") if p.strip()]
+        for ref in [reference_model, *extra_refs]:
+            if ref not in model_specs:
+                raise KeyError(f"Reference model {ref!r} not found in {list(model_specs.keys())}")
 
         anchor_horizons = _parse_anchor_horizons(args.anchor_horizons)
-        calibration_mode = str(args.calibration_mode)
-        if calibration_mode not in CALIBRATION_MODES:
-            raise ValueError(
-                f"Unsupported --calibration-mode {calibration_mode!r}; expected one of {sorted(CALIBRATION_MODES)}"
-            )
+        if str(args.calibration_mode) not in CALIBRATION_MODES:
+            raise ValueError(f"Unsupported --calibration-mode {args.calibration_mode!r}")
+        if args.unified_cal_scale == "ewma_shared" and args.data_root is None:
+            raise ValueError("--data-root is required when --unified-cal-scale=ewma_shared")
+        gamma_grid = tuple(float(x.strip()) for x in str(args.aci_gamma_grid).split(",") if x.strip()) if args.aci_gamma_grid else None
+
         anchor_cache: dict[tuple[Any, ...], Any] = {}
         stitched_by_model: dict[str, dict[str, np.ndarray]] = {}
+        aci_grid_out: dict[str, Any] | None = {} if gamma_grid is not None else None
         for name, fold_dirs in model_specs.items():
             folds = _load_model_folds(
-                fold_dirs,
-                data_root=args.data_root,
-                ticker_set=str(args.ticker_set),
-                score_scale_mode=str(args.score_scale_mode),
-                anchor_cache=anchor_cache,
+                fold_dirs, data_root=args.data_root, ticker_set=str(args.ticker_set),
+                score_scale_mode=str(args.score_scale_mode), anchor_cache=anchor_cache,
             )
+            shared_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+            if args.unified_cal_scale == "ewma_shared":
+                assert args.data_root is not None
+                shared_by_fold = {
+                    fold.fold_id: reconstruct_fold_shared_ewma_scale(
+                        args.data_root, ticker_set=str(args.ticker_set),
+                        fold_id=_infer_fold_id_for_cache(fdir, fold.fold_id, args.data_root, str(args.ticker_set)),
+                        t_val2=int(fold.val2_preds.shape[0]), t_test=int(fold.test_preds.shape[0]),
+                        n_tickers=int(fold.val2_preds.shape[1]), horizon=int(fold.val2_preds.shape[2]),
+                        fold_dir=fdir, anchor_cache=anchor_cache,
+                    )
+                    for fold, fdir in zip(folds, fold_dirs, strict=True)
+                }
             stitched_by_model[name] = stitch_calibrated_oos_folds(
-                folds,
-                quantiles=STAGE1_QUANTILES,
-                alpha=float(args.alpha),
-                gamma=float(args.gamma),
-                window_size=int(args.window_size),
-                calibration_mode=args.calibration_mode,
-                score_scale_mode=args.score_scale_mode,
-                tail_mode=args.tail_mode,
+                folds, quantiles=STAGE1_QUANTILES, alpha=float(args.alpha), gamma=float(args.gamma),
+                window_size=int(args.window_size), calibration_mode=args.calibration_mode,
+                score_scale_mode=args.score_scale_mode, tail_mode=args.tail_mode,
+                pool_shrink_lambda=float(args.pool_shrink_lambda), non_overlapping_blocks=bool(args.non_overlapping_blocks),
+                unified_cal_scale=args.unified_cal_scale, shared_scale_by_fold=shared_by_fold,
             )
+            if gamma_grid is not None and aci_grid_out is not None:
+                eff_sm_val = str(np.asarray(stitched_by_model[name]["effective_score_scale_mode"]).item())
+                eff_sm_lit: ScoreScaleMode = "sigma" if eff_sm_val == "sigma" else ("spread" if eff_sm_val == "spread" else "none")
+                aci_grid_out[name] = _eval_model_gamma_grid(
+                    folds, gamma_grid, alpha=float(args.alpha), window_size=int(args.window_size),
+                    eff_sm=eff_sm_lit, tail_mode=args.tail_mode, pool_shrink_lambda=float(args.pool_shrink_lambda),
+                    non_overlapping_blocks=bool(args.non_overlapping_blocks), shared_by_fold=shared_by_fold,
+                )
 
         summary_emitted = True
         report, summary_path = run_oos_evaluation_and_emit_summary(
-            args.run_id,
-            stitched_by_model,
-            reference_model=reference_model,
-            runs_dir=args.runs_dir,
-            quantiles=STAGE1_QUANTILES,
-            alpha=float(args.alpha),
-            anchor_horizons=anchor_horizons,
-            mc_samples=int(args.mc_samples),
-            n_boot=int(args.n_boot),
-            seed=int(args.seed),
-            tail_mode=args.tail_mode,
+            args.run_id, stitched_by_model, reference_model=reference_model,
+            reference_models=extra_refs or None, runs_dir=args.runs_dir, quantiles=STAGE1_QUANTILES,
+            alpha=float(args.alpha), anchor_horizons=anchor_horizons, mc_samples=int(args.mc_samples),
+            n_boot=int(args.n_boot), seed=int(args.seed), tail_mode=args.tail_mode,
+            hac_mode=args.hac_mode, hln_adjust=not bool(args.no_hln_adjust), aci_gamma_grid=aci_grid_out,
         )
         ref_metrics = report["models"][reference_model]
         log.info(

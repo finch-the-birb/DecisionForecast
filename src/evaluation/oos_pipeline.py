@@ -13,35 +13,16 @@ from typing import Any, Literal
 
 import numpy as np
 
-from src.evaluation.asymmetric_cqr_aci import (
-    _TAIL_SHIFT_MODES,
-    CALIBRATION_MODES,
-    ScoreScaleMode,
-    TailShiftMode,
-    calibrate_panel_asymmetric_cqr_aci,
-    calibrate_panel_raw_passthrough,
-    calibrate_panel_static_split_cqr,
-)
-from src.evaluation.econometric_tests import (
-    acerbi_szekely_z2,
-    holm_bonferroni,
-    model_confidence_set,
-    non_overlapping_hmp_test,
-    panel_diebold_mariano,
-    panel_giacomini_white,
-)
-from src.evaluation.stage1_scoring import (
-    evaluate_stage1_scores,
-    patton_fz0_loss,
-    trapezoidal_crps,
-    trapezoidal_es,
-    winkler_interval_score,
-)
+from src.evaluation import asymmetric_cqr_aci as _cqr
+from src.evaluation import econometric_tests as _et
+from src.evaluation import stage1_scoring as _sc
 from src.models.quantile_losses import STAGE1_QUANTILES
 from src.utils.run_summary import classify_exception_status, write_run_summary
 
 _COMPARISON_METRICS: tuple[str, ...] = ("fz0", "wql", "winkler", "crps")
 _PASS_RATE_ALPHA: float = 0.05
+_FOLD_LABELS: dict[int, str] = {1: "fold_1_2021", 2: "fold_2_2022", 3: "fold_3_2023"}
+_AMBER_PLUS: dict[int, float] = {5: 3.40, 6: 3.50, 7: 3.65, 8: 3.75, 9: 3.85}
 
 
 def _validate_fold_sigma_shape(sigma: np.ndarray, *, t_len: int, n_assets: int, n_horizons: int, name: str) -> None:
@@ -125,11 +106,19 @@ def stitch_calibrated_oos_folds(
     folds: Sequence[FoldPredictions], *, quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10, gamma: float = 0.005, window_size: int = 250,
     calibration_mode: Literal["raw", "static_split_cqr", "asymmetric_cqr_aci", "vol_scaled_cqr_aci"] = "asymmetric_cqr_aci",
-    score_scale_mode: ScoreScaleMode = "none", tail_mode: TailShiftMode = "flat",
+    score_scale_mode: _cqr.ScoreScaleMode = "none", tail_mode: _cqr.TailShiftMode = "flat",
+    pool_shrink_lambda: float = 0.0, non_overlapping_blocks: bool = False,
+    unified_cal_scale: _cqr.UnifiedCalScaleMode = "model_native",
+    shared_scale_by_fold: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> dict[str, np.ndarray]:
     """Calibrate each fold isolated on its own Val-2 split and stitch Test trajectories chronologically."""
-    if not folds or calibration_mode not in CALIBRATION_MODES or score_scale_mode not in ("none", "spread", "sigma") or tail_mode not in _TAIL_SHIFT_MODES:
-        raise ValueError("Invalid folds or calibration/scale/tail mode")
+    lam = float(pool_shrink_lambda)
+    if (
+        not folds or calibration_mode not in _cqr.CALIBRATION_MODES or score_scale_mode not in ("none", "spread", "sigma")
+        or tail_mode not in _cqr._TAIL_SHIFT_MODES or unified_cal_scale not in _cqr.UNIFIED_CAL_SCALE_MODES
+        or not np.isfinite(lam) or not (0.0 <= lam <= 1.0)
+    ):
+        raise ValueError("Invalid folds or calibration/scale/tail/shrinkage parameters")
 
     taus = _validate_quantiles(quantiles)
     seen_ids: set[int] = set()
@@ -150,55 +139,64 @@ def stitch_calibrated_oos_folds(
         if p_dims[2] != taus.size or (ref_shape is not None and p_dims != ref_shape):
             raise ValueError(f"Fold {fid} dims {p_dims} mismatch")
         ref_shape = p_dims
-        has_sig_cal.append(fold.sigma_cal is not None)
+        sig_cal_f, sig_te_f = fold.sigma_cal, fold.sigma_test
+        if unified_cal_scale == "ewma_shared" and shared_scale_by_fold is not None and fid in shared_scale_by_fold:
+            sh_cal, sh_te = shared_scale_by_fold[fid]
+            _validate_fold_sigma_shape(sh_cal, t_len=vp.shape[0], n_assets=p_dims[0], n_horizons=p_dims[1], name="shared_scale_cal")
+            _validate_fold_sigma_shape(sh_te, t_len=tp.shape[0], n_assets=p_dims[0], n_horizons=p_dims[1], name="shared_scale_test")
+            sig_cal_f, sig_te_f = np.asarray(sh_cal, dtype=np.float64), np.asarray(sh_te, dtype=np.float64)
+        has_sig_cal.append(sig_cal_f is not None)
 
         if calibration_mode == "raw":
             eff_modes.append("none")
-            cal_res = calibrate_panel_raw_passthrough(tp, tt, quantiles=taus.tolist(), alpha=alpha, test_valid_mask=tv)
+            cal_res = _cqr.calibrate_panel_raw_passthrough(tp, tt, quantiles=taus.tolist(), alpha=alpha, test_valid_mask=tv)
         else:
-            req_sm: ScoreScaleMode = "spread" if (calibration_mode == "vol_scaled_cqr_aci" and score_scale_mode == "none") else score_scale_mode
-            can_sig = req_sm == "sigma" and fold.sigma_cal is not None and fold.sigma_test is not None
-            eff_sm: ScoreScaleMode = "spread" if (req_sm == "sigma" and not can_sig) else req_sm
+            if unified_cal_scale == "ewma_shared" and score_scale_mode == "none" and sig_cal_f is not None and sig_te_f is not None:
+                req_sm: _cqr.ScoreScaleMode = "sigma"
+            else:
+                req_sm = "spread" if (calibration_mode == "vol_scaled_cqr_aci" and score_scale_mode == "none") else score_scale_mode
+            can_sig = req_sm == "sigma" and sig_cal_f is not None and sig_te_f is not None
+            eff_sm: _cqr.ScoreScaleMode = "spread" if (req_sm == "sigma" and not can_sig) else req_sm
             eff_modes.append(eff_sm)
-            sc_f = fold.sigma_cal if (eff_sm == "sigma" and fold.sigma_cal is not None) else None
-            st_f = fold.sigma_test if (eff_sm == "sigma" and fold.sigma_test is not None) else None
+            sc_f = sig_cal_f if (eff_sm == "sigma" and sig_cal_f is not None) else None
+            st_f = sig_te_f if (eff_sm == "sigma" and sig_te_f is not None) else None
             if calibration_mode == "static_split_cqr":
-                cal_res = calibrate_panel_static_split_cqr(
+                cal_res = _cqr.calibrate_panel_static_split_cqr(
                     vp, vt, tp, tt, quantiles=taus.tolist(), alpha=alpha, val_valid_mask=vv, test_valid_mask=tv,
                     score_scale_mode=eff_sm, scale_cal=sc_f, scale_test=st_f, tail_mode=tail_mode,
+                    pool_shrink_lambda=lam, non_overlapping_blocks=non_overlapping_blocks,
                 )
             else:
-                cal_res = calibrate_panel_asymmetric_cqr_aci(
+                cal_res = _cqr.calibrate_panel_asymmetric_cqr_aci(
                     vp, vt, tp, tt, quantiles=taus.tolist(), alpha=alpha, gamma=gamma, window_size=window_size,
                     valid_cal=vv, valid_test=tv, score_scale_mode=eff_sm, scale_cal=sc_f, scale_test=st_f, tail_mode=tail_mode,
+                    pool_shrink_lambda=lam, non_overlapping_blocks=non_overlapping_blocks,
                 )
         assert cal_res.quantiles_cal is not None and cal_res.es_cal is not None
-        parts["raw_preds"].append(tp)
-        parts["cal_preds"].append(np.asarray(cal_res.quantiles_cal, dtype=np.float64))
-        parts["targets"].append(tt)
-        parts["valid_mask"].append(tv)
-        parts["lower_cal"].append(np.asarray(cal_res.lower_cal, dtype=np.float64))
-        parts["upper_cal"].append(np.asarray(cal_res.upper_cal, dtype=np.float64))
-        parts["es_cal"].append(np.asarray(cal_res.es_cal, dtype=np.float64))
-        parts["eta_left"].append(np.asarray(cal_res.eta_left, dtype=np.float64))
-        parts["eta_right"].append(np.asarray(cal_res.eta_right, dtype=np.float64))
-        parts["alpha_left_traj"].append(np.asarray(cal_res.alpha_left_traj, dtype=np.float64))
-        parts["alpha_right_traj"].append(np.asarray(cal_res.alpha_right_traj, dtype=np.float64))
-        parts["fold_ids"].append(np.full(int(tp.shape[0]), fid, dtype=np.int64))
+        for pk, pv in (
+            ("raw_preds", tp), ("cal_preds", np.asarray(cal_res.quantiles_cal, dtype=np.float64)), ("targets", tt),
+            ("valid_mask", tv), ("lower_cal", np.asarray(cal_res.lower_cal, dtype=np.float64)), ("upper_cal", np.asarray(cal_res.upper_cal, dtype=np.float64)),
+            ("es_cal", np.asarray(cal_res.es_cal, dtype=np.float64)), ("eta_left", np.asarray(cal_res.eta_left, dtype=np.float64)),
+            ("eta_right", np.asarray(cal_res.eta_right, dtype=np.float64)), ("alpha_left_traj", np.asarray(cal_res.alpha_left_traj, dtype=np.float64)),
+            ("alpha_right_traj", np.asarray(cal_res.alpha_right_traj, dtype=np.float64)), ("fold_ids", np.full(int(tp.shape[0]), fid, dtype=np.int64)),
+        ):
+            parts[pk].append(pv)
         has_mv.append(fold.msg_vol_test is not None)
         if fold.msg_vol_test is not None:
             parts["msg_vol"].append(np.asarray(fold.msg_vol_test, dtype=np.float64))
-        has_sig.append(fold.sigma_test is not None)
-        if fold.sigma_test is not None:
-            parts["sigma"].append(_reduce_sigma_to_1d(fold.sigma_test, tv, name="sigma_test"))
+        has_sig.append(sig_te_f is not None)
+        if sig_te_f is not None:
+            parts["sigma"].append(_reduce_sigma_to_1d(sig_te_f, tv, name="sigma_test"))
 
     if (any(has_mv) and not all(has_mv)) or (any(has_sig) and not all(has_sig)):
         raise ValueError("msg_vol_test and sigma_test must be provided for either all folds or none")
     res_eff = eff_modes[0] if (eff_modes and len(set(eff_modes)) == 1) else ("spread" if "spread" in eff_modes else score_scale_mode)
     stitched: dict[str, np.ndarray] = {k: np.concatenate(parts[k], axis=0) for k in ("raw_preds", "cal_preds", "targets", "valid_mask", "lower_cal", "upper_cal", "es_cal", "eta_left", "eta_right", "alpha_left_traj", "alpha_right_traj", "fold_ids")}
-    stitched["effective_score_scale_mode"] = np.asarray(res_eff)
-    stitched["sigma_cal_present"] = np.asarray(bool(all(has_sig_cal)), dtype=bool)
-    stitched["tail_mode"] = np.asarray(str(tail_mode))
+    stitched.update({
+        "effective_score_scale_mode": np.asarray(res_eff), "sigma_cal_present": np.asarray(bool(all(has_sig_cal)), dtype=bool),
+        "tail_mode": np.asarray(str(tail_mode)), "pool_shrink_lambda": np.asarray(lam, dtype=np.float64),
+        "unified_cal_scale": np.asarray(str(unified_cal_scale)), "non_overlapping_blocks": np.asarray(bool(non_overlapping_blocks), dtype=bool),
+    })
     if parts["msg_vol"]:
         stitched["msg_vol"] = np.concatenate(parts["msg_vol"], axis=0)
     if parts["sigma"]:
@@ -221,7 +219,7 @@ def _extract_stitched_arrays(stitched: Mapping[str, np.ndarray], taus: np.ndarra
     low_i, high_i = _find_quantile_index(taus, beta), _find_quantile_index(taus, 1.0 - beta)
     lc = np.asarray(stitched["lower_cal"], dtype=np.float64) if "lower_cal" in stitched else cal_p[..., low_i]
     uc = np.asarray(stitched["upper_cal"], dtype=np.float64) if "upper_cal" in stitched else cal_p[..., high_i]
-    esc = np.asarray(stitched["es_cal"], dtype=np.float64) if "es_cal" in stitched else trapezoidal_es(cal_p, taus.tolist(), beta=beta)
+    esc = np.asarray(stitched["es_cal"], dtype=np.float64) if "es_cal" in stitched else _sc.trapezoidal_es(cal_p, taus.tolist(), beta=beta)
     if lc.shape != (t_oos, n_t, n_h) or uc.shape != (t_oos, n_t, n_h) or esc.shape != (t_oos, n_t, n_h):
         raise ValueError("lower_cal / upper_cal / es_cal shape mismatch")
     return raw_p, cal_p, targets, vm, lc, uc, esc
@@ -230,17 +228,18 @@ def _extract_stitched_arrays(stitched: Mapping[str, np.ndarray], taus: np.ndarra
 def audit_stitched_oos_model(
     stitched: Mapping[str, np.ndarray], *, quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, seed: int = 0,
+    hac_mode: _et.HACMode = "auto_nw94",
 ) -> dict[str, float]:
     """Compute Phase 1 ``raw_*``, Phase 2 ``cal_*``, per-ticker tail HMP & left-tail Z2 pass rates."""
-    if not (0.0 < float(alpha) < 1.0) or int(mc_samples) < 1:
-        raise ValueError("Invalid alpha or mc_samples")
+    if not (0.0 < float(alpha) < 1.0) or int(mc_samples) < 1 or hac_mode not in _et.VALID_HAC_MODES:
+        raise ValueError("Invalid alpha, mc_samples, or hac_mode")
     taus = _validate_quantiles(quantiles)
     raw_p, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(stitched, taus, alpha)
     t_oos, n_tickers, n_horizons, _ = raw_p.shape
     beta = 0.5 * float(alpha)
 
-    raw_s = evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
-    cal_s = evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
+    raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
+    cal_s = _sc.evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
     out: dict[str, float] = {
         "n_oos_days": float(t_oos), "n_tickers": float(n_tickers), "n_active_tickers": float(int(np.sum(np.sum(vm, axis=0) >= 2))),
         **{f"raw_{k}": float(v) for k, v in raw_s.items()}, **{f"cal_{k}": float(v) for k, v in cal_s.items()},
@@ -264,13 +263,13 @@ def audit_stitched_oos_model(
             yk, lk, uk, esk = targets[mk, k, hi], lc[mk, k, hi], uc[mk, k, hi], esc[mk, k, hi]
             lh, rh, ts = yk < lk, yk > uk, int(seed) + h_int * 1009 + k
             n_eval += 1
-            counts["left_lr_uc_pass_rate"] += int(float(non_overlapping_hmp_test(lh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_lr_uc_pass_rate"] += int(float(non_overlapping_hmp_test(rh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["left_lr_cc_pass_rate"] += int(float(non_overlapping_hmp_test(lh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_lr_cc_pass_rate"] += int(float(non_overlapping_hmp_test(rh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["left_dq_oos_pass_rate"] += int(float(non_overlapping_hmp_test(lh, horizon=h_int, test_type="dq", beta=beta, forecast_var=lk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_dq_oos_pass_rate"] += int(float(non_overlapping_hmp_test(rh, horizon=h_int, test_type="dq", beta=beta, forecast_var=uk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            z2_l = acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int)
+            counts["left_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["left_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["left_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="dq", beta=beta, forecast_var=lk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="dq", beta=beta, forecast_var=uk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
+            z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode)
             counts["left_z2_pass_rate"] += int(float(z2_l["p_value"]) >= _PASS_RATE_ALPHA)
             if math.isfinite(z2_st := float(z2_l["statistic"])):
                 z2_h.append(z2_st)
@@ -291,6 +290,97 @@ def audit_stitched_oos_model(
     return out
 
 
+def compute_per_fold_oos_breakdown(
+    stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, mc_samples: int = 500, seed: int = 0,
+) -> dict[str, dict[str, dict[str, float]]]:
+    """Compute per-fold (2021/2022/2023) OOS scoring and h=1 DQ pass rates for each model."""
+    taus, beta = _validate_quantiles(quantiles), 0.5 * float(alpha)
+    out: dict[str, dict[str, dict[str, float]]] = {}
+    for name, st in stitched_by_model.items():
+        if "fold_ids" not in st:
+            out[name] = {}
+            continue
+        raw_p, cal_p, targets, vm, lc, _, _ = _extract_stitched_arrays(st, taus, alpha)
+        fids = np.asarray(st["fold_ids"], dtype=np.int64)
+        if fids.shape != (raw_p.shape[0],):
+            raise ValueError(f"fold_ids shape {fids.shape} != ({raw_p.shape[0]},)")
+        m_folds: dict[str, dict[str, float]] = {}
+        for fid in (int(x) for x in np.unique(fids)):
+            rm = fids == fid
+            cal_s = _sc.evaluate_stage1_scores(cal_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
+            raw_s = _sc.evaluate_stage1_scores(raw_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
+            dq_ok, n_ev = 0, 0
+            for k in range(raw_p.shape[1]):
+                mk = vm[rm, k] & np.isfinite(targets[rm, k, 0]) & np.isfinite(lc[rm, k, 0])
+                if int(np.sum(mk)) < 2:
+                    continue
+                n_ev += 1
+                lh = targets[rm, k, 0][mk] < lc[rm, k, 0][mk]
+                dq_ok += int(float(_et.non_overlapping_hmp_test(lh, horizon=1, test_type="dq", beta=beta, forecast_var=lc[rm, k, 0][mk], n_mc=mc_samples, seed=int(seed) + 1009 + fid * 131 + k)["p_value"]) >= _PASS_RATE_ALPHA)
+            m_folds[_FOLD_LABELS.get(fid, f"fold_{fid}")] = {
+                "n_days": float(int(np.sum(rm))), "cal_crps": float(cal_s["crps"]), "cal_winkler": float(cal_s["winkler"]),
+                "cal_fz0": float(cal_s["fz0"]), "cal_coverage": float(cal_s["coverage"]), "cal_es": float(cal_s["es"]),
+                "raw_crps": float(raw_s["crps"]), "raw_winkler": float(raw_s["winkler"]), "raw_fz0": float(raw_s["fz0"]),
+                "raw_coverage": float(raw_s["coverage"]), "raw_es": float(raw_s["es"]),
+                "dq_h1_pass_rate": (dq_ok / float(n_ev)) if n_ev > 0 else 0.0,
+            }
+        out[name] = m_folds
+    return out
+
+
+def _basel_h1_stats(q_h1: np.ndarray, y_h1: np.ndarray, vm: np.ndarray, taus: np.ndarray, alpha: float, window: int) -> dict[str, float]:
+    beta = 0.5 * float(alpha)
+    i1 = _find_quantile_index(taus, 0.01 if float(np.min(np.abs(taus - 0.01))) <= 1e-6 else beta)
+    i5 = _find_quantile_index(taus, 0.05 if float(np.min(np.abs(taus - 0.05))) <= 1e-6 else beta)
+    es_b = 0.025 if float(np.min(np.abs(taus - 0.025))) <= 1e-6 else beta
+    v1, v5, es25 = q_h1[..., i1], q_h1[..., i5], np.abs(_sc.trapezoidal_es(q_h1, taus.tolist(), beta=es_b))
+    rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for k in range(q_h1.shape[1]):
+        mk = vm[:, k] & np.isfinite(y_h1[:, k]) & np.isfinite(v1[:, k]) & np.isfinite(v5[:, k]) & np.isfinite(es25[:, k])
+        if (nv := int(np.sum(mk))) == 0:
+            continue
+        h1, h5, av1, esk = (y_h1[mk, k] < v1[mk, k]).astype(np.int64), (y_h1[mk, k] < v5[mk, k]).astype(np.int64), np.abs(v1[mk, k]), es25[mk, k]
+        if nv >= window:
+            c1, c5 = np.concatenate(([0], np.cumsum(h1))), np.concatenate(([0], np.cumsum(h5)))
+            cv, ce = np.concatenate(([0.0], np.cumsum(av1))), np.concatenate(([0.0], np.cumsum(esk)))
+            b1, b5 = c1[window:] - c1[:-window], (c5[window:] - c5[:-window]).astype(np.float64)
+            mv1, mes = (cv[window:] - cv[:-window]) / float(window), (ce[window:] - ce[:-window]) / float(window)
+        else:
+            b1 = np.array([round(int(np.sum(h1)) * float(window) / float(nv))], dtype=np.int64)
+            b5 = np.array([float(round(int(np.sum(h5)) * float(window) / float(nv)))], dtype=np.float64)
+            mv1, mes = np.array([float(np.mean(av1))], dtype=np.float64), np.array([float(np.mean(esk))], dtype=np.float64)
+        mult = np.where(b1 <= 4, 3.00, np.where(b1 >= 10, 4.00, np.vectorize(lambda x: _AMBER_PLUS.get(int(x), 3.00), otypes=[np.float64])(b1)))
+        rows.append((b1, b5, mult, mult * mv1, mes))
+    if not rows:
+        return {"green_zone_share": 0.0, "amber_zone_share": 0.0, "red_zone_share": 0.0, "mean_multiplier_k": 3.0, "mean_var_1pct_breaches_250d": 0.0, "mean_var_5pct_breaches_250d": 0.0, "mean_implied_capital_var": 0.0, "mean_stressed_es_250bp": 0.0, "n_asset_windows": 0.0}
+    b1_c, b5_c, m_c, cap_c, es_c = (np.concatenate([r[i] for r in rows]) for i in range(5))
+    return {
+        "green_zone_share": float(np.mean(b1_c <= 4)), "amber_zone_share": float(np.mean((b1_c >= 5) & (b1_c <= 9))),
+        "red_zone_share": float(np.mean(b1_c >= 10)), "mean_multiplier_k": float(np.mean(m_c)),
+        "mean_var_1pct_breaches_250d": float(np.mean(b1_c)), "mean_var_5pct_breaches_250d": float(np.mean(b5_c)),
+        "mean_implied_capital_var": float(np.mean(cap_c)), "mean_stressed_es_250bp": float(np.mean(es_c)),
+        "n_asset_windows": float(b1_c.size),
+    }
+
+
+def compute_basel_traffic_light_audit(
+    stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *,
+    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, window: int = 250,
+) -> dict[str, dict[str, float]]:
+    """Basel III / FRTB 250-day rolling 1%-VaR traffic-light zones, multiplier k, and 2.5%-ES capital audit."""
+    if int(window) < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    taus = _validate_quantiles(quantiles)
+    out: dict[str, dict[str, float]] = {}
+    for name, st in stitched_by_model.items():
+        raw_p, cal_p, targets, vm, _, _, _ = _extract_stitched_arrays(st, taus, alpha)
+        cal_b = _basel_h1_stats(cal_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window))
+        raw_b = _basel_h1_stats(raw_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window))
+        out[name] = {**cal_b, **{f"raw_{k}": v for k, v in raw_b.items() if k != "n_asset_windows"}}
+    return out
+
+
 def _loss_cubes(preds: np.ndarray, targets: np.ndarray, vm: np.ndarray, lower: np.ndarray, upper: np.ndarray, es: np.ndarray, taus: np.ndarray, alpha: float) -> dict[str, np.ndarray]:
     beta = 0.5 * float(alpha)
     u = targets[..., None] - preds
@@ -301,10 +391,10 @@ def _loss_cubes(preds: np.ndarray, targets: np.ndarray, vm: np.ndarray, lower: n
         scale = max(float(np.mean(np.abs(targets[:, :, hi])[vm])) if has_v else 0.0, 1e-8)
         wql[:, :, hi] = pin_2x[:, :, hi] / scale
     return {
-        "fz0": patton_fz0_loss(targets, lower, -es, beta=beta),
+        "fz0": _sc.patton_fz0_loss(targets, lower, -es, beta=beta),
         "wql": wql,
-        "winkler": winkler_interval_score(lower, upper, targets, alpha=alpha),
-        "crps": trapezoidal_crps(preds, targets, taus.tolist()),
+        "winkler": _sc.winkler_interval_score(lower, upper, targets, alpha=alpha),
+        "crps": _sc.trapezoidal_crps(preds, targets, taus.tolist()),
     }
 
 
@@ -327,11 +417,11 @@ def _resolve_gw_instruments(stitched_ref: Mapping[str, np.ndarray], valid_mask: 
     return np.column_stack([np.ones(int(np.sum(keep)), dtype=np.float64), *cols]) if cols else None
 
 
-def _run_panel_comparison_suite(
+def _run_pairwise_and_holm(
     loss_cubes: Mapping[str, Mapping[str, np.ndarray]], *, model_names: Sequence[str], reference_model: str,
-    active_horizons: Sequence[int], joint_valid: np.ndarray, keep_days: np.ndarray,
-    instruments: np.ndarray | None, alpha: float, n_boot: int, seed: int,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    active_horizons: Sequence[int], joint_valid: np.ndarray, instruments: np.ndarray | None,
+    hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     pairwise: dict[str, dict[str, Any]] = {}
     others = [n for n in model_names if n != reference_model]
     for other in others:
@@ -340,20 +430,19 @@ def _run_panel_comparison_suite(
             hi, hk = h_int - 1, f"h{h_int}"
             pairwise[other][hk] = {}
             for m in _COMPARISON_METRICS:
-                dm = panel_diebold_mariano(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], horizon=h_int, alternative="two-sided", valid_mask=joint_valid)
-                gw = panel_giacomini_white(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], instruments=instruments, horizon=h_int, valid_mask=joint_valid)
+                dm = _et.panel_diebold_mariano(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], horizon=h_int, alternative="two-sided", valid_mask=joint_valid, hac_mode=hac_mode, hln_adjust=hln_adjust)
+                gw = _et.panel_giacomini_white(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], instruments=instruments, horizon=h_int, valid_mask=joint_valid, hac_mode=hac_mode)
                 pairwise[other][hk][m] = {
                     "dm_statistic": float(dm["statistic"]), "dm_p_value": float(dm["p_value"]), "dm_mean_diff": float(dm["mean_diff"]),
-                    "dm_hac_se": float(dm["hac_se"]), "dm_lags": float(dm["lags"]), "gw_statistic": float(gw["statistic"]),
-                    "gw_p_value": float(gw["p_value"]), "gw_df": float(gw["df"]), "gw_lags": float(gw["lags"]),
+                    "dm_hac_se": float(dm["hac_se"]), "dm_lags": float(dm["lags"]), "dm_hln_factor": float(dm["hln_factor"]),
+                    "gw_statistic": float(gw["statistic"]), "gw_p_value": float(gw["p_value"]), "gw_df": float(gw["df"]), "gw_lags": float(gw["lags"]),
                 }
-
     holm_summary: dict[str, dict[str, Any]] = {}
     if others and active_horizons:
         for m in _COMPARISON_METRICS:
             k_ord = [(o, f"h{h}") for o in others for h in active_horizons]
-            dm_h = holm_bonferroni([float(pairwise[o][hk][m]["dm_p_value"]) for o, hk in k_ord], alpha=_PASS_RATE_ALPHA)
-            gw_h = holm_bonferroni([float(pairwise[o][hk][m]["gw_p_value"]) for o, hk in k_ord], alpha=_PASS_RATE_ALPHA)
+            dm_h = _et.holm_bonferroni([float(pairwise[o][hk][m]["dm_p_value"]) for o, hk in k_ord], alpha=_PASS_RATE_ALPHA)
+            gw_h = _et.holm_bonferroni([float(pairwise[o][hk][m]["gw_p_value"]) for o, hk in k_ord], alpha=_PASS_RATE_ALPHA)
             fam: dict[str, dict[str, Any]] = {}
             for idx, (o, hk) in enumerate(k_ord):
                 entry = {
@@ -363,14 +452,21 @@ def _run_panel_comparison_suite(
                 pairwise[o][hk][m].update(entry)
                 fam[f"{o}_{hk}"] = dict(entry)
             holm_summary[m] = fam
+    return pairwise, holm_summary
 
+
+def _run_mcs_suite(
+    loss_cubes: Mapping[str, Mapping[str, np.ndarray]], *, model_names: Sequence[str],
+    active_horizons: Sequence[int], joint_valid: np.ndarray, keep_days: np.ndarray,
+    alpha: float, n_boot: int, seed: int,
+) -> dict[str, dict[str, Any]]:
     mcs_results: dict[str, dict[str, Any]] = {}
     for h_int in active_horizons:
         hi, hk = h_int - 1, f"h{h_int}"
         mcs_results[hk] = {}
         for m in _COMPARISON_METRICS:
             ld = {n: np.where(joint_valid[keep_days], loss_cubes[n][m][keep_days, :, hi], np.nan) for n in model_names}
-            mr = model_confidence_set(ld, alpha=alpha, horizon=h_int, n_boot=n_boot, block_len=max(h_int, 10), seed=seed + h_int)
+            mr = _et.model_confidence_set(ld, alpha=alpha, horizon=h_int, n_boot=n_boot, block_len=max(h_int, 10), seed=seed + h_int)
             mcs_results[hk][m] = {
                 "mcs_names": list(mr["mcs_names"]),
                 "p_values_by_name": {str(k): float(v) for k, v in mr["p_values_by_name"].items()},
@@ -378,22 +474,24 @@ def _run_panel_comparison_suite(
                 "alpha": float(mr["alpha"]),
                 "block_len": int(mr["block_len"]),
             }
-    return pairwise, holm_summary, mcs_results
+    return mcs_results
 
 
 def compare_stitched_oos_models(
     stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str,
-    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10,
-    anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 1000,
-    seed: int = 0, tail_mode: TailShiftMode = "flat",
+    reference_models: Sequence[str] | None = None, quantiles: Sequence[float] = STAGE1_QUANTILES,
+    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 1000,
+    seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat", hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True,
 ) -> dict[str, Any]:
-    """Audit each model and run raw + calibrated pairwise DM/GW (NW-HAC), Holm, and Hansen MCS."""
+    """Audit each model and run raw + calibrated pairwise DM/GW (NW-HAC), Holm, MCS, per-fold, and Basel III suites."""
     if not stitched_by_model:
         raise ValueError("stitched_by_model must be non-empty")
-    if reference_model not in stitched_by_model:
-        raise KeyError(f"reference_model {reference_model!r} not in {list(stitched_by_model)}")
-    if tail_mode not in _TAIL_SHIFT_MODES:
-        raise ValueError(f"Unsupported tail_mode {tail_mode!r}")
+    ref_list = list(dict.fromkeys([reference_model, *(reference_models or ())]))
+    for ref in ref_list:
+        if ref not in stitched_by_model:
+            raise KeyError(f"reference model {ref!r} not in {list(stitched_by_model)}")
+    if tail_mode not in _cqr._TAIL_SHIFT_MODES or hac_mode not in _et.VALID_HAC_MODES:
+        raise ValueError(f"Unsupported tail_mode={tail_mode!r} or hac_mode={hac_mode!r}")
 
     taus = _validate_quantiles(quantiles)
     model_names = list(stitched_by_model.keys())
@@ -407,10 +505,10 @@ def compare_stitched_oos_models(
 
     for name in model_names:
         st = stitched_by_model[name]
-        audits[name] = audit_stitched_oos_model(st, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, seed=seed)
+        audits[name] = audit_stitched_oos_model(st, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, seed=seed, hac_mode=hac_mode)
         raw_p, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(st, taus, alpha)
         cc = _loss_cubes(cal_p, targets, vm, lc, uc, esc, taus, alpha)
-        rc = _loss_cubes(raw_p, targets, vm, raw_p[..., low_i], raw_p[..., high_i], trapezoidal_es(raw_p, taus.tolist(), beta=beta), taus, alpha)
+        rc = _loss_cubes(raw_p, targets, vm, raw_p[..., low_i], raw_p[..., high_i], _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta), taus, alpha)
         if ref_shape is not None and cc["fz0"].shape != ref_shape:
             raise ValueError(f"Model {name!r} panel shape {cc['fz0'].shape} != {ref_shape}")
         ref_shape = cc["fz0"].shape
@@ -430,21 +528,38 @@ def compare_stitched_oos_models(
     if not np.any(keep_days):
         raise ValueError("No valid days shared across models for panel comparison")
 
-    inst = _resolve_gw_instruments(stitched_by_model[reference_model], joint_valid)
-    pw, hm, mcs = _run_panel_comparison_suite(cal_cubes_all, model_names=model_names, reference_model=reference_model, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, instruments=inst, alpha=alpha, n_boot=n_boot, seed=seed)
-    pw_r, hm_r, mcs_r = _run_panel_comparison_suite(raw_cubes_all, model_names=model_names, reference_model=reference_model, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, instruments=inst, alpha=alpha, n_boot=n_boot, seed=seed)
+    pw_by_ref, hm_by_ref, pw_raw_by_ref, hm_raw_by_ref = {}, {}, {}, {}
+    inst_primary: np.ndarray | None = None
+    for ref in ref_list:
+        inst_r = _resolve_gw_instruments(stitched_by_model[ref], joint_valid)
+        if ref == reference_model:
+            inst_primary = inst_r
+        pw_by_ref[ref], hm_by_ref[ref] = _run_pairwise_and_holm(cal_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust)
+        pw_raw_by_ref[ref], hm_raw_by_ref[ref] = _run_pairwise_and_holm(raw_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust)
+    mcs = _run_mcs_suite(cal_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed)
+    mcs_r = _run_mcs_suite(raw_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed)
 
     ref_st = stitched_by_model[reference_model]
     eff_sm = str(np.asarray(ref_st["effective_score_scale_mode"]).item()) if "effective_score_scale_mode" in ref_st else "none"
     sig_cal_p = bool(np.all(np.asarray(ref_st["sigma_cal_present"], dtype=bool))) if "sigma_cal_present" in ref_st else False
     eff_tm = str(np.asarray(ref_st["tail_mode"]).item()) if ("tail_mode" in ref_st and str(tail_mode) == "flat") else str(tail_mode)
+    eff_ucs = str(np.asarray(ref_st["unified_cal_scale"]).item()) if "unified_cal_scale" in ref_st else "model_native"
+    eff_psl = float(np.asarray(ref_st["pool_shrink_lambda"]).item()) if "pool_shrink_lambda" in ref_st else 0.0
+    eff_nob = bool(np.asarray(ref_st["non_overlapping_blocks"]).item()) if "non_overlapping_blocks" in ref_st else False
     return {
-        "reference_model": reference_model, "models": audits,
-        "pairwise": pw, "holm": hm, "mcs": mcs, "pairwise_raw": pw_r, "holm_raw": hm_r, "mcs_raw": mcs_r,
+        "reference_model": reference_model, "reference_models": ref_list, "models": audits,
+        "pairwise": pw_by_ref[reference_model], "holm": hm_by_ref[reference_model], "mcs": mcs,
+        "pairwise_raw": pw_raw_by_ref[reference_model], "holm_raw": hm_raw_by_ref[reference_model], "mcs_raw": mcs_r,
+        "pairwise_by_reference": pw_by_ref, "holm_by_reference": hm_by_ref,
+        "pairwise_raw_by_reference": pw_raw_by_ref, "holm_raw_by_reference": hm_raw_by_ref,
+        "per_fold": compute_per_fold_oos_breakdown(stitched_by_model, quantiles=taus.tolist(), alpha=alpha, mc_samples=mc_samples, seed=seed),
+        "basel_traffic_light": compute_basel_traffic_light_audit(stitched_by_model, quantiles=taus.tolist(), alpha=alpha),
         "config": {
             "alpha": float(alpha), "anchor_horizons": act_h, "mc_samples": int(mc_samples), "n_boot": int(n_boot),
-            "seed": int(seed), "n_oos_days": int(t_oos), "gw_has_instruments": bool(inst is not None),
+            "seed": int(seed), "n_oos_days": int(t_oos), "gw_has_instruments": bool(inst_primary is not None),
             "effective_score_scale_mode": eff_sm, "sigma_cal_present": sig_cal_p, "tail_mode": eff_tm,
+            "hac_mode": str(hac_mode), "hln_adjust": bool(hln_adjust), "unified_cal_scale": eff_ucs,
+            "pool_shrink_lambda": eff_psl, "non_overlapping_blocks": eff_nob,
         },
     }
 
@@ -457,25 +572,14 @@ def _sanitize_json_tree(obj: Any) -> tuple[Any, bool]:
         return obj, False
     if isinstance(obj, float):
         return (obj, False) if math.isfinite(obj) else (None, True)
-    if isinstance(obj, np.generic):
-        return _sanitize_json_tree(obj.item())
-    if isinstance(obj, np.ndarray):
-        return _sanitize_json_tree(obj.tolist())
+    if isinstance(obj, (np.generic, np.ndarray)):
+        return _sanitize_json_tree(obj.item() if isinstance(obj, np.generic) else obj.tolist())
     if isinstance(obj, Mapping):
-        cm: dict[str, Any] = {}
-        hn = False
-        for k, v in obj.items():
-            cv, vn = _sanitize_json_tree(v)
-            cm[str(k)], hn = cv, hn or vn
-        return cm, hn
+        pairs = [(str(k), *_sanitize_json_tree(v)) for k, v in obj.items()]
+        return {k: v for k, v, _ in pairs}, any(hn for _, _, hn in pairs)
     if isinstance(obj, (list, tuple)):
-        cl: list[Any] = []
-        hn = False
-        for it in obj:
-            ci, in_nan = _sanitize_json_tree(it)
-            cl.append(ci)
-            hn = hn or in_nan
-        return cl, hn
+        items = [_sanitize_json_tree(it) for it in obj]
+        return [v for v, _ in items], any(hn for _, hn in items)
     return str(obj), False
 
 
@@ -525,16 +629,20 @@ def _build_flat_summary_metrics(report: Mapping[str, Any], *, reference_model: s
 
 def run_oos_evaluation_and_emit_summary(
     run_id: str, stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str,
-    runs_dir: Path | str = Path("artifacts/runs"), quantiles: Sequence[float] = STAGE1_QUANTILES,
-    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10),
-    mc_samples: int = 500, n_boot: int = 1000, seed: int = 0, tail_mode: TailShiftMode = "flat",
+    reference_models: Sequence[str] | None = None, runs_dir: Path | str = Path("artifacts/runs"),
+    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10),
+    mc_samples: int = 500, n_boot: int = 1000, seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat",
+    hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True, aci_gamma_grid: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Run OOS evaluation, write ``oos_report.json``, and emit deterministic ``summary.json``."""
     try:
         report = compare_stitched_oos_models(
-            stitched_by_model, reference_model=reference_model, quantiles=quantiles, alpha=alpha,
-            anchor_horizons=anchor_horizons, mc_samples=mc_samples, n_boot=n_boot, seed=seed, tail_mode=tail_mode,
+            stitched_by_model, reference_model=reference_model, reference_models=reference_models, quantiles=quantiles,
+            alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, n_boot=n_boot, seed=seed,
+            tail_mode=tail_mode, hac_mode=hac_mode, hln_adjust=hln_adjust,
         )
+        if aci_gamma_grid is not None:
+            report["aci_gamma_grid"] = aci_gamma_grid
         clean_report, has_nan = _sanitize_json_tree(report)
         flat = _build_flat_summary_metrics(clean_report, reference_model=reference_model)
         _write_json_atomic(Path(runs_dir) / run_id.strip() / "oos_report.json", clean_report)
