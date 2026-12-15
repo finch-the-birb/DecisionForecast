@@ -1,10 +1,13 @@
-"""Stage 1 econometric baselines, quantile losses, heads, text aggregators, and backbones."""
+"""Stage 1 econometric/tabular baselines, quantile losses, heads, text aggregators, and backbones."""
 from src.models import backbones
 from src.models.baselines_econometric import (
     CAViaRASBaseline,
     GJRGARCHSkewTBaseline,
+    GJRGARCHTelemetry,
+    GJRGARCHXSkewTBaseline,
     QRRidgeBaseline,
 )
+from src.models.baselines_tabular import LightGBMQRBaseline
 from src.models.direct_quantile_heads import (
     NEWS_SCALE_FEAT_DIM,
     DirectIQFHead,
@@ -29,6 +32,7 @@ from src.models.text_mil import (
 )
 
 __all__ = [
-    "NEWS_SCALE_FEAT_DIM", "STAGE1_QUANTILES", "CAViaRASBaseline", "DirectIQFHead", "FinBERTLayerMixer", "GJRGARCHSkewTBaseline", "GatedAttentionMILTextEncoder", "NaiveMeanTextEncoder", "NeuralHorizonScaleHead", "QRRidgeBaseline",
-    "ScaleNormalizedCRPSWinklerLoss", "ScaleNormalizedTrapezoidalCRPSLoss", "SetTransformerTextEncoder", "backbones", "chernozhukov_sort_eval_only", "compute_causal_revin_regime_stats", "non_crossing_penalty_general", "pinball_loss", "quantile_huber_loss", "trapezoidal_quantile_weights",
+    "NEWS_SCALE_FEAT_DIM", "STAGE1_QUANTILES", "CAViaRASBaseline", "DirectIQFHead", "FinBERTLayerMixer", "GJRGARCHSkewTBaseline", "GJRGARCHTelemetry", "GJRGARCHXSkewTBaseline",
+    "GatedAttentionMILTextEncoder", "LightGBMQRBaseline", "NaiveMeanTextEncoder", "NeuralHorizonScaleHead", "QRRidgeBaseline", "ScaleNormalizedCRPSWinklerLoss", "ScaleNormalizedTrapezoidalCRPSLoss",
+    "SetTransformerTextEncoder", "backbones", "chernozhukov_sort_eval_only", "compute_causal_revin_regime_stats", "non_crossing_penalty_general", "pinball_loss", "quantile_huber_loss", "trapezoidal_quantile_weights",
 ]
