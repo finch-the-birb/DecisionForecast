@@ -56,11 +56,15 @@ groups:
       - {name: patchtst_msgca_set_dedup90, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90]}
 
   econometric_baselines:
-    description: "Causal fold-isolated econometric baselines (rolling & frozen protocols)"
+    description: "Causal fold-isolated econometric & tabular CPU baselines (rolling & frozen protocols)"
     ticker_set: paper_clean_300
     specs:
       - {name: qr_ridge, runner: econometric, econometric_model: qr_ridge}
       - {name: gjr_garch, runner: econometric, econometric_model: gjr_garch}
+      - {name: garch_x, runner: econometric, econometric_model: garch_x}
       - {name: caviar_as, runner: econometric, econometric_model: caviar_as}
       - {name: gjr_garch_frozen, runner: econometric, econometric_model: gjr_garch, overrides: ["--fit-mode", "frozen"]}
+      - {name: garch_x_frozen, runner: econometric, econometric_model: garch_x, overrides: ["--fit-mode", "frozen"]}
       - {name: caviar_as_frozen, runner: econometric, econometric_model: caviar_as, overrides: ["--fit-mode", "frozen"]}
+      - {name: lgbm_qr_volmacro, runner: econometric, econometric_model: lgbm_qr_volmacro}
+      - {name: lgbm_qr_multimodal, runner: econometric, econometric_model: lgbm_qr_multimodal}
