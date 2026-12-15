@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import stats  # type: ignore[import-untyped]
+
+HACMode = Literal["auto_nw94", "max_horizon_or_floor", "horizon_minus_1"]
+VALID_HAC_MODES: tuple[str, ...] = ("auto_nw94", "max_horizon_or_floor", "horizon_minus_1")
 
 
 def _validate_hits(hits: np.ndarray) -> np.ndarray:
@@ -178,6 +181,47 @@ def non_overlapping_hmp_test(
     }
 
 
+def select_newey_west_1994_lags(
+    x: np.ndarray, *, horizon: int = 1, hac_mode: HACMode = "auto_nw94", explicit_lags: int | None = None,
+) -> int:
+    """Newey & West (1994, RES 61(4)) automatic Bartlett-kernel plug-in lag selector."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(f"x must be a non-empty 1D array, got shape {arr.shape}")
+    h_int = int(horizon)
+    if h_int < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    if hac_mode not in VALID_HAC_MODES:
+        raise ValueError(f"Unsupported hac_mode {hac_mode!r}; expected {VALID_HAC_MODES}")
+    n = int(arr.size)
+    max_possible = max(n - 1, 0)
+    if explicit_lags is not None:
+        return min(max(int(explicit_lags), 0), max_possible)
+    if hac_mode == "horizon_minus_1":
+        return min(max(h_int - 1, 0), max_possible)
+    if hac_mode == "max_horizon_or_floor":
+        return min(max(h_int - 1, 5), max_possible)
+    if n <= 1:
+        return 0
+    xc = arr - float(np.mean(arr))
+    base_lag = math.floor(4.0 * ((float(n) / 100.0) ** (2.0 / 9.0)))
+    m = min(max(base_lag, 1), max_possible)
+    s0 = float(np.dot(xc, xc) / float(n))
+    s1 = 0.0
+    for j in range(1, m + 1):
+        gj = float(np.dot(xc[j:], xc[:-j]) / float(n))
+        s0 += 2.0 * gj
+        s1 += 2.0 * float(j) * gj
+    if abs(s0) <= 1e-15:
+        l_plug = base_lag
+    else:
+        c_nw = 1.1447 * (((s1 / s0) ** 2) ** (1.0 / 3.0))
+        l_plug = math.floor(c_nw * (float(n) ** (1.0 / 3.0)))
+    l_min = min(max(h_int - 1, 5), max_possible)
+    l_max = max(l_min, min(25, n // 4)) if n >= 20 else max_possible
+    return int(np.clip(l_plug, l_min, l_max))
+
+
 def newey_west_hac_var(x: np.ndarray, *, lags: int | None = None) -> float:
     """Newey & West (1987) Bartlett-kernel HAC long-run variance estimator for 1D series."""
     arr = np.asarray(x, dtype=np.float64)
@@ -203,7 +247,10 @@ def _newey_west_hac_cov(mat: np.ndarray, *, lags: int) -> np.ndarray:
     return 0.5 * (omega + omega.T)
 
 
-def acerbi_szekely_z2(y: np.ndarray, var_q: np.ndarray, es_pos: np.ndarray, *, beta: float = 0.05, horizon: int = 1, eps: float = 1e-8) -> dict[str, float]:
+def acerbi_szekely_z2(
+    y: np.ndarray, var_q: np.ndarray, es_pos: np.ndarray, *, beta: float = 0.05,
+    horizon: int = 1, eps: float = 1e-8, hac_mode: HACMode = "auto_nw94", lags: int | None = None,
+) -> dict[str, float]:
     """Acerbi & Szekely (2014) strictly one-sided left-tail ES backtest (``H1: Z2 < 0``)."""
     b = _validate_beta(beta)
     y_arr, v_arr, es_arr = np.asarray(y, dtype=np.float64), np.asarray(var_q, dtype=np.float64), np.maximum(np.asarray(es_pos, dtype=np.float64), float(eps))
@@ -212,14 +259,15 @@ def acerbi_szekely_z2(y: np.ndarray, var_q: np.ndarray, es_pos: np.ndarray, *, b
     hits = (y_arr < v_arr).astype(np.float64)
     z_terms = (y_arr * hits) / (b * es_arr) + 1.0
     z2_stat = float(np.mean(z_terms))
-    se = math.sqrt(newey_west_hac_var(z_terms, lags=max(int(horizon) - 1, 0)) / float(y_arr.size))
+    eff_lags = select_newey_west_1994_lags(z_terms, horizon=horizon, hac_mode=hac_mode, explicit_lags=lags)
+    se = math.sqrt(newey_west_hac_var(z_terms, lags=eff_lags) / float(y_arr.size))
     if se <= 1e-15:
         p_val = 1.0 if z2_stat >= 0.0 else 0.0
         t_stat = 0.0 if abs(z2_stat) <= 1e-15 else (-math.inf if z2_stat < 0.0 else math.inf)
     else:
         t_stat = z2_stat / se
         p_val = float(stats.t.cdf(t_stat, df=y_arr.size - 1))
-    return {"statistic": z2_stat, "t_stat": float(t_stat), "p_value": p_val, "hit_rate": float(np.mean(hits)), "n_obs": float(y_arr.size)}
+    return {"statistic": z2_stat, "t_stat": float(t_stat), "p_value": p_val, "hit_rate": float(np.mean(hits)), "n_obs": float(y_arr.size), "lags": float(eff_lags)}
 
 
 def _cross_sectional_diff(loss_a: np.ndarray, loss_b: np.ndarray, valid_mask: np.ndarray | None) -> np.ndarray:
@@ -249,35 +297,52 @@ def _cross_sectional_diff(loss_a: np.ndarray, loss_b: np.ndarray, valid_mask: np
 
 
 def panel_diebold_mariano(
-    loss_a: np.ndarray, loss_b: np.ndarray, *, horizon: int = 1, alternative: str = "two-sided", valid_mask: np.ndarray | None = None
+    loss_a: np.ndarray, loss_b: np.ndarray, *, horizon: int = 1, alternative: str = "two-sided",
+    valid_mask: np.ndarray | None = None, hac_mode: HACMode = "auto_nw94",
+    lags: int | None = None, hln_adjust: bool = True,
 ) -> dict[str, float]:
-    """Cross-sectional panel Diebold-Mariano (1995) test with Newey-West HAC (``lags = h - 1``)."""
+    """Cross-sectional panel Diebold-Mariano (1995) test with NW94 HAC and HLN (1997) adjustment."""
     if alternative not in {"two-sided", "greater", "less"}:
         raise ValueError(f"Unsupported alternative {alternative!r}")
     d_bar = _cross_sectional_diff(loss_a, loss_b, valid_mask)
-    if d_bar.size < 2:
+    t_len = int(d_bar.size)
+    if t_len < 2:
         raise ValueError("Need at least 2 time steps for panel_diebold_mariano")
-    lags = max(int(horizon) - 1, 0)
+    eff_lags = select_newey_west_1994_lags(d_bar, horizon=horizon, hac_mode=hac_mode, explicit_lags=lags)
     d_mean = float(np.mean(d_bar))
-    se = math.sqrt(newey_west_hac_var(d_bar, lags=lags) / float(d_bar.size))
+    se = math.sqrt(newey_west_hac_var(d_bar, lags=eff_lags) / float(t_len))
+    if hln_adjust:
+        h_f, t_f = float(int(horizon)), float(t_len)
+        rad = (t_f + 1.0 - 2.0 * h_f + h_f * (h_f - 1.0) / t_f) / t_f
+        hln_factor = math.sqrt(rad) if rad > 0.0 else 1.0
+    else:
+        hln_factor = 1.0
     if se <= 1e-15:
         if abs(d_mean) <= 1e-15:
-            dm_stat, p_val = 0.0, 1.0
+            dm_raw, dm_stat, p_val = 0.0, 0.0, 1.0
         else:
-            dm_stat = math.copysign(1e12, d_mean)
+            dm_raw = math.copysign(1e12, d_mean)
+            dm_stat = dm_raw * hln_factor
             p_val = 0.0 if alternative == "two-sided" else ((0.0 if d_mean > 0.0 else 1.0) if alternative == "greater" else (0.0 if d_mean < 0.0 else 1.0))
     else:
-        dm_stat, df = d_mean / se, d_bar.size - 1
+        dm_raw = d_mean / se
+        dm_stat, df = dm_raw * hln_factor, t_len - 1
         p_val = float(2.0 * stats.t.sf(abs(dm_stat), df=df)) if alternative == "two-sided" else (float(stats.t.sf(dm_stat, df=df)) if alternative == "greater" else float(stats.t.cdf(dm_stat, df=df)))
-    return {"statistic": float(dm_stat), "p_value": float(np.clip(p_val, 0.0, 1.0)), "mean_diff": d_mean, "hac_se": se, "n_days": float(d_bar.size), "lags": float(lags)}
+    return {
+        "statistic": float(dm_stat), "dm_raw_statistic": float(dm_raw), "hln_factor": float(hln_factor),
+        "p_value": float(np.clip(p_val, 0.0, 1.0)), "mean_diff": d_mean, "hac_se": se,
+        "n_days": float(t_len), "lags": float(eff_lags),
+    }
 
 
 def panel_giacomini_white(
-    loss_a: np.ndarray, loss_b: np.ndarray, instruments: np.ndarray | None = None, *, horizon: int = 1, valid_mask: np.ndarray | None = None
+    loss_a: np.ndarray, loss_b: np.ndarray, instruments: np.ndarray | None = None, *,
+    horizon: int = 1, valid_mask: np.ndarray | None = None,
+    hac_mode: HACMode = "auto_nw94", lags: int | None = None,
 ) -> dict[str, float]:
     """Cross-sectional panel Giacomini-White (2006) conditional predictive ability test."""
     d_bar = _cross_sectional_diff(loss_a, loss_b, valid_mask)
-    t_len = d_bar.size
+    t_len = int(d_bar.size)
     if t_len < 3:
         raise ValueError("Need at least 3 time steps for panel_giacomini_white")
     if instruments is None:
@@ -288,10 +353,10 @@ def panel_giacomini_white(
         if z_raw.shape[0] != t_len or not np.all(np.isfinite(z_raw)):
             raise ValueError("instruments must be finite with matching time dimension")
         z_mat = z_raw if any(np.allclose(z_raw[:, c], 1.0) for c in range(z_raw.shape[1])) else np.column_stack([np.ones(t_len), z_raw])
-    lags = max(int(horizon) - 1, 0)
+    eff_lags = select_newey_west_1994_lags(d_bar, horizon=horizon, hac_mode=hac_mode, explicit_lags=lags)
     m_mat = z_mat * d_bar[:, None]
     m_bar = np.mean(m_mat, axis=0)
-    eigvals, eigvecs = np.linalg.eigh(_newey_west_hac_cov(m_mat, lags=lags))
+    eigvals, eigvecs = np.linalg.eigh(_newey_west_hac_cov(m_mat, lags=eff_lags))
     max_ev = float(np.max(eigvals)) if eigvals.size > 0 else 0.0
     if max_ev <= 1e-15:
         df, gw_stat, p_val = 0, 0.0, 1.0
@@ -304,7 +369,7 @@ def panel_giacomini_white(
             p_val = float(stats.chi2.sf(gw_stat, df=df))
         else:
             gw_stat, p_val = 0.0, 1.0
-    return {"statistic": gw_stat, "p_value": float(np.clip(p_val, 0.0, 1.0)), "df": float(df), "mean_diff": float(np.mean(d_bar)), "n_days": float(t_len), "lags": float(lags)}
+    return {"statistic": gw_stat, "p_value": float(np.clip(p_val, 0.0, 1.0)), "df": float(df), "mean_diff": float(np.mean(d_bar)), "n_days": float(t_len), "lags": float(eff_lags)}
 
 
 def holm_bonferroni(p_values: Sequence[float] | np.ndarray, *, alpha: float = 0.05) -> dict[str, Any]:
