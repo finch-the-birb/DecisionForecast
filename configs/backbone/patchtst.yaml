@@ -9,6 +9,7 @@ patch_len: ${data.patch_len}
 patch_stride: ${data.patch_stride}
 use_instance_norm: true
 norm_scope: target_only
+allow_unsafe_norm_scope: false
 channel_readout: target_only
 pool_mode: mean_last
 post_ln: false

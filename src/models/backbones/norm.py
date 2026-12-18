@@ -6,42 +6,51 @@ from typing import Literal
 
 import torch
 
-BackboneNormScope = Literal["none", "target_only"]
-VALID_BACKBONE_NORM_SCOPES: tuple[str, ...] = ("none", "target_only")
+BackboneNormScope = Literal["none", "target_only", "all"]
+ALLOWED_BACKBONE_NORM_SCOPES: tuple[BackboneNormScope, ...] = ("none", "target_only")
+VALID_BACKBONE_NORM_SCOPES: tuple[str, ...] = ALLOWED_BACKBONE_NORM_SCOPES
 
 
-def validate_backbone_norm_scope(norm_scope: str) -> BackboneNormScope:
-    """Validate ``norm_scope`` is strictly ``'none'`` or ``'target_only'``."""
+def validate_backbone_norm_scope(norm_scope: str, *, allow_unsafe_norm_scope: bool = False) -> BackboneNormScope:
+    """Validate ``norm_scope`` under Selective-RevIN unless unsafe ``'all'`` ablation is enabled."""
     if norm_scope == "none":
         return "none"
     if norm_scope == "target_only":
         return "target_only"
+    if allow_unsafe_norm_scope and norm_scope == "all":
+        return "all"
+    expected = (*ALLOWED_BACKBONE_NORM_SCOPES, "all") if allow_unsafe_norm_scope else ALLOWED_BACKBONE_NORM_SCOPES
     raise ValueError(
-        f"Unsupported norm_scope {norm_scope!r}; expected one of {VALID_BACKBONE_NORM_SCOPES}. "
+        f"Unsupported norm_scope {norm_scope!r}; expected one of {expected}. "
         "Instance-normalizing volatility or macro exogenous channels is forbidden."
     )
 
 
 def selective_target_instance_norm(
-    x: torch.Tensor, eps: float = 1e-5, norm_scope: BackboneNormScope = "target_only", target_idx: int = 0
+    x_num: torch.Tensor, *, norm_scope: str = "target_only", target_idx: int = 0, eps: float = 1e-5, allow_unsafe_norm_scope: bool = False
 ) -> torch.Tensor:
-    """Apply detached per-window instance normalization only to ``target_idx`` on ``[B, L, C]``."""
-    scope = validate_backbone_norm_scope(norm_scope)
-    assert x.ndim == 3, f"Expected [B, L, C] tensor, got {tuple(x.shape)}"
+    """Apply detached per-window instance normalization on ``[B, L, C]`` (`target_only` or opt-in `all`)."""
+    scope = validate_backbone_norm_scope(norm_scope, allow_unsafe_norm_scope=allow_unsafe_norm_scope)
+    assert x_num.ndim == 3, f"Expected [B, L, C] tensor, got {tuple(x_num.shape)}"
     if eps <= 0.0:
         raise ValueError(f"eps must be > 0, got {eps}")
+    c_dim, t_idx = x_num.size(-1), int(target_idx)
+    if not (0 <= t_idx < c_dim):
+        raise ValueError(f"target_idx={target_idx} out of bounds for C={c_dim}")
     if scope == "none":
-        return x
+        return x_num
+    if scope == "all":
+        x_stat = x_num.float() if x_num.dtype in (torch.float16, torch.bfloat16) else x_num
+        means = x_stat.mean(dim=1, keepdim=True).detach()
+        stdev = torch.sqrt(torch.var(x_stat, dim=1, keepdim=True, unbiased=False) + eps).detach()
+        return ((x_stat - means) / stdev).to(dtype=x_num.dtype)  # [B, L, C]
 
-    n_channels, t_idx = x.size(-1), int(target_idx)
-    if not (0 <= t_idx < n_channels):
-        raise ValueError(f"target_idx={target_idx} out of bounds for C={n_channels}")
-    target_slice = x[:, :, t_idx : t_idx + 1]
+    target_slice = x_num[:, :, t_idx : t_idx + 1]
     x_stat = target_slice.float() if target_slice.dtype in (torch.float16, torch.bfloat16) else target_slice
     means = x_stat.mean(dim=1, keepdim=True).detach()
     stdev = torch.sqrt(torch.var(x_stat, dim=1, keepdim=True, unbiased=False) + eps).detach()
-    normed = ((x_stat - means) / stdev).to(dtype=x.dtype)
-    parts = [p for p in (x[:, :, :t_idx] if t_idx > 0 else None, normed, x[:, :, t_idx + 1 :] if t_idx + 1 < n_channels else None) if p is not None]
+    normed = ((x_stat - means) / stdev).to(dtype=x_num.dtype)
+    parts = [p for p in (x_num[:, :, :t_idx] if t_idx > 0 else None, normed, x_num[:, :, t_idx + 1 :] if t_idx + 1 < c_dim else None) if p is not None]
     return torch.cat(parts, dim=-1)
 
 
@@ -62,6 +71,6 @@ def prepare_numerical_input(
 
 
 __all__ = [
-    "VALID_BACKBONE_NORM_SCOPES", "BackboneNormScope", "prepare_numerical_input",
-    "selective_target_instance_norm", "validate_backbone_norm_scope",
+    "ALLOWED_BACKBONE_NORM_SCOPES", "VALID_BACKBONE_NORM_SCOPES", "BackboneNormScope",
+    "prepare_numerical_input", "selective_target_instance_norm", "validate_backbone_norm_scope",
 ]

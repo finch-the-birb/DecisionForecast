@@ -4,23 +4,28 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 import numpy as np
 import torch
 
-Stage1NormScope = Literal["none", "target_only"]
-VALID_STAGE1_NORM_SCOPES: tuple[str, ...] = ("none", "target_only")
+NormScope = Literal["none", "target_only", "all"]
+Stage1NormScope = NormScope
+ALLOWED_STAGE1_NORM_SCOPES: Final[tuple[NormScope, ...]] = ("none", "target_only")
+VALID_STAGE1_NORM_SCOPES: tuple[str, ...] = ALLOWED_STAGE1_NORM_SCOPES
 
 
-def validate_stage1_norm_scope(norm_scope: str) -> Stage1NormScope:
-    """Enforce Selective-RevIN invariant: never instance-normalize exogenous vol/macro channels."""
+def validate_stage1_norm_scope(norm_scope: str, *, allow_unsafe_norm_scope: bool = False) -> NormScope:
+    """Enforce Selective-RevIN invariant unless unsafe ablation ``norm_scope='all'`` is explicitly enabled."""
     if norm_scope == "none":
         return "none"
     if norm_scope == "target_only":
         return "target_only"
+    if allow_unsafe_norm_scope and norm_scope == "all":
+        return "all"
+    expected = (*ALLOWED_STAGE1_NORM_SCOPES, "all") if allow_unsafe_norm_scope else ALLOWED_STAGE1_NORM_SCOPES
     raise ValueError(
-        f"Invalid Stage 1 norm_scope={norm_scope!r}; expected one of {VALID_STAGE1_NORM_SCOPES}. "
+        f"Invalid Stage 1 norm_scope={norm_scope!r}; expected one of {expected}. "
         "Selective-RevIN forbids instance-normalizing x_exo volatility/macro channels."
     )
 

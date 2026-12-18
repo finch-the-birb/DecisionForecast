@@ -32,6 +32,7 @@ class iTransformerBackbone(nn.Module):
         e_layers: int = 2, d_ff: int = 256, dropout: float = 0.1, use_instance_norm: bool = True,
         use_variate_emb: bool = False, norm_scope: BackboneNormScope = "target_only", post_ln: bool = False, *,
         exo_subset: Literal["all", "vol_macro"] = "all", variate_dropout: float = 0.0, use_var_gate: bool = False,
+        allow_unsafe_norm_scope: bool = False,
     ) -> None:
         super().__init__()
         if seq_len < 1 or d_endo < 1 or d_exo < 0:
@@ -40,7 +41,7 @@ class iTransformerBackbone(nn.Module):
             raise ValueError("Invalid Transformer dimensions or n_heads divisibility")
         if not (0.0 <= float(dropout) < 1.0) or not (0.0 <= float(variate_dropout) < 1.0) or exo_subset not in ("all", "vol_macro"):
             raise ValueError("Invalid dropout, variate_dropout, or exo_subset")
-        validated_scope = validate_backbone_norm_scope(norm_scope)
+        validated_scope = validate_backbone_norm_scope(norm_scope, allow_unsafe_norm_scope=allow_unsafe_norm_scope)
 
         self.seq_len, self.d_endo, self.d_exo = int(seq_len), int(d_endo), int(d_exo)
         self.exo_subset: Literal["all", "vol_macro"] = exo_subset
@@ -55,6 +56,7 @@ class iTransformerBackbone(nn.Module):
         self.d_token, self.d_repr = self.d_model, self.d_model
         self.use_instance_norm, self.use_variate_emb, self.post_ln = bool(use_instance_norm), bool(use_variate_emb), bool(post_ln)
         self.norm_scope: BackboneNormScope = validated_scope
+        self.allow_unsafe_norm_scope = bool(allow_unsafe_norm_scope)
 
         self.variate_embed = nn.Linear(self.seq_len, self.d_model)
         self.variate_id_emb = nn.Parameter(torch.randn(1, self.total_channels, self.d_model) * 0.02) if self.use_variate_emb else None
@@ -73,7 +75,7 @@ class iTransformerBackbone(nn.Module):
             x_exo_enc = x_exo_enc[:, :, list(self._exo_indices)]
         x_num = prepare_numerical_input(x_endo, x_exo_enc, self.seq_len, self.d_endo, self.eff_d_exo)
         if self.use_instance_norm:
-            x_num = selective_target_instance_norm(x_num, norm_scope=self.norm_scope)
+            x_num = selective_target_instance_norm(x_num, norm_scope=self.norm_scope, allow_unsafe_norm_scope=self.allow_unsafe_norm_scope)
 
         raw_tokens = self.variate_embed(x_num.transpose(1, 2))
         if self.variate_id_emb is not None:

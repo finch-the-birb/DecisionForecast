@@ -6,6 +6,7 @@ d_ff: 256
 dropout: 0.1
 use_instance_norm: false
 norm_scope: target_only
+allow_unsafe_norm_scope: false
 use_variate_emb: true
 post_ln: false
 exo_subset: vol_macro

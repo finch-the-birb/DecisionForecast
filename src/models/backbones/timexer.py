@@ -88,10 +88,11 @@ class TimeXerBackbone(nn.Module):
         use_replication_pad: bool = False,
         replication_pad: bool | None = None,
         pool_mode: Literal["flatten", "mean_last"] = "flatten",
+        allow_unsafe_norm_scope: bool = False,
     ) -> None:
         super().__init__()
         resolved_rep_pad = use_replication_pad if replication_pad is None else bool(replication_pad)
-        validated_scope = validate_backbone_norm_scope(norm_scope)
+        validated_scope = validate_backbone_norm_scope(norm_scope, allow_unsafe_norm_scope=allow_unsafe_norm_scope)
         if exo_norm_scope != "none":
             raise ValueError(f"Unsupported exo_norm_scope {exo_norm_scope!r}; expected 'none'")
         if exo_subset not in ("all", "vol_macro"):
@@ -114,6 +115,7 @@ class TimeXerBackbone(nn.Module):
         self.endo_ret_idx, self.endo_target_only_to_exo = int(endo_ret_idx), bool(endo_target_only_to_exo)
         self.use_instance_norm = bool(use_instance_norm)
         self.norm_scope: BackboneNormScope = validated_scope
+        self.allow_unsafe_norm_scope = bool(allow_unsafe_norm_scope)
         self.exo_norm_scope: Literal["none"] = "none"
         self.exo_subset: Literal["all", "vol_macro"] = exo_subset
         self.variate_dropout, self.use_var_gate = float(variate_dropout), bool(use_var_gate)
@@ -183,6 +185,8 @@ class TimeXerBackbone(nn.Module):
             exo_in = x_endo_aux
 
         assert exo_in.shape == (bsz, self.seq_len, self.eff_d_exo)
+        if self.use_instance_norm and self.norm_scope == "all" and exo_in.size(-1) > 0:
+            exo_in = selective_target_instance_norm(exo_in, norm_scope="all", allow_unsafe_norm_scope=self.allow_unsafe_norm_scope)
         v_num = self.exo_embed(exo_in.transpose(1, 2))
         if self.exo_var_id_emb is not None:
             v_num = v_num + self.exo_var_id_emb.to(device=v_num.device, dtype=v_num.dtype)
@@ -199,8 +203,8 @@ class TimeXerBackbone(nn.Module):
         assert x_endo.ndim == 3 and x_endo.shape[1:] == (self.seq_len, self.d_endo)
         bsz = x_endo.size(0)
         x_endo_in = (
-            selective_target_instance_norm(x_endo, norm_scope=self.norm_scope, target_idx=self.endo_ret_idx)
-            if (self.use_instance_norm and self.norm_scope == "target_only") else x_endo
+            selective_target_instance_norm(x_endo, norm_scope=self.norm_scope, target_idx=self.endo_ret_idx, allow_unsafe_norm_scope=self.allow_unsafe_norm_scope)
+            if (self.use_instance_norm and self.norm_scope != "none") else x_endo
         )
         if self.endo_target_only_to_exo and self.d_endo > 1:
             r = self.endo_ret_idx

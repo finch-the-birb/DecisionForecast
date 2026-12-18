@@ -225,6 +225,7 @@ class TimeMixerBackbone(nn.Module):
         *,
         use_instance_norm: bool = False,
         norm_scope: BackboneNormScope = "target_only",
+        allow_unsafe_norm_scope: bool = False,
     ) -> None:
         super().__init__()
         if min(d_endo, d_model, d_ff, e_layers) < 1 or d_exo < 0:
@@ -235,7 +236,7 @@ class TimeMixerBackbone(nn.Module):
             raise ValueError(f"Unsupported fmm_pool_mode: {fmm_pool_mode!r}")
         if exo_subset not in ("all", "vol_macro"):
             raise ValueError(f"Unsupported exo_subset: {exo_subset!r}")
-        validated_scope = validate_backbone_norm_scope(norm_scope)
+        validated_scope = validate_backbone_norm_scope(norm_scope, allow_unsafe_norm_scope=allow_unsafe_norm_scope)
 
         self.seq_len, self.d_endo, self.d_exo = int(seq_len), int(d_endo), int(d_exo)
         self.d_model, self.d_ff, self.e_layers, self.dropout_p = int(d_model), int(d_ff), int(e_layers), float(dropout)
@@ -248,6 +249,7 @@ class TimeMixerBackbone(nn.Module):
         self.exo_subset: Literal["all", "vol_macro"] = exo_subset
         self.use_instance_norm = bool(use_instance_norm)
         self.norm_scope: BackboneNormScope = validated_scope
+        self.allow_unsafe_norm_scope = bool(allow_unsafe_norm_scope)
 
         self.scale_seq_lens = _compute_scale_seq_lens(
             self.seq_len, self.down_sampling_layers, self.down_sampling_window, self.down_sampling_method
@@ -304,8 +306,8 @@ class TimeMixerBackbone(nn.Module):
                     exo_sel = exo_t if len(self._exo_indices) == self.d_exo else exo_t[:, :, list(self._exo_indices)]
                 x_in = torch.cat([x_endo, exo_sel], dim=-1)
             assert x_in.shape == (bsz, self.seq_len, self.c_in)
-        if self.use_instance_norm and self.norm_scope == "target_only":
-            x_in = selective_target_instance_norm(x_in, norm_scope="target_only", target_idx=0)
+        if self.use_instance_norm and self.norm_scope != "none":
+            x_in = selective_target_instance_norm(x_in, norm_scope=self.norm_scope, target_idx=0, allow_unsafe_norm_scope=self.allow_unsafe_norm_scope)
         return x_in
 
     def encode_tokens(self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None) -> torch.Tensor:
