@@ -97,12 +97,15 @@ def test_level3_validation_matrix_expansion_and_full_hydra_instantiation(tmp_pat
     assert run_stage1_matrix.main(["--matrix", str(L3_MATRIX_PATH), "--dry-run", "--runs-dir", str(tmp_path / "runs"), "--outputs-root", str(tmp_path / "out")]) == 0
     assert dict(Counter(j.group for j in jobs)) == {"group_a_patchtst_late": 15, "group_b_core_ablations": 36, "group_c_agg_dedup_factorial": 45, "group_d_dlinear_parity": 30, "group_e_c100_scaling": 18, "group_cpu_baselines": 18}
     cpu_jobs = [j for j in jobs if j.runner == "econometric"]
+    s416_ovs = ("data.patch_stride=12", "train.batch_size=16", "train.lr=5e-4", "train.head_lr_mult=1.0", "train.text_lr_mult=1.0", "train.text_weight_decay=0.02", "train.epochs=25", "train.patience=7", "train.val_metric=loss_total")
     assert len(jobs) == 162 and sum(j.runner == "neural" for j in jobs) == 144 and len(cpu_jobs) == 18
-    assert all("--lookback 60" in " ".join(j.command) and "--gamma 0.0" in " ".join(j.command) for j in cpu_jobs)
+    assert all(all(ov in j.command for ov in s416_ovs) for j in jobs if j.runner == "neural") and all("--lookback 60" in " ".join(j.command) and "--gamma 0.0" in " ".join(j.command) for j in cpu_jobs)
     built: dict[str, Any] = {}
     with hydra.initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
         for spec in (s for s in run_stage1_matrix.load_matrix_specs(L3_MATRIX_PATH) if s.runner == "neural"):
             cfg = hydra.compose(config_name="config", overrides=["data=c300" if spec.ticker_set == "paper_clean_300" else "data=c100", *spec.overrides])
+            assert cfg.data.patch_stride == 12 and cfg.train.batch_size == 16 and cfg.train.epochs == 25 and cfg.train.patience == 7 and cfg.train.val_metric == "loss_total"
+            assert cfg.train.lr == pytest.approx(5e-4) and cfg.train.head_lr_mult == pytest.approx(1.0) and cfg.train.text_lr_mult == pytest.approx(1.0) and cfg.train.text_weight_decay == pytest.approx(0.02)
             for lhs, rhs in (o.split("=", 1) for o in spec.overrides if "." in o.split("=", 1)[0]):
                 val = OmegaConf.select(cfg, lhs)
                 assert val is not None and (str(val).lower() == rhs.lower() or float(val) == pytest.approx(float(rhs)))
