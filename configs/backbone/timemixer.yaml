@@ -15,3 +15,4 @@ pool_mode: mean_last
 exo_subset: vol_macro
 use_instance_norm: false
 norm_scope: target_only
+allow_unsafe_norm_scope: false

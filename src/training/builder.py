@@ -68,8 +68,9 @@ def build_stage1_forecaster(
     d_endo, d_exo = int(dc.get("d_endo", 3)), int(dc.get("d_exo", 19))
 
     bb_name = str(bc.pop("name", "patchtst")).strip().lower()
+    allow_unsafe = bool(bc.get("allow_unsafe_norm_scope", False))
     if "norm_scope" in bc:
-        bc["norm_scope"] = validate_stage1_norm_scope(str(bc["norm_scope"]))
+        bc["norm_scope"] = validate_stage1_norm_scope(str(bc["norm_scope"]), allow_unsafe_norm_scope=allow_unsafe)
     bb_cls = get_backbone_cls(bb_name)
     backbone = bb_cls(**_bind_kwargs(bb_cls, bc, {"seq_len": seq_len, "d_endo": d_endo, "d_exo": d_exo}))
     bb_proto = cast(TSBackboneProtocol, backbone)

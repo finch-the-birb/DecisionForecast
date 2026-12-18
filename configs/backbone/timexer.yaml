@@ -8,6 +8,7 @@ patch_len: ${data.patch_len}
 patch_stride: ${data.patch_stride}
 use_instance_norm: false
 norm_scope: target_only
+allow_unsafe_norm_scope: false
 exo_norm_scope: none
 exo_subset: vol_macro
 variate_dropout: 0.15
