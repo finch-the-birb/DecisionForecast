@@ -9,6 +9,12 @@ import torch
 from torch import nn
 
 StorageDType = Literal["float16", "float32"]
+MAX_GPU_TEXT_STORE_BYTES: int = 4_000_000_000
+
+
+def _norm_device(device: torch.device | str) -> torch.device:
+    d = torch.device(device)
+    return torch.device("cuda", torch.cuda.current_device()) if d.type == "cuda" and d.index is None and torch.cuda.is_available() else d
 
 
 class IndexedTextBagStore:
@@ -113,6 +119,19 @@ class IndexedTextBagStore:
     def nbytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in (self.cell_to_slot, self.slot_embs, self.slot_mask, self.slot_msg_count, self.slot_age_hours, self.slot_is_offhours))
 
+    @property
+    def device(self) -> torch.device:
+        return self.cell_to_slot.device
+
+    def to(self, device: torch.device | str) -> IndexedTextBagStore:
+        target = _norm_device(device)
+        if self.cell_to_slot.device == target:
+            return self
+        self.cell_to_slot, self.slot_embs = self.cell_to_slot.to(device=target).contiguous(), self.slot_embs.to(device=target).contiguous()
+        self.slot_mask, self.slot_msg_count = self.slot_mask.to(device=target).contiguous(), self.slot_msg_count.to(device=target).contiguous()
+        self.slot_age_hours, self.slot_is_offhours = self.slot_age_hours.to(device=target).contiguous(), self.slot_is_offhours.to(device=target).contiguous()
+        return self
+
     def _infer_out_dim(self, text_encoder: nn.Module, device: torch.device) -> int:
         if (d_out := getattr(text_encoder, "d_out", None)) is not None:
             return int(d_out) + 1
@@ -127,8 +146,8 @@ class IndexedTextBagStore:
                 out = text_encoder(de, dm, dc)
         return int((out[0] if isinstance(out, tuple) else out).size(-1))
 
-    def encode_windows(self, date_idx: torch.Tensor, lookback: int, text_encoder: nn.Module, device: torch.device) -> torch.Tensor:
-        L = int(lookback)
+    def encode_windows(self, date_idx: torch.Tensor, lookback: int, text_encoder: nn.Module, device: torch.device, *, _force_host_gather: bool = False) -> torch.Tensor:
+        target, L = _norm_device(device), int(lookback)
         if L < 1:
             raise ValueError(f"lookback must be >= 1, got {L}")
         idx_t = torch.as_tensor(date_idx, dtype=torch.int64)
@@ -136,32 +155,39 @@ class IndexedTextBagStore:
             raise ValueError(f"date_idx must be 1D, got {tuple(idx_t.shape)}")
         b_dates = int(idx_t.size(0))
         if b_dates == 0:
-            return torch.zeros((0, self.n_tickers, L, self._infer_out_dim(text_encoder, device)), dtype=torch.float32, device=device)
-        end_cpu = idx_t.detach().to(device="cpu", dtype=torch.int64)
-        if int(end_cpu.min().item()) < L or int(end_cpu.max().item()) > self.n_dates:
+            return torch.zeros((0, self.n_tickers, L, self._infer_out_dim(text_encoder, target)), dtype=torch.float32, device=target)
+        idx_det = idx_t.detach()
+        oob = int(idx_det.min().item()) < L or int(idx_det.max().item()) > self.n_dates if idx_det.device.type == "cpu" else bool(((idx_det < L) | (idx_det > self.n_dates)).any().item())
+        if oob:
             raise ValueError(f"date_idx out of valid range [{L}, {self.n_dates}]")
 
-        win_dates = end_cpu.unsqueeze(1) + torch.arange(-L, 0, dtype=torch.int64).unsqueeze(0)  # [B, L]
-        u_dates_t, inv_idx = torch.unique(win_dates, sorted=True, return_inverse=True)
-        slot_grid = self.cell_to_slot[u_dates_t]  # [U, N]
-        non_empty = slot_grid >= 0
-        if not bool(non_empty.any().item()):
-            return torch.zeros((b_dates, self.n_tickers, L, self._infer_out_dim(text_encoder, device)), dtype=torch.float32, device=device)
-
-        u_idx, k_idx = torch.nonzero(non_empty, as_tuple=True)
-        act_slots = slot_grid[u_idx, k_idx].to(dtype=torch.int64)
-        p0 = next(text_encoder.parameters(), None)
-        enc_dtype = p0.dtype if p0 is not None else torch.float32
-        b_embs = self.slot_embs[act_slots].unsqueeze(1).to(device=device, dtype=enc_dtype)
-        b_mask = self.slot_mask[act_slots].unsqueeze(1).to(device=device)
-        b_msg = self.slot_msg_count[act_slots].unsqueeze(1).to(device=device)
-        if bool(getattr(text_encoder, "accepts_temporal_metadata", False)):
-            b_age = self.slot_age_hours[act_slots].unsqueeze(1).to(device=device, dtype=torch.float32)
-            b_off = self.slot_is_offhours[act_slots].unsqueeze(1).to(device=device, dtype=torch.float32)
-            enc = text_encoder(b_embs, b_mask, b_msg, bag_age_hours=b_age, bag_is_offhours=b_off)
+        enc_dtype = p0.dtype if (p0 := next(text_encoder.parameters(), None)) is not None else torch.float32
+        has_temporal = bool(getattr(text_encoder, "accepts_temporal_metadata", False))
+        if self.cell_to_slot.device == target and not _force_host_gather:
+            win_dates = idx_det.to(device=target, dtype=torch.int64).unsqueeze(1) + torch.arange(-L, 0, dtype=torch.int64, device=target).unsqueeze(0)  # [B, L]
+            u_dates_t, inv_idx = torch.unique(win_dates, sorted=True, return_inverse=True)
+            slot_grid = self.cell_to_slot[u_dates_t]  # [U, N]
+            u_idx, k_idx = torch.nonzero(slot_grid >= 0, as_tuple=True)
+            if u_idx.numel() == 0:
+                return torch.zeros((b_dates, self.n_tickers, L, self._infer_out_dim(text_encoder, target)), dtype=torch.float32, device=target)
+            act_slots = slot_grid[u_idx, k_idx].to(dtype=torch.int64)
+            b_embs, b_mask, b_msg = self.slot_embs[act_slots].unsqueeze(1).to(dtype=enc_dtype), self.slot_mask[act_slots].unsqueeze(1), self.slot_msg_count[act_slots].unsqueeze(1)
+            b_age, b_off = (self.slot_age_hours[act_slots].unsqueeze(1), self.slot_is_offhours[act_slots].unsqueeze(1)) if has_temporal else (None, None)
         else:
-            enc = text_encoder(b_embs, b_mask, b_msg)
+            s_dev = self.cell_to_slot.device
+            win_dates = idx_det.to(device=s_dev, dtype=torch.int64).unsqueeze(1) + torch.arange(-L, 0, dtype=torch.int64, device=s_dev).unsqueeze(0)  # [B, L]
+            u_dates_t, inv_idx = torch.unique(win_dates, sorted=True, return_inverse=True)
+            slot_grid = self.cell_to_slot[u_dates_t]  # [U, N]
+            non_empty = slot_grid >= 0
+            if not bool(non_empty.any().item()):
+                return torch.zeros((b_dates, self.n_tickers, L, self._infer_out_dim(text_encoder, target)), dtype=torch.float32, device=target)
+            u_idx, k_idx = torch.nonzero(non_empty, as_tuple=True)
+            act_slots = slot_grid[u_idx, k_idx].to(dtype=torch.int64)
+            b_embs, b_mask, b_msg = self.slot_embs[act_slots].unsqueeze(1).to(device=target, dtype=enc_dtype), self.slot_mask[act_slots].unsqueeze(1).to(device=target), self.slot_msg_count[act_slots].unsqueeze(1).to(device=target)
+            b_age, b_off = (self.slot_age_hours[act_slots].unsqueeze(1).to(device=target, dtype=torch.float32), self.slot_is_offhours[act_slots].unsqueeze(1).to(device=target, dtype=torch.float32)) if has_temporal else (None, None)
+            u_idx, k_idx, inv_idx = u_idx.to(device=target), k_idx.to(device=target), inv_idx.to(device=target)
+
+        enc = text_encoder(b_embs, b_mask, b_msg, bag_age_hours=b_age, bag_is_offhours=b_off) if has_temporal else text_encoder(b_embs, b_mask, b_msg)
         enc_flat = (enc[0] if isinstance(enc, tuple) else enc).squeeze(1).to(dtype=torch.float32)
-        out_dim = int(enc_flat.size(-1))
-        grid = enc_flat.new_zeros((int(u_dates_t.size(0)), self.n_tickers, out_dim)).index_put((u_idx.to(device=device), k_idx.to(device=device)), enc_flat)
-        return grid[inv_idx.to(device=device)].permute(0, 2, 1, 3).contiguous()
+        grid = enc_flat.new_zeros((int(u_dates_t.size(0)), self.n_tickers, int(enc_flat.size(-1)))).index_put((u_idx, k_idx), enc_flat)
+        return grid[inv_idx].permute(0, 2, 1, 3).contiguous()
