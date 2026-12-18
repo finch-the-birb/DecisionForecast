@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -24,6 +25,10 @@ from src.stage1 import IdentityFusion as _IdentityFusion
 from src.stage1 import Stage1Forecaster, Stage1Output
 from src.training.builder import cfg_section_to_dict, resolve_cfg_quantiles
 from src.utils.run_summary import sanitize_flat_metrics, write_run_summary
+
+
+def resolve_amp_bf16(device: torch.device, amp_bf16: bool = True) -> bool:
+    return bool(amp_bf16) and device.type == "cuda" and torch.cuda.is_available() and bool(torch.cuda.is_bf16_supported())
 
 
 def resolve_loader_text_store(loader: DataLoader[Any]) -> IndexedTextBagStore | None:
@@ -91,20 +96,22 @@ def _masked_cs_mean(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Ten
 @torch.no_grad()
 def predict_forecaster_split(
     forecaster: Stage1Forecaster, loader: DataLoader[Any], device: torch.device,
-    *, text_bag_store: IndexedTextBagStore | None = None,
+    *, text_bag_store: IndexedTextBagStore | None = None, amp_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Predict ``[T, N, H, Q]`` quantiles and ``[T, N, H]`` ``sigma_h`` on an eval split."""
     forecaster.eval()
+    use_bf16 = resolve_amp_bf16(device, amp_bf16)
     store = text_bag_store if text_bag_store is not None else resolve_loader_text_store(loader)
     preds_l, sig_h_l, sig_p_l, tgt_l, val_l, msg_l = [], [], [], [], [], []
     has_msg = True
     for batch in loader:
-        out, y_t, v_m, sc_s, x_text = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
+            out, y_t, v_m, sc_s, x_text = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
         v_p = v_m.unsqueeze(1) if v_m.ndim == 1 else v_m
-        preds_l.append((out.q_hat.unsqueeze(1) if out.q_hat.ndim == 3 else out.q_hat).detach().cpu())
-        sig_h_l.append((out.sigma_h.unsqueeze(1) if out.sigma_h.ndim == 2 else out.sigma_h).detach().cpu())
-        sig_p_l.append((sc_s.unsqueeze(1) if sc_s.ndim == 2 else sc_s).detach().cpu())
-        tgt_l.append((y_t.unsqueeze(1) if y_t.ndim == 2 else y_t).detach().cpu())
+        preds_l.append((out.q_hat.unsqueeze(1) if out.q_hat.ndim == 3 else out.q_hat).detach().float().cpu())
+        sig_h_l.append((out.sigma_h.unsqueeze(1) if out.sigma_h.ndim == 2 else out.sigma_h).detach().float().cpu())
+        sig_p_l.append((sc_s.unsqueeze(1) if sc_s.ndim == 2 else sc_s).detach().float().cpu())
+        tgt_l.append((y_t.unsqueeze(1) if y_t.ndim == 2 else y_t).detach().float().cpu())
         val_l.append(v_p.detach().cpu())
         if x_text is not None and has_msg:
             xt_p = x_text.unsqueeze(1) if x_text.ndim == 3 else x_text
@@ -142,10 +149,10 @@ def _score_split_tensors(
 @torch.no_grad()
 def evaluate_forecaster_split(
     forecaster: Stage1Forecaster, loader: DataLoader[Any], criterion: nn.Module, device: torch.device,
-    *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, text_bag_store: IndexedTextBagStore | None = None,
+    *, quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, text_bag_store: IndexedTextBagStore | None = None, amp_bf16: bool = True,
 ) -> dict[str, float]:
     """Score ``forecaster`` on ``loader`` with Stage 1 proper scoring rules and criterion."""
-    return _score_split_tensors(predict_forecaster_split(forecaster, loader, device, text_bag_store=text_bag_store), criterion, device, quantiles=quantiles, alpha=alpha)
+    return _score_split_tensors(predict_forecaster_split(forecaster, loader, device, text_bag_store=text_bag_store, amp_bf16=amp_bf16), criterion, device, quantiles=quantiles, alpha=alpha)
 
 
 def _calibrate_test_split(
@@ -205,10 +212,10 @@ def evaluate_and_export_fold(
     """Calibrate ``val_2 -> test``, export ``.pt`` bundles, and write RFC-8259 ``summary.json``."""
     quantiles, train_cfg = resolve_cfg_quantiles(cfg), cfg_section_to_dict(cfg.get("train"))
     cal_cfg = cfg_section_to_dict(train_cfg.get("calibration"))
-    alpha = float(cal_cfg.get("alpha", 0.10))
+    alpha, amp_bf16 = float(cal_cfg.get("alpha", 0.10)), bool(train_cfg.get("amp_bf16", True))
 
-    val2_t = predict_forecaster_split(forecaster, val2_loader, device, text_bag_store=text_bag_store)
-    test_t = predict_forecaster_split(forecaster, test_loader, device, text_bag_store=text_bag_store)
+    val2_t = predict_forecaster_split(forecaster, val2_loader, device, text_bag_store=text_bag_store, amp_bf16=amp_bf16)
+    test_t = predict_forecaster_split(forecaster, test_loader, device, text_bag_store=text_bag_store, amp_bf16=amp_bf16)
     val2_m = _score_split_tensors(val2_t, criterion, device, quantiles=quantiles, alpha=alpha)
     test_raw_m = _score_split_tensors(test_t, criterion, device, quantiles=quantiles, alpha=alpha)
     cal_res, cal_m = _calibrate_test_split(val2_t, test_t, quantiles=quantiles, cal_cfg=cal_cfg)
