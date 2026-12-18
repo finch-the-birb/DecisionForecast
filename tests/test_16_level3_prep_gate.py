@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from pathlib import Path
 from typing import Any, cast
 
 import hydra
+import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -132,3 +134,40 @@ def test_pod_sync_ssh_alias_offline_and_injection_guard(tmp_path: Path, monkeypa
     assert alias_file.is_file() and (alias_file.stat().st_mode & 0o777) == 0o600 and "Host runpod-p1\n" in alias_file.read_text(encoding="utf-8")
     with pytest.raises(ValueError):
         pod_sync_ssh.validate_ssh_alias("bad alias\nProxyCommand")
+
+
+def test_indexed_text_bag_store_to_device_parity_and_4gb_staging_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    mask = (np.arange(6)[:, None, None] % 2 == 1) & (np.arange(3)[None, :, None] < 2) & (np.arange(4)[None, None, :] < 2)
+    embs = (torch.randn(6, 3, 4, 16, generator=torch.Generator().manual_seed(17)).numpy() * mask[..., None]).astype(np.float32)
+    age, off = (np.arange(72, dtype=np.float32).reshape(6, 3, 4) + 2.0) * mask, (np.arange(72).reshape(6, 3, 4) % 2).astype(np.float32) * mask
+    store = eng.IndexedTextBagStore.from_dense_arrays(embs, mask, mask.sum(axis=-1), bag_age_hours=age, bag_is_offhours=off, storage_dtype="float16")
+    nb, date_idx, enc = store.nbytes, torch.tensor([3, 5]), stg1.SetTransformerTextEncoder(raw_dim=16, d_bot=8, d_out=8, n_heads=2, dropout=0.0).eval()
+    assert 0 < store.n_slots < 18 and store.to("cpu") is store and store.slot_embs.dtype == torch.float16 and store.nbytes == nb
+    w_res, w_host = (store.encode_windows(date_idx, lookback=3, text_encoder=enc, device=torch.device("cpu"), _force_host_gather=f) for f in (False, True))
+    assert float((w_res - w_host).abs().max().item()) == 0.0 and torch.allclose(w_res, w_host, atol=1e-6)
+    if torch.cuda.is_available():
+        cu, enc_cu, store_cu = torch.device("cuda"), copy.deepcopy(enc).to("cuda"), copy.deepcopy(store).to("cuda")
+        assert store_cu.slot_embs.dtype == torch.float16 and float((store.encode_windows(date_idx, 3, enc_cu, cu) - store_cu.encode_windows(date_idx, 3, enc_cu, cu)).abs().max().item()) < 1e-6
+    calls: list[torch.device] = []
+    monkeypatch.setattr(store, "to", lambda d: calls.__iadd__([torch.device(d)]) and store)
+    assert eng.MAX_GPU_TEXT_STORE_BYTES == 4_000_000_000 and eng.maybe_stage_text_store_on_device(store, torch.device("cpu")) is store and calls == [] and eng.maybe_stage_text_store_on_device(store, torch.device("cuda", 0)) is store and calls == [torch.device("cuda", 0)]
+    monkeypatch.setattr(eng.IndexedTextBagStore, "nbytes", property(lambda _s: eng.MAX_GPU_TEXT_STORE_BYTES + 1))
+    assert eng.maybe_stage_text_store_on_device(store, torch.device("cuda", 0)) is store and calls == [torch.device("cuda", 0)]
+
+
+def test_amp_bf16_config_plumbing_cpu_noop_and_fp32_tail_loss_casts(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _compose([]).train.amp_bf16 is True and evl.resolve_amp_bf16(torch.device("cpu"), True) is False
+    cfg, cpu, orig_fwd = _compose(["backbone=dlinear", "fusion=msgca", "embedding=hf_generic", "aggregator=naive_mean"]), torch.device("cpu"), evl.forward_stage1_batch
+    m_t, crit = bld.build_stage1_forecaster(cfg), bld.build_stage1_loss(cfg)
+    m_f = copy.deepcopy(m_t)
+    loader = DataLoader(cast(Dataset[Any], eng._make_synthetic_items(2, 3, 60, 10, 3, 19, 384, seed=31)), batch_size=2, num_workers=0)
+    st_t, st_f = ((torch.manual_seed(99), eng.train_one_epoch(m, loader, bld.build_optimizer_and_scheduler(m, cfg)[0], crit, cpu, lambda_text_aux=0.15, ogm_alpha=0.4, amp_bf16=fl))[1] for m, fl in ((m_t, True), (m_f, False)))
+    assert st_t["loss"] == st_f["loss"] and all(float((p1 - p2).abs().max().item()) == 0.0 for p1, p2 in zip(m_t.parameters(), m_f.parameters(), strict=True))
+    out, y, vm, sig, xt = orig_fwd(m_t.train(), next(iter(loader)), cpu)
+    bf_bp = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in out.diagnostics["branch_preds"].items()}
+    bf_out = stg1.Stage1Output(q_hat=out.q_hat.to(torch.bfloat16), sigma_h=out.sigma_h.to(torch.bfloat16), valid_mask=vm, diagnostics={"branch_preds": bf_bp})
+    loss_bf, ogm_bf = crit(bf_out.q_hat.float(), y.float(), scale_sigma=sig.float())[0], stg1.apply_excess_loss_ogm_ge(bf_out, y.float(), m_t.parameter_groups(), ogm_alpha=0.4, valid_mask=vm)
+    assert loss_bf.dtype == torch.float32 and torch.isfinite(loss_bf) and ogm_bf["active"] == 1.0
+    monkeypatch.setattr(evl, "forward_stage1_batch", lambda *_a, **_kw: (bf_out, y.to(torch.bfloat16), vm, sig.to(torch.bfloat16), None if xt is None else xt.to(torch.bfloat16)))
+    split = evl.predict_forecaster_split(m_t, loader, cpu)
+    assert split["preds"].dtype == torch.float32 and split["sigma_h"].dtype == torch.float32 and split["preds"].numpy().dtype == np.float32
