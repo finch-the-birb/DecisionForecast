@@ -185,6 +185,8 @@ class TimeXerBackbone(nn.Module):
             exo_in = x_endo_aux
 
         assert exo_in.shape == (bsz, self.seq_len, self.eff_d_exo)
+        if self.use_instance_norm and self.norm_scope == "all" and exo_in.size(-1) > 0:
+            exo_in = selective_target_instance_norm(exo_in, norm_scope="all", allow_unsafe_norm_scope=self.allow_unsafe_norm_scope)
         v_num = self.exo_embed(exo_in.transpose(1, 2))
         if self.exo_var_id_emb is not None:
             v_num = v_num + self.exo_var_id_emb.to(device=v_num.device, dtype=v_num.dtype)

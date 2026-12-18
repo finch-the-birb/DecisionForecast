@@ -6,6 +6,7 @@ from typing import Any, cast
 import torch
 from torch import nn
 
+from src.models.backbones.norm import selective_target_instance_norm
 from src.models.direct_quantile_heads import (
     DirectIQFHead,
     compute_causal_revin_regime_stats,
@@ -136,7 +137,16 @@ class Stage1Forecaster(nn.Module):
             bsz=bsz, seq_len=seq_len, x_text=x_text, bag_embs=bag_embs, bag_mask=bag_mask,
             msg_count=msg_count, bag_age_hours=bag_age_hours, bag_is_offhours=bag_is_offhours,
         )
-        resolved_regime = compute_causal_revin_regime_stats(x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats)
+        unsafe_all_norm = bool(getattr(self.backbone, "allow_unsafe_norm_scope", False)) and getattr(self.backbone, "norm_scope", None) == "all"
+        x_endo_head = selective_target_instance_norm(x_endo, norm_scope="all", allow_unsafe_norm_scope=True) if unsafe_all_norm else x_endo
+        x_exo_head = (
+            selective_target_instance_norm(x_exo, norm_scope="all", allow_unsafe_norm_scope=True)
+            if (unsafe_all_norm and x_exo is not None and x_exo.size(-1) > 0) else x_exo
+        )
+        resolved_regime = (
+            compute_causal_revin_regime_stats(x_endo_head, revin_sigma=None, regime_stats=None)
+            if unsafe_all_norm else compute_causal_revin_regime_stats(x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats)
+        )
         bb_proto, qh_proto = cast(TSBackboneProtocol, self.backbone), cast(QuantileHeadProtocol, self.quantile_head)
 
         tokens = self._encode_backbone_tokens(x_endo, x_exo)
@@ -189,7 +199,7 @@ class Stage1Forecaster(nn.Module):
 
         sigma_input = revin_sigma if revin_sigma is not None else _fallback_causal_sigma(x_endo)
         sigma_h = cast(torch.Tensor, cast(Any, self.scale_head)(
-            x_endo=x_endo, x_exo=x_exo, revin_sigma=sigma_input, gjr_cum_sigma=gjr_cum_sigma,
+            x_endo=x_endo_head, x_exo=x_exo_head, revin_sigma=sigma_input, gjr_cum_sigma=gjr_cum_sigma,
             regime_stats=resolved_regime, h_enc=h_repr, news_scale_feats=fusion_state.news_scale_feats,
         ))
         assert q_tilde.shape == (bsz, self.horizon, self.n_quantiles) and sigma_h.shape == (bsz, self.horizon)

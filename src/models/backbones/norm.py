@@ -40,10 +40,10 @@ def selective_target_instance_norm(
     if scope == "none":
         return x_num
     if scope == "all":
-        x_f32 = x_num.float()
-        mu = x_f32.mean(dim=1, keepdim=True).detach()
-        sd = x_f32.std(dim=1, unbiased=False, keepdim=True).clamp_min(eps).detach()
-        return ((x_f32 - mu) / sd).to(dtype=x_num.dtype)  # [B, L, C]
+        x_stat = x_num.float() if x_num.dtype in (torch.float16, torch.bfloat16) else x_num
+        means = x_stat.mean(dim=1, keepdim=True).detach()
+        stdev = torch.sqrt(torch.var(x_stat, dim=1, keepdim=True, unbiased=False) + eps).detach()
+        return ((x_stat - means) / stdev).to(dtype=x_num.dtype)  # [B, L, C]
 
     target_slice = x_num[:, :, t_idx : t_idx + 1]
     x_stat = target_slice.float() if target_slice.dtype in (torch.float16, torch.bfloat16) else target_slice
