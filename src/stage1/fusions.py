@@ -260,8 +260,8 @@ def apply_excess_loss_ogm_ge(
 
     eval_fn = loss_fn if loss_fn is not None else (lambda pred, tgt: pinball_loss(pred, tgt, quantiles=quantiles))
     with torch.no_grad():
-        y_act = y_target[active_mask]
-        loss_ts, loss_txt, loss_null = float(eval_fn(q_ts.detach()[active_mask], y_act).item()), float(eval_fn(q_txt.detach()[active_mask], y_act).item()), float(eval_fn(q_null.detach()[active_mask], y_act).item())
+        y_act = y_target[active_mask].float()
+        loss_ts, loss_txt, loss_null = float(eval_fn(q_ts.detach()[active_mask].float(), y_act).item()), float(eval_fn(q_txt.detach()[active_mask].float(), y_act).item()), float(eval_fn(q_null.detach()[active_mask].float(), y_act).item())
 
     rho_ts = compute_ogm_excess_ratio(loss_txt, loss_ts, loss_null, eps=eps)
     k_ts, k_text = compute_ogm_modulation_factor(rho_ts, ogm_alpha, k_min=k_min), compute_ogm_modulation_factor(1.0 / max(rho_ts, 1e-12), ogm_alpha, k_min=k_min)

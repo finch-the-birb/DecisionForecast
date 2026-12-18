@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -48,6 +49,7 @@ from src.training.evaluator import (
     evaluate_and_export_fold,
     evaluate_forecaster_split,
     forward_stage1_batch,
+    resolve_amp_bf16,
     resolve_loader_text_store,
     resolve_run_target,
 )
@@ -60,6 +62,16 @@ from src.utils.run_summary import (
 from src.utils.seed import set_seed
 
 log = logging.getLogger(__name__)
+MAX_GPU_TEXT_STORE_BYTES: int = 4_000_000_000
+
+
+def maybe_stage_text_store_on_device(
+    store: IndexedTextBagStore | None, device: torch.device, *, max_bytes: int = MAX_GPU_TEXT_STORE_BYTES
+) -> IndexedTextBagStore | None:
+    if store is not None and device.type == "cuda" and int(store.nbytes) <= int(max_bytes):
+        to_fn = getattr(store, "to", None)
+        return cast(IndexedTextBagStore, to_fn(device)) if callable(to_fn) else store
+    return store
 
 
 def _group_grad_norm(params: Sequence[nn.Parameter]) -> float:
@@ -78,9 +90,11 @@ def train_one_epoch(
     criterion: nn.Module, device: torch.device, *, quantiles: Sequence[float] = STAGE1_QUANTILES,
     grad_clip: float = 1.0, lambda_text_aux: float = 0.0, ogm_alpha: float = 0.0,
     ogm_k_min: float = 0.5, ogm_ge_std: float = 0.0, text_bag_store: IndexedTextBagStore | None = None,
+    amp_bf16: bool = True,
 ) -> dict[str, float]:
     """Execute one Stage 1 training epoch with optional text-aux CRPS and Excess-Loss OGM-GE."""
     forecaster.train()
+    use_bf16 = resolve_amp_bf16(device, amp_bf16)
     store = text_bag_store if text_bag_store is not None else resolve_loader_text_store(loader)
     pgroups = forecaster.parameter_groups()
     trainable = [p for plist in pgroups.values() for p in plist]
@@ -94,15 +108,17 @@ def train_one_epoch(
 
     for batch in loader:
         optimizer.zero_grad(set_to_none=True)
-        out, y_target, valid_mask, scale_sigma, _ = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
-        loss, _ = criterion(out.q_hat, y_target, valid_mask=valid_mask, scale_sigma=scale_sigma)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
+            out, y_target, valid_mask, scale_sigma, _ = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
+        y_f32, sig_f32 = y_target.float(), scale_sigma.float()
+        loss, _ = criterion(out.q_hat.float(), y_f32, valid_mask=valid_mask, scale_sigma=sig_f32)
         total_loss, step_aux = loss, 0.0
 
         bp = out.diagnostics.get("branch_preds")
         if aux_fn is not None and isinstance(bp, Mapping):
             news_valid = cast(torch.Tensor, bp["win_has_news"]).to(device=device, dtype=torch.bool) & valid_mask
             if bool(news_valid.any()):
-                loss_aux, _ = aux_fn(cast(torch.Tensor, bp["q_hat_txt_live"]), y_target, valid_mask=news_valid, scale_sigma=scale_sigma)
+                loss_aux, _ = aux_fn(cast(torch.Tensor, bp["q_hat_txt_live"]).float(), y_f32, valid_mask=news_valid, scale_sigma=sig_f32)
                 step_aux = float(loss_aux.detach().item())
                 total_loss = total_loss + float(lambda_text_aux) * loss_aux
 
@@ -112,7 +128,7 @@ def train_one_epoch(
 
         if float(ogm_alpha) > 0.0:
             ogm = apply_excess_loss_ogm_ge(
-                out, y_target, pgroups, ogm_alpha=float(ogm_alpha), k_min=float(ogm_k_min),
+                out, y_f32, pgroups, ogm_alpha=float(ogm_alpha), k_min=float(ogm_k_min),
                 ge_std=float(ogm_ge_std), valid_mask=valid_mask, quantiles=quantiles,
             )
             if ogm.get("active", 0.0) > 0.0:
@@ -158,6 +174,7 @@ def fit_stage1_forecaster(
     try:
         set_seed(int(tc.get("seed", 42)))
         dev = device if device is not None else resolve_device(str(tc.get("device", "auto")))
+        staged_store, amp_bf16 = maybe_stage_text_store_on_device(text_bag_store, dev), bool(tc.get("amp_bf16", True))
         forecaster, criterion = forecaster.to(dev), build_stage1_loss(cfg).to(dev)
         optimizer, scheduler = build_optimizer_and_scheduler(forecaster, cfg)
         quantiles = resolve_cfg_quantiles(cfg)
@@ -173,7 +190,7 @@ def fit_stage1_forecaster(
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         best_path = ckpt_dir / "best.pt"
 
-        val1_ep0 = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=text_bag_store)
+        val1_ep0 = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=staged_store, amp_bf16=amp_bf16)
         if val_metric not in val1_ep0:
             raise KeyError(f"val_metric={val_metric!r} missing from {sorted(val1_ep0)}")
         best_val, best_epoch, epochs_trained, patience_left = float("inf"), 0, 0, patience
@@ -182,7 +199,7 @@ def fit_stage1_forecaster(
         for epoch in range(1, epochs + 1):
             tr_stats = train_one_epoch(
                 forecaster, train_loader, optimizer, criterion, dev, quantiles=quantiles, grad_clip=grad_clip,
-                lambda_text_aux=l_aux, ogm_alpha=o_alpha, ogm_k_min=o_kmin, ogm_ge_std=o_gestd, text_bag_store=text_bag_store,
+                lambda_text_aux=l_aux, ogm_alpha=o_alpha, ogm_k_min=o_kmin, ogm_ge_std=o_gestd, text_bag_store=staged_store, amp_bf16=amp_bf16,
             )
             epochs_trained = epoch
             if scheduler is not None:
@@ -196,7 +213,7 @@ def fit_stage1_forecaster(
             if epoch % eval_every != 0:
                 continue
 
-            val1_m = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=text_bag_store)
+            val1_m = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=staged_store, amp_bf16=amp_bf16)
             cur = float(val1_m[val_metric])
             last_metrics = {f"val1_{k}": float(v) for k, v in val1_m.items()}
             log.info("Epoch %d/%d — train_loss=%.5f val1_%s=%.5f", epoch, epochs, tr_stats["loss"], val_metric, cur)
@@ -210,11 +227,11 @@ def fit_stage1_forecaster(
 
         if best_path.is_file():
             forecaster.load_state_dict(torch.load(best_path, map_location=dev, weights_only=True)["forecaster"])
-        val1_final = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=text_bag_store)
+        val1_final = evaluate_forecaster_split(forecaster, val1_loader, criterion, dev, quantiles=quantiles, alpha=alpha, text_bag_store=staged_store, amp_bf16=amp_bf16)
         extra["best_epoch"], extra["epochs_trained"] = float(best_epoch), float(epochs_trained)
         return evaluate_and_export_fold(
             forecaster, val2_loader, test_loader, criterion, cfg, dev,
-            val1_metrics=val1_final, extra_metrics=extra, text_bag_store=text_bag_store,
+            val1_metrics=val1_final, extra_metrics=extra, text_bag_store=staged_store,
             output_dir=out_dir, run_id=resolved_run_id, runs_dir=resolved_runs_dir,
         )
     except BaseException as exc:
@@ -361,12 +378,14 @@ def run_synthetic_dry_run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, floa
     ev_items = cast(Dataset[Any], _make_synthetic_items(4, 3, seq_len, horizon, d_endo, d_exo, raw_dim, seed + 101))
     tr_l, ev_l = DataLoader(tr_items, batch_size=2, num_workers=0), DataLoader(ev_items, batch_size=4, num_workers=0)
 
+    amp_bf16 = bool(tc.get("amp_bf16", True))
     tr_stats = train_one_epoch(
         forecaster, tr_l, optimizer, criterion, dev, quantiles=quantiles,
         grad_clip=float(tc.get("grad_clip", 1.0)), lambda_text_aux=float(fc.get("lambda_text_aux", 0.0)),
-        ogm_alpha=float(fc.get("ogm_alpha", 0.0)), ogm_k_min=float(fc.get("ogm_k_min", 0.5)), ogm_ge_std=float(fc.get("ogm_ge_std", 0.0)),
+        ogm_alpha=float(fc.get("ogm_alpha", 0.0)), ogm_k_min=float(fc.get("ogm_k_min", 0.5)),
+        ogm_ge_std=float(fc.get("ogm_ge_std", 0.0)), amp_bf16=amp_bf16,
     )
     assert math.isfinite(tr_stats["loss"])
     assert tr_stats.get("grad_norm_backbone_step0", 0.0) + tr_stats.get("grad_norm_head_step0", 0.0) > 0.0
-    val1_m = evaluate_forecaster_split(forecaster, ev_l, criterion, dev, quantiles=quantiles)
+    val1_m = evaluate_forecaster_split(forecaster, ev_l, criterion, dev, quantiles=quantiles, amp_bf16=amp_bf16)
     return evaluate_and_export_fold(forecaster, ev_l, ev_l, criterion, cfg, dev, val1_metrics=val1_m, extra_metrics={"dry_run": 1.0, "epochs_trained": 1.0, **tr_stats})
