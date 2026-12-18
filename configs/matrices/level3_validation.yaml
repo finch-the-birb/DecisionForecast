@@ -11,11 +11,7 @@ groups:
     folds: [1, 2, 3]
     specs:
       - name: patchtst_timemmd_l3
-        overrides:
-          - backbone=patchtst
-          - fusion=timemmd
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
+        overrides: [backbone=patchtst, fusion=timemmd, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   group_b_core_ablations:
     description: "Level 3 Group B: Core architectural ablations (scale, Standard-RevIN, no-inner-norm, no-OGM) on c300 (36 jobs)"
@@ -24,35 +20,13 @@ groups:
     folds: [1, 2, 3]
     specs:
       - name: patchtst_msgca_g1
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
-          - scale.type=revin_sqrt_h
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, scale.type=revin_sqrt_h, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_std_revin
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
-          - backbone.allow_unsafe_norm_scope=true
-          - backbone.norm_scope=all
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, backbone.allow_unsafe_norm_scope=true, backbone.norm_scope=all, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_no_inner_norm
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
-          - backbone.use_instance_norm=false
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, backbone.use_instance_norm=false, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_no_ogm
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
-          - fusion.ogm_alpha=0.0
-          - fusion.lambda_text_aux=0.0
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, fusion.ogm_alpha=0.0, fusion.lambda_text_aux=0.0, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   # Note: 6th factorial cell (set_transformer + dedup=0.90) reuses patchtst_msgca seeds [42, 123, 456].
   group_c_agg_dedup_factorial:
@@ -62,35 +36,15 @@ groups:
     folds: [1, 2, 3]
     specs:
       - name: patchtst_msgca_naive_dedup0
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=naive_mean
-          - aggregator.dedup_intra_bag_cos_threshold=0.0
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=naive_mean, aggregator.dedup_intra_bag_cos_threshold=0.0, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_naive_dedup90
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=naive_mean
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=naive_mean, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_mil_dedup0
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=gated_mil
-          - aggregator.dedup_intra_bag_cos_threshold=0.0
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=gated_mil, aggregator.dedup_intra_bag_cos_threshold=0.0, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_mil_dedup90
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=gated_mil
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=gated_mil, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca_set_dedup0
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.0
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.0, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   group_d_dlinear_parity:
     description: "Level 3 Group D: 5-seed DLinear unimodal vs MSGCA s416 hyperparameter parity on c300 (30 jobs)"
@@ -99,25 +53,9 @@ groups:
     folds: [1, 2, 3]
     specs:
       - name: dlinear_parity_none
-        overrides:
-          - backbone=dlinear
-          - fusion=none
-          - train.batch_size=16
-          - train.lr=5e-4
-          - head.init_residual_scale=0.25
-          - train.text_weight_decay=0.02
+        overrides: [backbone=dlinear, fusion=none, head.init_residual_scale=0.25, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: dlinear_parity_msgca
-        overrides:
-          - backbone=dlinear
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
-          - train.batch_size=16
-          - train.lr=5e-4
-          - head.init_residual_scale=0.25
-          - fusion.dropout=0.2
-          - train.text_weight_decay=0.02
-          - fusion.ogm_alpha=0.4
+        overrides: [backbone=dlinear, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, head.init_residual_scale=0.25, fusion.dropout=0.2, fusion.ogm_alpha=0.4, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   group_e_c100_scaling:
     description: "Level 3 Group E: Universe scaling sensitivity on c100 (paper_clean, 18 jobs)"
@@ -126,42 +64,18 @@ groups:
     folds: [1, 2, 3]
     specs:
       - name: patchtst_c100_none
-        overrides:
-          - backbone=patchtst
-          - fusion=none
+        overrides: [backbone=patchtst, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_c100_msgca
-        overrides:
-          - backbone=patchtst
-          - fusion=msgca
-          - aggregator=set_transformer
-          - aggregator.dedup_intra_bag_cos_threshold=0.90
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   group_cpu_baselines:
     description: "Level 3 CPU Baselines: Lookback-matched (L=60, gamma=0.0) econometric and LightGBM QR controls on c300 (18 jobs)"
     ticker_set: paper_clean_300
     folds: [1, 2, 3]
     specs:
-      - name: garch_x_frozen
-        runner: econometric
-        econometric_model: garch_x
-        overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]
-      - name: garch_x_rolling
-        runner: econometric
-        econometric_model: garch_x
-        overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]
-      - name: gjr_garch_frozen
-        runner: econometric
-        econometric_model: gjr_garch
-        overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]
-      - name: gjr_garch_rolling
-        runner: econometric
-        econometric_model: gjr_garch
-        overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]
-      - name: lgbm_qr_volmacro
-        runner: econometric
-        econometric_model: lgbm_qr_volmacro
-        overrides: ["--lookback", "60", "--gamma", "0.0"]
-      - name: lgbm_qr_multimodal
-        runner: econometric
-        econometric_model: lgbm_qr_multimodal
-        overrides: ["--lookback", "60", "--gamma", "0.0"]
+      - {name: garch_x_frozen, runner: econometric, econometric_model: garch_x, overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]}
+      - {name: garch_x_rolling, runner: econometric, econometric_model: garch_x, overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]}
+      - {name: gjr_garch_frozen, runner: econometric, econometric_model: gjr_garch, overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]}
+      - {name: gjr_garch_rolling, runner: econometric, econometric_model: gjr_garch, overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]}
+      - {name: lgbm_qr_volmacro, runner: econometric, econometric_model: lgbm_qr_volmacro, overrides: ["--lookback", "60", "--gamma", "0.0"]}
+      - {name: lgbm_qr_multimodal, runner: econometric, econometric_model: lgbm_qr_multimodal, overrides: ["--lookback", "60", "--gamma", "0.0"]}
