@@ -1,64 +1,63 @@
-"""FNSPID data loading, splits, and PyTorch datasets."""
+"""Stage 1 synchronized panel data loading, causal walk-forward splits, and text-bag providers."""
 
-from src.data.collate import forecast_collate, make_forecast_loader
-from src.data.dataset import (
-    FNSPIDForecastDataset,
-    TickerDataStore,
-    WindowIndex,
-    build_datasets,
-    log_text_coverage,
-    precache_news_for_tickers,
-    split_text_coverage,
+from src.data.embedding_providers import (
+    FinBERTEmbeddingProvider,
+    HFTransformerEmbeddingProvider,
+    PrecomputedEmbeddingProvider,
+    article_cache_key,
+    build_embedding_cache_metadata,
+    encoder_slug,
+    resolve_article_text,
 )
-from src.data.embeddings import TextEmbeddingCache
+from src.data.indexed_text_bags import IndexedTextBagStore
 from src.data.news_binding import (
     bind_news_to_sessions,
+    bind_news_to_sessions_with_timing,
+    deduplicate_session_texts,
     fold_text_cache_path,
+    is_valid_english_financial_text,
     pack_daily_news_bags,
 )
 from src.data.panel_dataset import SynchronizedPanelDataset
-from src.data.paths import resolve_data_root
-from src.data.selective_norm import RobustExoScaler, selective_revin_stage1
-from src.data.text_compact import (
-    CompactTextState,
-    build_compact_daily_series,
-    fit_compact_state,
+from src.data.paths import local_news_path, local_prices_dir, resolve_data_root
+from src.data.selective_norm import (
+    FrozenGJRAnchorPanel,
+    GJRParams,
+    RobustExoScaler,
+    precompute_frozen_gjr_anchor_panel,
+    selective_revin_stage1,
 )
-from src.data.text_series import build_daily_series, pool_window
+from src.data.stage1_cache import (
+    build_stage1_panel_cache,
+    build_stage1_text_bag_cache,
+    load_clean_universe_manifest,
+    load_news_for_ticker,
+    load_stage1_panel_cache,
+    load_stage1_text_bag_cache,
+    precache_news_for_tickers,
+    stage1_panel_cache_path,
+    stage1_text_bag_cache_path,
+)
 from src.data.walk_forward import (
     DEFAULT_FOLDS,
     EMBARGO_BARS,
     FourStageFoldWindows,
+    WalkForwardFold,
+    purge_bars,
     stage1_walk_forward_splits,
     walk_forward_splits,
 )
 
 __all__ = [
-    "DEFAULT_FOLDS",
-    "EMBARGO_BARS",
-    "CompactTextState",
-    "FNSPIDForecastDataset",
-    "FourStageFoldWindows",
-    "RobustExoScaler",
-    "SynchronizedPanelDataset",
-    "TextEmbeddingCache",
-    "TickerDataStore",
-    "WindowIndex",
-    "bind_news_to_sessions",
-    "build_compact_daily_series",
-    "build_daily_series",
-    "build_datasets",
-    "fit_compact_state",
-    "fold_text_cache_path",
-    "forecast_collate",
-    "log_text_coverage",
-    "make_forecast_loader",
-    "pack_daily_news_bags",
-    "pool_window",
-    "precache_news_for_tickers",
-    "resolve_data_root",
-    "selective_revin_stage1",
-    "split_text_coverage",
-    "stage1_walk_forward_splits",
-    "walk_forward_splits",
+    "DEFAULT_FOLDS", "EMBARGO_BARS", "FinBERTEmbeddingProvider", "FourStageFoldWindows",
+    "FrozenGJRAnchorPanel", "GJRParams", "HFTransformerEmbeddingProvider", "IndexedTextBagStore",
+    "PrecomputedEmbeddingProvider", "RobustExoScaler", "SynchronizedPanelDataset", "WalkForwardFold",
+    "article_cache_key", "bind_news_to_sessions", "bind_news_to_sessions_with_timing",
+    "build_embedding_cache_metadata", "build_stage1_panel_cache", "build_stage1_text_bag_cache",
+    "deduplicate_session_texts", "encoder_slug", "fold_text_cache_path", "is_valid_english_financial_text",
+    "load_clean_universe_manifest", "load_news_for_ticker", "load_stage1_panel_cache",
+    "load_stage1_text_bag_cache", "local_news_path", "local_prices_dir", "pack_daily_news_bags",
+    "precache_news_for_tickers", "precompute_frozen_gjr_anchor_panel", "purge_bars",
+    "resolve_article_text", "resolve_data_root", "selective_revin_stage1",
+    "stage1_panel_cache_path", "stage1_text_bag_cache_path", "stage1_walk_forward_splits", "walk_forward_splits",
 ]

@@ -1,0 +1,7 @@
+name: dlinear
+d_model: 64
+kernel_size: 25
+dropout: 0.1
+use_instance_norm: false
+norm_scope: target_only
+target_only_readout: true

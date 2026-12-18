@@ -1,0 +1,7 @@
+name: finbert
+provider: finbert
+model_name: ProsusAI/finbert
+raw_dim: 768
+layer_index: 11
+max_length: 256
+dtype: float16

@@ -1,0 +1,25 @@
+name: c300
+root: ${oc.env:FNSPID_ROOT,Data/FNSPID}
+ticker_set: paper_clean_300
+universe_manifest: ${data.root}/cache/paper_clean_300_universe.json
+dev_tickers: [AAPL, MSFT, NVDA, JPM, XOM]
+lookback_T: 60
+patch_len: 12
+patch_stride: 6
+horizon: 10
+d_endo: 3
+d_exo: 19
+purge_bars: 9
+embargo_bars: 14
+folds: [1, 2, 3]
+fold: 3
+revin_vol_mode: ewma_full
+revin_ewma_span: 20
+exo_clip: 10.0
+zero_drift_denorm: true
+har_mode: stationary_log_ratio
+text:
+  enabled: true
+  indexed: true
+  storage_dtype: float16
+  layer_mode: layer11

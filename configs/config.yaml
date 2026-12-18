@@ -1,21 +1,47 @@
 # @package _global_
-# Stage 1 Distributional Forecasting protocol: TimeXer-QR on FNSPID panel.
 defaults:
-  - data: fnspid_stage1
-  - model: timexer_qr
+  - data: c300
+  - embedding: finbert
+  - aggregator: set_transformer
+  - backbone: patchtst
+  - fusion: msgca
   - train: default
   - _self_
 
+head:
+  type: direct_iqf
+  hidden_dim: 64
+  dropout: 0.1
+  student_t_df: 5.0
+  student_t_df_end: 12.0
+  init_residual_scale: 0.25
+
+scale:
+  type: asym_har_v2
+  hidden_dim: 32
+  max_log_scale: 1.25
+  use_enc_repr: true
+  use_news_scale: ${fusion.use_news_scale}
+
+loss:
+  kind: crps_winkler
+  delta: 1.0e-3
+  alpha_interval: 0.10
+  lambda_winkler: 0.05
+  sigma_floor: 1.0e-4
+  use_huber: true
+
+quantiles: [0.005, 0.01, 0.015, 0.025, 0.035, 0.05, 0.075, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.975, 0.99]
+
 experiment:
-  name: ${model.name}_T${data.lookback_T}_H${data.horizon}_s${train.seed}
-  tags:
-    - forecasting
-    - fnspid
-    - ${model.name}
+  name: ${backbone.name}_${fusion.name}_${data.name}_f${data.fold}_s${train.seed}
+  run_id: ${experiment.name}
+  tags: ["stage1", "${backbone.name}", "${fusion.name}", "${data.ticker_set}"]
 
 paths:
   output_dir: ${hydra:runtime.output_dir}
   checkpoint_dir: ${paths.output_dir}/checkpoints
+  runs_dir: ${paths.output_dir}/runs
 
 hydra:
   run:

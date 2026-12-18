@@ -1,0 +1,13 @@
+name: set_transformer
+d_bot: 64
+d_out: 16
+n_heads: 4
+n_seeds: 2
+dropout: 0.4
+layer_mode: layer11
+msg_vol_scale: 1.0
+dedup_intra_bag_cos_threshold: 0.90
+dedup_duplicate_weight: 0.1
+use_temporal_decay: true
+alpha_age_init: -1.5
+carryover_threshold_hours: 24.0

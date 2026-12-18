@@ -1,0 +1,10 @@
+name: timemmd
+hidden_dim: 64
+dropout: 0.2
+pooling_mode: masked_recency
+weight_text_init: 0.05
+use_news_scale: true
+lambda_text_aux: 0.15
+ogm_alpha: 0.4
+ogm_k_min: 0.5
+ogm_ge_std: 0.0

@@ -1,0 +1,6 @@
+name: naive_mean
+d_bot: 64
+d_out: 16
+dropout: 0.4
+layer_mode: layer11
+msg_vol_scale: 1.0

@@ -2,31 +2,25 @@ from __future__ import annotations
 
 from typing import Any
 
-import mlflow
+import mlflow  # type: ignore[import-untyped]
 from omegaconf import DictConfig, OmegaConf
 
 
+def _flatten(prefix: str, obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            out.update(_flatten(f"{prefix}.{k}" if prefix else str(k), v))
+        return out
+    return {prefix: ",".join(str(v) for v in obj) if isinstance(obj, list) else obj}
+
+
 def flatten_cfg(cfg: DictConfig) -> dict[str, Any]:
-    """Resolve and flatten Hydra config for MLflow params."""
     container = OmegaConf.to_container(cfg, resolve=True)
     assert isinstance(container, dict)
     return _flatten("", container)
 
 
-def _flatten(prefix: str, obj: Any) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            path = f"{prefix}.{key}" if prefix else str(key)
-            out.update(_flatten(path, value))
-    elif isinstance(obj, list):
-        out[prefix] = ",".join(str(v) for v in obj)
-    else:
-        out[prefix] = obj
-    return out
-
-
 def log_cfg_params(cfg: DictConfig) -> None:
-    flat = flatten_cfg(cfg)
-    for key, value in flat.items():
-        mlflow.log_param(key, value)
+    for k, v in flatten_cfg(cfg).items():
+        mlflow.log_param(k, v)

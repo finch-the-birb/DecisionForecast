@@ -1,4 +1,4 @@
-"""CLI runner for Stage 1 causal econometric baselines (QR-Ridge, GJR-GARCH, CAViaR-AS)."""
+"""CLI runner for Stage 1 causal econometric & tabular CPU baselines."""
 
 from __future__ import annotations
 
@@ -21,13 +21,13 @@ log = logging.getLogger("run_stage1_econometric")
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run Stage 1 econometric baseline on a fold-isolated panel cache."
+        description="Run Stage 1 econometric or tabular baseline on a fold-isolated panel cache."
     )
     parser.add_argument(
         "--model",
         required=True,
         choices=sorted(ECONOMETRIC_MODELS),
-        help="Econometric baseline name.",
+        help="Econometric or tabular baseline name.",
     )
     parser.add_argument(
         "--data-root",
@@ -67,89 +67,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Root directory for summary.json artifacts (default: artifacts/runs).",
     )
     parser.add_argument(
-        "--lookback",
-        type=int,
-        default=96,
-        help="Lookback window length L (default: 96).",
-    )
-    parser.add_argument(
-        "--horizon",
-        type=int,
-        default=10,
-        help="Forecast horizon H (default: 10).",
-    )
-    parser.add_argument(
-        "--embargo-bars",
-        type=int,
-        default=14,
-        help="Embargo gap in trading bars between splits (default: 14).",
-    )
-    parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.10,
-        help="Two-sided interval miscoverage level (default: 0.10).",
-    )
-    parser.add_argument(
-        "--gamma",
-        type=float,
-        default=0.005,
-        help="Online ACI step size (default: 0.005).",
-    )
-    parser.add_argument(
-        "--window-size",
-        type=int,
-        default=250,
-        help="Rolling conformal calibration window M (default: 250).",
-    )
-    parser.add_argument(
-        "--l2-alpha",
-        type=float,
-        default=1e-2,
-        help="L2 regularization strength for qr_ridge (default: 1e-2).",
-    )
-    parser.add_argument(
-        "--qr-max-iter",
-        type=int,
-        default=100,
-        help="Maximum L-BFGS-B iterations for qr_ridge (default: 100).",
-    )
-    parser.add_argument(
-        "--min-history",
-        type=int,
-        default=120,
-        help="Minimum history length before gjr_garch uses fallback (default: 120).",
-    )
-    parser.add_argument(
-        "--max-history",
-        type=int,
+        "--text-bag-cache",
+        type=Path,
         default=None,
-        help="Optional trailing history cap for gjr_garch/caviar_as (default: uncapped).",
+        help="Optional fold text-bag .npz cache path for lgbm_qr_multimodal.",
     )
-    parser.add_argument(
-        "--refit-every",
-        type=int,
-        default=1,
-        help="Refit cadence in evaluation steps for gjr_garch/caviar_as (default: 1).",
-    )
+    parser.add_argument("--lookback", type=int, default=96, help="Lookback window length L (default: 96).")
+    parser.add_argument("--horizon", type=int, default=10, help="Forecast horizon H (default: 10).")
+    parser.add_argument("--embargo-bars", type=int, default=14, help="Embargo gap in trading bars (default: 14).")
+    parser.add_argument("--alpha", type=float, default=0.10, help="Two-sided miscoverage level (default: 0.10).")
+    parser.add_argument("--gamma", type=float, default=0.005, help="Online ACI step size (default: 0.005).")
+    parser.add_argument("--window-size", type=int, default=250, help="Rolling calibration window M (default: 250).")
+    parser.add_argument("--l2-alpha", type=float, default=1e-2, help="L2 regularization for qr_ridge (default: 1e-2).")
+    parser.add_argument("--qr-max-iter", type=int, default=100, help="Max L-BFGS-B iterations for qr_ridge (default: 100).")
+    parser.add_argument("--min-history", type=int, default=120, help="Minimum history length before fallback (default: 120).")
+    parser.add_argument("--max-history", type=int, default=None, help="Optional trailing history cap (default: uncapped).")
+    parser.add_argument("--refit-every", type=int, default=1, help="Refit cadence in evaluation steps (default: 1).")
     parser.add_argument(
         "--fit-mode",
         choices=("rolling", "frozen"),
         default="rolling",
-        help="Parameter estimation protocol: rolling refit or frozen Train-only fit with causal filtering (default: rolling).",
+        help="Parameter estimation protocol: rolling refit or frozen Train-only fit (default: rolling).",
     )
-    parser.add_argument(
-        "--max-train-windows",
-        type=int,
-        default=None,
-        help="Optional cap on training windows for smoke testing.",
-    )
-    parser.add_argument(
-        "--max-eval-windows",
-        type=int,
-        default=None,
-        help="Optional cap on Val-2 and Test windows for smoke testing.",
-    )
+    parser.add_argument("--max-train-windows", type=int, default=None, help="Optional cap on training windows.")
+    parser.add_argument("--max-eval-windows", type=int, default=None, help="Optional cap on Val-2 and Test windows.")
     return parser
 
 
@@ -161,16 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    run_id = (
-        str(args.run_id)
-        if args.run_id is not None
-        else f"{args.model}_{args.ticker_set}_fold{args.fold}"
-    )
-    output_dir = (
-        Path(args.output_dir)
-        if args.output_dir is not None
-        else Path("outputs") / run_id
-    )
+    run_id = str(args.run_id) if args.run_id is not None else f"{args.model}_{args.ticker_set}_fold{args.fold}"
+    output_dir = Path(args.output_dir) if args.output_dir is not None else Path("outputs") / run_id
 
     try:
         metrics = run_stage1_econometric_fold(
@@ -192,13 +125,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_history=int(args.min_history),
             max_history=int(args.max_history) if args.max_history is not None else None,
             refit_every=int(args.refit_every),
-            max_train_windows=(
-                int(args.max_train_windows) if args.max_train_windows is not None else None
-            ),
-            max_eval_windows=(
-                int(args.max_eval_windows) if args.max_eval_windows is not None else None
-            ),
+            max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
+            max_eval_windows=int(args.max_eval_windows) if args.max_eval_windows is not None else None,
             fit_mode=cast(EconometricFitMode, args.fit_mode),
+            text_bag_cache=args.text_bag_cache,
         )
         log.info(
             "Econometric fold complete: model=%s fold=%d cal_wql=%.5f cal_fz0=%.5f cal_coverage=%.4f",

@@ -1,14 +1,9 @@
-"""4-group causal orthogonal feature basis and global macro exogenous channels.
-
-Stage 1 numerical feature pipeline per Articles/text/Драфт_отчета_v6.md Section 3.1
-and Articles/text/Диплом_v2.md Section 3.1. Explicitly excludes TreeSHAP feature
-selection and rFFT spectral harmonics.
-"""
+"""4-group causal orthogonal feature basis and global macro exogenous channels."""
 
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
+import pandas as pd  # type: ignore[import-untyped]
 
 ENDO_COLUMNS: tuple[str, ...] = ("log_ret_1d", "parkinson_vol", "gk_vol")
 
@@ -66,21 +61,7 @@ def compute_orthogonal_basis(
     *,
     eps: float = 1e-8,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute strictly causal Stage 1 endogenous [T, 3] and exogenous [T, 12] features.
-
-    Parameters
-    ----------
-    ohlcv:
-        Single-ticker daily OHLCV DataFrame with columns (case-insensitive)
-        ``open``, ``high``, ``low``, ``close``, ``volume``.
-    eps:
-        Positive numerical stability floor for divisions.
-
-    Returns
-    -------
-    tuple[pd.DataFrame, pd.DataFrame]
-        ``(endo_df [T, 3], exo_tech_df [T, 12])`` aligned to ``ohlcv.index``.
-    """
+    """Compute strictly causal Stage 1 endogenous ``[T, 3]`` and exogenous ``[T, 12]`` features."""
     if eps <= 0.0:
         raise ValueError("eps must be positive")
     clean = _prepare_ohlcv(ohlcv)
@@ -104,79 +85,40 @@ def compute_orthogonal_basis(
     parkinson_vol = np.sqrt(parkinson_var.clip(lower=0.0))
     gk_vol = np.sqrt(gk_var.clip(lower=0.0))
 
-    endo_df = pd.DataFrame(
-        {
-            "log_ret_1d": log_ret_1d,
-            "parkinson_vol": parkinson_vol,
-            "gk_vol": gk_vol,
-        },
-        index=idx,
-        dtype=np.float64,
-    )
+    endo_df = pd.DataFrame({"log_ret_1d": log_ret_1d, "parkinson_vol": parkinson_vol, "gk_vol": gk_vol}, index=idx, dtype=np.float64)
 
     # Group 1: Momentum & multi-horizon log-returns
-    log_ret_5d = (log_close - log_close.shift(5)).fillna(0.0)
-    log_ret_21d = (log_close - log_close.shift(21)).fillna(0.0)
-    ema_fast = _causal_ema(close, _MACD_FAST)
-    ema_slow = _causal_ema(close, _MACD_SLOW)
-    macd = ema_fast - ema_slow
-    macd_signal = _causal_ema(macd, _MACD_SIGNAL)
-    macd_hist_norm = (macd - macd_signal) / (close + eps)
+    log_ret_5d, log_ret_21d = (log_close - log_close.shift(5)).fillna(0.0), (log_close - log_close.shift(21)).fillna(0.0)
+    macd = _causal_ema(close, _MACD_FAST) - _causal_ema(close, _MACD_SLOW)
+    macd_hist_norm = (macd - _causal_ema(macd, _MACD_SIGNAL)) / (close + eps)
 
     # Group 2: Intraday range & asymmetric downside volatility (Patton & Sheppard, 2015)
     roll20 = {"window": _VOL_WINDOW, "min_periods": 1, "center": False}
-    parkinson_20d = np.sqrt(parkinson_var.rolling(**roll20).mean().clip(lower=0.0))
-    gk_20d = np.sqrt(gk_var.rolling(**roll20).mean().clip(lower=0.0))
+    parkinson_20d, gk_20d = np.sqrt(parkinson_var.rolling(**roll20).mean().clip(lower=0.0)), np.sqrt(gk_var.rolling(**roll20).mean().clip(lower=0.0))
     neg_ret_sq = log_ret_1d.clip(upper=0.0) ** 2
-    downside_semivar_20d = neg_ret_sq.rolling(**roll20).mean()
-    neg_ret_ewma_vol = np.sqrt(_causal_ema(neg_ret_sq, _VOL_WINDOW).clip(lower=0.0))
+    downside_semivar_20d, neg_ret_ewma_vol = neg_ret_sq.rolling(**roll20).mean(), np.sqrt(_causal_ema(neg_ret_sq, _VOL_WINDOW).clip(lower=0.0))
 
     # Group 3: Relative volume & liquidity
-    vol_sma20 = volume.rolling(**roll20).mean()
-    rel_volume_20d = volume / (vol_sma20 + eps)
+    rel_volume_20d = volume / (volume.rolling(**roll20).mean() + eps)
     obv = _causal_obv(close, volume)
-    obv_mean20 = obv.rolling(**roll20).mean()
-    obv_std20 = obv.rolling(**roll20).std(ddof=0).fillna(0.0)
-    obv_z_20d = (obv - obv_mean20) / (obv_std20 + eps)
+    obv_z_20d = (obv - obv.rolling(**roll20).mean()) / (obv.rolling(**roll20).std(ddof=0).fillna(0.0) + eps)
 
     # Group 4: Mean-reversion bounded oscillators
     delta = close.diff().fillna(0.0)
-    avg_up = _causal_ema(delta.clip(lower=0.0), _RSI_WINDOW)
-    avg_down = _causal_ema((-delta).clip(lower=0.0), _RSI_WINDOW)
-    flat_mask = (avg_up == 0.0) & (avg_down == 0.0)
-    rs = np.where(flat_mask, 1.0, avg_up / (avg_down + eps))
+    avg_up, avg_down = _causal_ema(delta.clip(lower=0.0), _RSI_WINDOW), _causal_ema((-delta).clip(lower=0.0), _RSI_WINDOW)
+    rs = np.where((avg_up == 0.0) & (avg_down == 0.0), 1.0, avg_up / (avg_down + eps))
     rsi_14 = pd.Series(100.0 - 100.0 / (1.0 + rs), index=idx, dtype=np.float64)
-
-    bb_mean = close.rolling(**roll20).mean()
-    bb_std = close.rolling(**roll20).std(ddof=0).fillna(0.0)
-    bb_upper = bb_mean + 2.0 * bb_std
-    bb_lower = bb_mean - 2.0 * bb_std
-    bb_span = bb_upper - bb_lower
+    bb_mean, bb_std = close.rolling(**roll20).mean(), close.rolling(**roll20).std(ddof=0).fillna(0.0)
+    bb_lower, bb_span = bb_mean - 2.0 * bb_std, 4.0 * bb_std
     bb_width_20d = bb_span / (bb_mean + eps)
-    bb_pctb_20d = pd.Series(
-        np.where(bb_span > eps, (close - bb_lower) / (bb_span + eps), 0.5),
-        index=idx,
-        dtype=np.float64,
-    )
+    bb_pctb_20d = pd.Series(np.where(bb_span > eps, (close - bb_lower) / (bb_span + eps), 0.5), index=idx, dtype=np.float64)
 
-    exo_tech_df = pd.DataFrame(
-        {
-            "log_ret_5d": log_ret_5d,
-            "log_ret_21d": log_ret_21d,
-            "macd_hist_norm": macd_hist_norm,
-            "parkinson_20d": parkinson_20d,
-            "gk_20d": gk_20d,
-            "downside_semivar_20d": downside_semivar_20d,
-            "neg_ret_ewma_vol": neg_ret_ewma_vol,
-            "rel_volume_20d": rel_volume_20d,
-            "obv_z_20d": obv_z_20d,
-            "rsi_14": rsi_14,
-            "bb_width_20d": bb_width_20d,
-            "bb_pctb_20d": bb_pctb_20d,
-        },
-        index=idx,
-        dtype=np.float64,
-    )
+    exo_tech_df = pd.DataFrame({
+        "log_ret_5d": log_ret_5d, "log_ret_21d": log_ret_21d, "macd_hist_norm": macd_hist_norm,
+        "parkinson_20d": parkinson_20d, "gk_20d": gk_20d, "downside_semivar_20d": downside_semivar_20d,
+        "neg_ret_ewma_vol": neg_ret_ewma_vol, "rel_volume_20d": rel_volume_20d, "obv_z_20d": obv_z_20d,
+        "rsi_14": rsi_14, "bb_width_20d": bb_width_20d, "bb_pctb_20d": bb_pctb_20d,
+    }, index=idx, dtype=np.float64)
 
     assert list(endo_df.columns) == list(ENDO_COLUMNS)
     assert list(exo_tech_df.columns) == list(EXO_TECH_COLUMNS)
