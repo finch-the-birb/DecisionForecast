@@ -77,6 +77,23 @@ def _append_msg_vol(s_text: torch.Tensor, has_news: torch.Tensor, msg_count: tor
     return torch.cat([s_text, (msg_vol_scale * torch.log1p(eff_cnt)).unsqueeze(-1)], dim=-1)
 
 
+def _compute_intra_bag_dedup_mask(
+    mixed: torch.Tensor, bag_mask_bool: torch.Tensor, has_news: torch.Tensor, *, cos_threshold: float
+) -> tuple[torch.Tensor | None, float]:
+    if cos_threshold <= 0.0 or mixed.size(2) <= 1:
+        return None, 0.0
+    active_slots = bag_mask_bool & has_news.unsqueeze(-1)
+    normed = F.normalize(mixed.float(), p=2.0, dim=-1, eps=1e-8) * active_slots.unsqueeze(-1).float()
+    sim = torch.matmul(normed, normed.transpose(-1, -2))
+    m_slots = mixed.size(2)
+    lower = torch.tril(torch.ones((m_slots, m_slots), dtype=torch.bool, device=mixed.device), diagonal=-1)
+    prior_active = active_slots.unsqueeze(-2) & active_slots.unsqueeze(-1) & lower
+    max_prior_sim = sim.masked_fill(~prior_active, -2.0).amax(dim=-1)
+    is_dup = active_slots & (max_prior_sim > cos_threshold)
+    dup_rate = float(is_dup.float().sum().detach().item() / max(float(active_slots.float().sum().detach().item()), 1.0))
+    return is_dup, dup_rate
+
+
 class FinBERTLayerMixer(nn.Module):
     """Select FinBERT layer 11 or learnable ELMo-style Scalar Mix across ``n_layers`` top layers."""
 
@@ -154,19 +171,23 @@ class GatedAttentionMILTextEncoder(_BaseTextBagEncoder):
         self, raw_dim: int = 768, d_bot: int = 64, d_mil: int = 32, d_out: int = 16, dropout: float = 0.4,
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11", msg_vol_scale: float = 1.0,
         use_temporal_decay: bool = True, alpha_age_init: float = -1.5, carryover_threshold_hours: float = 24.0,
+        *, dedup_intra_bag_cos_threshold: float = 0.0, dedup_duplicate_weight: float = 0.1,
     ) -> None:
         super().__init__()
         if min(raw_dim, d_bot, d_mil, d_out) < 1 or not (0.0 <= float(dropout) < 1.0) or float(msg_vol_scale) < 0.0:
             raise ValueError("Invalid GatedAttentionMILTextEncoder dimensions or dropout")
+        if not (0.0 <= float(dedup_intra_bag_cos_threshold) < 1.0) or not (0.0 < float(dedup_duplicate_weight) <= 1.0):
+            raise ValueError(f"Invalid dedup parameters: threshold={dedup_intra_bag_cos_threshold!r}, weight={dedup_duplicate_weight!r}")
         if not math.isfinite(float(alpha_age_init)) or not math.isfinite(float(carryover_threshold_hours)) or float(carryover_threshold_hours) <= 0.0:
             raise ValueError("Invalid Hawkes temporal decay parameters")
 
         self.raw_dim, self.d_bot, self.d_mil, self.d_out = int(raw_dim), int(d_bot), int(d_mil), int(d_out)
         self.out_dim: int = self.d_out + 1
         self.dropout_p, self.layer_mode, self.msg_vol_scale = float(dropout), layer_mode, float(msg_vol_scale)
+        self.dedup_intra_bag_cos_threshold, self.dedup_duplicate_weight = float(dedup_intra_bag_cos_threshold), float(dedup_duplicate_weight)
         self.use_temporal_decay = bool(use_temporal_decay)
         self.alpha_age_init, self.carryover_threshold_hours = float(alpha_age_init), float(carryover_threshold_hours)
-        self._last_carryover_share: float = 0.0
+        self._last_carryover_share, self._last_syndication_dup_rate = 0.0, 0.0
 
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(nn.Linear(self.raw_dim, self.d_bot), nn.LayerNorm(self.d_bot), nn.GELU(), nn.Dropout(self.dropout_p))
@@ -186,14 +207,13 @@ class GatedAttentionMILTextEncoder(_BaseTextBagEncoder):
             self.register_parameter("beta_offhours", None)
 
     def get_text_diagnostics(self) -> dict[str, float]:
-        if not self.use_temporal_decay or self.alpha_age is None or self.beta_carryover is None or self.beta_offhours is None:
-            return {}
-        return {
-            "text_hawkes_alpha": float(F.softplus(self.alpha_age.detach()).item()),
-            "text_hawkes_beta_carryover": float(self.beta_carryover.detach().item()),
-            "text_hawkes_beta_offhours": float(self.beta_offhours.detach().item()),
-            "text_carryover_share": float(self._last_carryover_share),
-        }
+        diag: dict[str, float] = {"text_syndication_dup_rate": float(self._last_syndication_dup_rate)}
+        if self.use_temporal_decay and self.alpha_age is not None and self.beta_carryover is not None and self.beta_offhours is not None:
+            diag["text_hawkes_alpha"] = float(F.softplus(self.alpha_age.detach()).item())
+            diag["text_hawkes_beta_carryover"] = float(self.beta_carryover.detach().item())
+            diag["text_hawkes_beta_offhours"] = float(self.beta_offhours.detach().item())
+            diag["text_carryover_share"] = float(self._last_carryover_share)
+        return diag
 
     def _forward_4d(
         self, bag_embs: torch.Tensor, bag_mask: torch.Tensor, msg_count: torch.Tensor, *,
@@ -206,11 +226,13 @@ class GatedAttentionMILTextEncoder(_BaseTextBagEncoder):
         bag_mask_bool = bag_mask.to(dtype=torch.bool)
         has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)
         if max_items == 0:
-            self._last_carryover_share = 0.0
+            self._last_carryover_share, self._last_syndication_dup_rate = 0.0, 0.0
             text_exo = bag_embs.new_zeros((bsz, seq_len, self.out_dim))
             return (text_exo, bag_embs.new_zeros((bsz, seq_len, 0))) if return_weights else text_exo
 
-        h_tilde = self.bottleneck(self.layer_mixer(bag_embs))
+        mixed = self.layer_mixer(bag_embs)
+        is_dup, self._last_syndication_dup_rate = _compute_intra_bag_dedup_mask(mixed, bag_mask_bool, has_news, cos_threshold=self.dedup_intra_bag_cos_threshold)
+        h_tilde = self.bottleneck(mixed)
         h_tilde = h_tilde * bag_mask_bool.unsqueeze(-1).to(h_tilde.dtype)
         attn_logits = self.attn_w(torch.tanh(self.attn_v(h_tilde)) * torch.sigmoid(self.attn_u(h_tilde))).squeeze(-1)
 
@@ -231,6 +253,8 @@ class GatedAttentionMILTextEncoder(_BaseTextBagEncoder):
         else:
             self._last_carryover_share = 0.0
 
+        if is_dup is not None:
+            attn_logits = attn_logits + torch.where(is_dup, torch.full_like(attn_logits, math.log(self.dedup_duplicate_weight)), torch.zeros_like(attn_logits))
         safe_mask = bag_mask_bool.clone()
         safe_mask[..., 0] = safe_mask[..., 0] | (~has_news)
         attn_weights = torch.softmax(attn_logits.masked_fill(~safe_mask, -torch.finfo(attn_logits.dtype).max), dim=-1) * has_news.unsqueeze(-1).to(attn_logits.dtype)
@@ -253,19 +277,24 @@ class NaiveMeanTextEncoder(_BaseTextBagEncoder):
     def __init__(
         self, raw_dim: int = 768, d_bot: int = 64, d_out: int = 16, dropout: float = 0.4,
         layer_mode: Literal["layer11", "scalar_mix"] = "layer11", msg_vol_scale: float = 1.0,
+        *, dedup_intra_bag_cos_threshold: float = 0.0, dedup_duplicate_weight: float = 0.1,
     ) -> None:
         super().__init__()
         if min(raw_dim, d_bot, d_out) < 1 or not (0.0 <= float(dropout) < 1.0) or float(msg_vol_scale) < 0.0:
             raise ValueError("Invalid NaiveMeanTextEncoder dimensions or dropout")
+        if not (0.0 <= float(dedup_intra_bag_cos_threshold) < 1.0) or not (0.0 < float(dedup_duplicate_weight) <= 1.0):
+            raise ValueError(f"Invalid dedup parameters: threshold={dedup_intra_bag_cos_threshold!r}, weight={dedup_duplicate_weight!r}")
         self.raw_dim, self.d_bot, self.d_out = int(raw_dim), int(d_bot), int(d_out)
         self.out_dim: int = self.d_out + 1
         self.dropout_p, self.layer_mode, self.msg_vol_scale = float(dropout), layer_mode, float(msg_vol_scale)
+        self.dedup_intra_bag_cos_threshold, self.dedup_duplicate_weight = float(dedup_intra_bag_cos_threshold), float(dedup_duplicate_weight)
+        self._last_syndication_dup_rate: float = 0.0
         self.layer_mixer = FinBERTLayerMixer(layer_mode=layer_mode, n_layers=4)
         self.bottleneck = nn.Sequential(nn.Linear(self.raw_dim, self.d_bot), nn.LayerNorm(self.d_bot), nn.GELU(), nn.Dropout(self.dropout_p))
         self.proj, self.out_norm = nn.Linear(self.d_bot, self.d_out, bias=False), nn.LayerNorm(self.d_out)
 
     def get_text_diagnostics(self) -> dict[str, float]:
-        return {}
+        return {"text_syndication_dup_rate": float(self._last_syndication_dup_rate)}
 
     def _forward_4d(
         self, bag_embs: torch.Tensor, bag_mask: torch.Tensor, msg_count: torch.Tensor, *,
@@ -278,14 +307,18 @@ class NaiveMeanTextEncoder(_BaseTextBagEncoder):
         bag_mask_bool = bag_mask.to(dtype=torch.bool)
         has_news = (bag_mask_bool.sum(dim=-1) > 0) & (msg_count > 0)
         if max_items == 0:
+            self._last_syndication_dup_rate = 0.0
             text_exo = bag_embs.new_zeros((bsz, seq_len, self.out_dim), dtype=torch.float32)
             return (text_exo, bag_embs.new_zeros((bsz, seq_len, 0), dtype=torch.float32)) if return_weights else text_exo
 
         target_dtype = self.proj.weight.dtype
         mixed = self.layer_mixer(bag_embs).to(dtype=target_dtype)
+        is_dup, self._last_syndication_dup_rate = _compute_intra_bag_dedup_mask(mixed, bag_mask_bool, has_news, cos_threshold=self.dedup_intra_bag_cos_threshold)
         active_mask = bag_mask_bool & has_news.unsqueeze(-1)
         mixed_safe = torch.where(active_mask.unsqueeze(-1), mixed, mixed.new_zeros(()))
         mask_f = active_mask.to(dtype=target_dtype)
+        if is_dup is not None:
+            mask_f = mask_f * torch.where(is_dup, torch.full_like(mask_f, self.dedup_duplicate_weight), torch.ones_like(mask_f))
         weights = mask_f / mask_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
         s_text = self.out_norm(self.proj(self.bottleneck(torch.einsum("blm,blmd->bld", weights, mixed_safe)))) * has_news.unsqueeze(-1).to(dtype=target_dtype)
         text_exo = _append_msg_vol(s_text, has_news, msg_count, self.msg_vol_scale).to(dtype=torch.float32)
@@ -343,9 +376,9 @@ class SetTransformerTextEncoder(_BaseTextBagEncoder):
             raise ValueError("Invalid SetTransformerTextEncoder dimensions or n_heads divisibility")
         if not (0.0 <= float(dropout) < 1.0) or float(msg_vol_scale) < 0.0:
             raise ValueError("Expected dropout in [0, 1) and msg_vol_scale >= 0")
-        if not math.isfinite(float(dedup_intra_bag_cos_threshold)) or float(dedup_intra_bag_cos_threshold) > 1.0:
+        if not (0.0 <= float(dedup_intra_bag_cos_threshold) < 1.0):
             raise ValueError(f"Invalid dedup_intra_bag_cos_threshold {dedup_intra_bag_cos_threshold!r}")
-        if not math.isfinite(float(dedup_duplicate_weight)) or not (0.0 < float(dedup_duplicate_weight) <= 1.0):
+        if not (0.0 < float(dedup_duplicate_weight) <= 1.0):
             raise ValueError(f"Invalid dedup_duplicate_weight {dedup_duplicate_weight!r}")
         if not math.isfinite(float(alpha_age_init)) or not math.isfinite(float(carryover_threshold_hours)) or float(carryover_threshold_hours) <= 0.0:
             raise ValueError("Invalid Hawkes temporal decay parameters")
@@ -408,19 +441,11 @@ class SetTransformerTextEncoder(_BaseTextBagEncoder):
         mixed_raw = self.layer_mixer(bag_embs)
         mixed = torch.where(active_slots.unsqueeze(-1), torch.nan_to_num(mixed_raw, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(mixed_raw))
 
-        dedup_log_bias: torch.Tensor | None = None
-        if self.dedup_intra_bag_cos_threshold > 0.0 and max_items >= 2:
-            mixed_f = mixed.float()
-            mixed_norm = (mixed_f / torch.linalg.vector_norm(mixed_f, ord=2, dim=-1, keepdim=True).clamp_min(1e-8)) * active_slots.unsqueeze(-1).float()
-            sim = torch.matmul(mixed_norm, mixed_norm.transpose(-2, -1))
-            tril = torch.tril(torch.ones((max_items, max_items), device=sim.device, dtype=torch.bool), diagonal=-1)
-            valid_pairs = tril.view(1, 1, max_items, max_items) & active_slots.unsqueeze(-1) & active_slots.unsqueeze(-2)
-            max_prev_sim = sim.masked_fill(~valid_pairs, -2.0).amax(dim=-1)
-            is_dup = (max_prev_sim > self.dedup_intra_bag_cos_threshold) & active_slots
-            self._last_syndication_dup_rate = float(is_dup[active_slots].detach().float().mean().item()) if bool(active_slots.any()) else 0.0
-            dedup_log_bias = torch.where(is_dup, torch.full_like(max_prev_sim, math.log(self.dedup_duplicate_weight)), torch.zeros_like(max_prev_sim))
-        else:
-            self._last_syndication_dup_rate = 0.0
+        is_dup, self._last_syndication_dup_rate = _compute_intra_bag_dedup_mask(mixed, bag_mask_bool, has_news, cos_threshold=self.dedup_intra_bag_cos_threshold)
+        dedup_log_bias = (
+            torch.where(is_dup, torch.full_like(mixed[..., 0], math.log(self.dedup_duplicate_weight)), torch.zeros_like(mixed[..., 0]))
+            if is_dup is not None else None
+        )
 
         h_tilde = self.bottleneck(mixed)
         active_f = active_slots.unsqueeze(-1).to(dtype=h_tilde.dtype)

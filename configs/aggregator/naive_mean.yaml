@@ -4,3 +4,5 @@ d_out: 16
 dropout: 0.4
 layer_mode: layer11
 msg_vol_scale: 1.0
+dedup_intra_bag_cos_threshold: 0.0
+dedup_duplicate_weight: 0.1
