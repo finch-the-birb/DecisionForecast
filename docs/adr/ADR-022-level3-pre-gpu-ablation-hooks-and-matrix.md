@@ -20,6 +20,9 @@ Following `v1.1-stage1-framework` (`ADR-019`–`ADR-021`), three pre-GPU code ho
 3. **Declarative Level 3 Matrix & Multi-Pod SSH Alias (`configs/matrices/level3_validation.yaml`, `scripts/pod_sync_ssh.py`, `tests/test_16_level3_prep_gate.py`):**
    - Authored `configs/matrices/level3_validation.yaml` expanding to `144` GPU jobs (`group_a_patchtst_late=15`, `group_b_core_ablations=36`, `group_c_agg_dedup_factorial=45`, `group_d_dlinear_parity=30`, `group_e_c100_scaling=18`) and `18` CPU baseline jobs (`group_cpu_baselines=18` with `--lookback 60 --gamma 0.0`).
    - Added regex-validated `--alias` (default `runpod-active`) and `--config-dir` flags to `scripts/pod_sync_ssh.py` (`chmod 0755`, atomic `0600` config write, zero secret exposure) and verified all contracts in `tests/test_16_level3_prep_gate.py`.
+4. **GPU-Resident `IndexedTextBagStore` & CUDA `bfloat16` Autocast (`src/data/indexed_text_bags.py`, `src/training/engine.py`, `src/training/evaluator.py`, `src/stage1/fusions.py`, `configs/train/default.yaml`):**
+   - Added `IndexedTextBagStore.to(device)` (retaining compact `float16` `slot_embs`) and `maybe_stage_text_store_on_device` staging the store once before training on CUDA when `store.nbytes <= 4_000_000_000` (4 GB cap), executing `encode_windows` (`win_dates`, `torch.unique`, `slot_grid`, `act_slots`, `slot_embs[act_slots]`) directly on GPU with zero CPU gather or host-to-device slot copies (`max_abs_diff == 0.0` parity vs host gather).
+   - Added `train.amp_bf16: true` (strictly active only when `device.type == "cuda"` and `torch.cuda.is_bf16_supported()`, zero-op on CPU), wrapping `forward_stage1_batch` in `torch.amp.autocast("cuda", dtype=torch.bfloat16)` while evaluating `criterion`, `aux_fn`, `apply_excess_loss_ogm_ge`, and exported prediction bundles in FP32.
 
 ## Grounding
 - Paper(s):
@@ -37,9 +40,9 @@ Following `v1.1-stage1-framework` (`ADR-019`–`ADR-021`), three pre-GPU code ho
 ## Verification Results
 - `ruff`: `uv run ruff check src/ tests/ scripts/pod_sync_ssh.py` -> `0` errors (`uv run ruff check .` -> `0` errors)
 - `mypy`: `uv run mypy src/ tests/` -> `0` errors across `67` source files
-- `pytest`: `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 timeout 240 uv run pytest -q --tb=short` -> `88 passed` (`100%` pass including 35-combo `< 1e-6` golden parity and `test_16_level3_prep_gate.py`)
+- `pytest`: `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 timeout 240 uv run pytest -q --tb=short` -> `90 passed` (`100%` pass including 35-combo `< 1e-6` golden parity, GPU-resident `IndexedTextBagStore` parity, `amp_bf16` CPU no-op/FP32 loss casts, and `test_16_level3_prep_gate.py`)
 - `matrix dry-run`: `scripts/run_stage1_matrix.py --matrix configs/matrices/level3_validation.yaml --dry-run` -> `162` total jobs (`144` GPU + `18` CPU)
-- `LOC budget`: `src/ = 10,300 <= 10,500` LOC; total tracked code/configs `= 17,753 <= 18,000` LOC
+- `LOC budget`: `src/ = 10,352 <= 10,500` LOC; total tracked code/configs `= 17,845 <= 18,000` LOC
 
 ## Consequences
 - Branch `exp/level3-validation` is ready for remote Runpod execution via `/experiment-orchestrator` (`144` GPU fold-jobs + `18` CPU baseline fold-jobs) with deterministic resume, fold `.pt` bundle export (`val2_predictions.pt`, `test_predictions.pt`), and multi-pod SSH alias isolation.
