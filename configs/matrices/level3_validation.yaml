@@ -1,0 +1,167 @@
+defaults:
+  ticker_set: paper_clean_300
+  folds: [1, 2, 3]
+  seeds: [42, 123, 456]
+
+groups:
+  group_a_patchtst_late:
+    description: "Level 3 Group A: 5-seed PatchTST+TimeMMD late-fusion control on c300 (15 jobs)"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456, 789, 2024]
+    folds: [1, 2, 3]
+    specs:
+      - name: patchtst_timemmd_l3
+        overrides:
+          - backbone=patchtst
+          - fusion=timemmd
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+
+  group_b_core_ablations:
+    description: "Level 3 Group B: Core architectural ablations (scale, Standard-RevIN, no-inner-norm, no-OGM) on c300 (36 jobs)"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456]
+    folds: [1, 2, 3]
+    specs:
+      - name: patchtst_msgca_g1
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+          - scale.type=revin_sqrt_h
+      - name: patchtst_msgca_std_revin
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+          - backbone.allow_unsafe_norm_scope=true
+          - backbone.norm_scope=all
+      - name: patchtst_msgca_no_inner_norm
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+          - backbone.use_instance_norm=false
+      - name: patchtst_msgca_no_ogm
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+          - fusion.ogm_alpha=0.0
+          - fusion.lambda_text_aux=0.0
+
+  # Note: 6th factorial cell (set_transformer + dedup=0.90) reuses patchtst_msgca seeds [42, 123, 456].
+  group_c_agg_dedup_factorial:
+    description: "Level 3 Group C: 3x2 text-aggregator x intra-bag cosine dedup factorial (45 jobs; 6th cell reuses patchtst_msgca seeds [42,123,456])"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456]
+    folds: [1, 2, 3]
+    specs:
+      - name: patchtst_msgca_naive_dedup0
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=naive_mean
+          - aggregator.dedup_intra_bag_cos_threshold=0.0
+      - name: patchtst_msgca_naive_dedup90
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=naive_mean
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+      - name: patchtst_msgca_mil_dedup0
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=gated_mil
+          - aggregator.dedup_intra_bag_cos_threshold=0.0
+      - name: patchtst_msgca_mil_dedup90
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=gated_mil
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+      - name: patchtst_msgca_set_dedup0
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.0
+
+  group_d_dlinear_parity:
+    description: "Level 3 Group D: 5-seed DLinear unimodal vs MSGCA s416 hyperparameter parity on c300 (30 jobs)"
+    ticker_set: paper_clean_300
+    seeds: [42, 123, 456, 789, 2024]
+    folds: [1, 2, 3]
+    specs:
+      - name: dlinear_parity_none
+        overrides:
+          - backbone=dlinear
+          - fusion=none
+          - train.batch_size=16
+          - train.lr=5e-4
+          - head.init_residual_scale=0.25
+          - train.text_weight_decay=0.02
+      - name: dlinear_parity_msgca
+        overrides:
+          - backbone=dlinear
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+          - train.batch_size=16
+          - train.lr=5e-4
+          - head.init_residual_scale=0.25
+          - fusion.dropout=0.2
+          - train.text_weight_decay=0.02
+          - fusion.ogm_alpha=0.4
+
+  group_e_c100_scaling:
+    description: "Level 3 Group E: Universe scaling sensitivity on c100 (paper_clean, 18 jobs)"
+    ticker_set: paper_clean
+    seeds: [42, 123, 456]
+    folds: [1, 2, 3]
+    specs:
+      - name: patchtst_c100_none
+        overrides:
+          - backbone=patchtst
+          - fusion=none
+      - name: patchtst_c100_msgca
+        overrides:
+          - backbone=patchtst
+          - fusion=msgca
+          - aggregator=set_transformer
+          - aggregator.dedup_intra_bag_cos_threshold=0.90
+
+  group_cpu_baselines:
+    description: "Level 3 CPU Baselines: Lookback-matched (L=60, gamma=0.0) econometric and LightGBM QR controls on c300 (18 jobs)"
+    ticker_set: paper_clean_300
+    folds: [1, 2, 3]
+    specs:
+      - name: garch_x_frozen
+        runner: econometric
+        econometric_model: garch_x
+        overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]
+      - name: garch_x_rolling
+        runner: econometric
+        econometric_model: garch_x
+        overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]
+      - name: gjr_garch_frozen
+        runner: econometric
+        econometric_model: gjr_garch
+        overrides: ["--fit-mode", "frozen", "--lookback", "60", "--gamma", "0.0"]
+      - name: gjr_garch_rolling
+        runner: econometric
+        econometric_model: gjr_garch
+        overrides: ["--fit-mode", "rolling", "--lookback", "60", "--gamma", "0.0"]
+      - name: lgbm_qr_volmacro
+        runner: econometric
+        econometric_model: lgbm_qr_volmacro
+        overrides: ["--lookback", "60", "--gamma", "0.0"]
+      - name: lgbm_qr_multimodal
+        runner: econometric
+        econometric_model: lgbm_qr_multimodal
+        overrides: ["--lookback", "60", "--gamma", "0.0"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synchronize the local `runpod-active` SSH alias without leaking secrets."""
+"""Synchronize local Runpod SSH Host aliases without leaking secrets."""
 
 from __future__ import annotations
 
@@ -13,11 +13,13 @@ import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 ALIAS = "runpod-active"
+ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 IDENTITY_FILE = "~/.ssh/id_ed25519_runpod"
 CONFIG_PATH = Path.home() / ".ssh" / "config.d" / "runpod_active"
 RUNPOD_CONFIG_PATH = Path.home() / ".runpod" / "config.toml"
@@ -191,9 +193,34 @@ def resolve_pod_ssh(api_key: str, pod_id: str | None) -> tuple[str, str, int]:
     return candidates[0]
 
 
-def write_ssh_config_atomic(config_path: Path, ip: str, port: int) -> None:
+def validate_ssh_alias(alias: str) -> str:
+    """Validate and trim an SSH Host alias to prevent SSH config injection."""
+    cleaned = alias.strip()
+    if not ALIAS_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            "Invalid SSH alias format; expected ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$."
+        )
+    return cleaned
+
+
+def resolve_ssh_config_path(alias: str = ALIAS, config_dir: Path | None = None) -> Path:
+    """Map a validated SSH alias to its atomic config file under ``config_dir``."""
+    validated_alias = validate_ssh_alias(alias)
+    filename = re.sub(r"[^A-Za-z0-9_]", "_", validated_alias)
+    base_dir = Path(config_dir) if config_dir is not None else (Path.home() / ".ssh" / "config.d")
+    return base_dir / filename
+
+
+def write_ssh_config_atomic(
+    config_path: Path,
+    ip: str,
+    port: int,
+    *,
+    alias: str = ALIAS,
+) -> None:
+    validated_alias = validate_ssh_alias(alias)
     content = (
-        f"Host {ALIAS}\n"
+        f"Host {validated_alias}\n"
         f"    HostName {ip}\n"
         f"    Port {port}\n"
         "    User root\n"
@@ -204,9 +231,9 @@ def write_ssh_config_atomic(config_path: Path, ip: str, port: int) -> None:
     try:
         parent.mkdir(parents=True, exist_ok=True)
         os.chmod(parent, 0o700)
-        fd, tmp_name = tempfile.mkstemp(prefix=".runpod_active_", dir=str(parent))
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{config_path.name}_", dir=str(parent))
     except OSError as exc:
-        raise SyncError("Failed to prepare ~/.ssh/config.d directory.") from exc
+        raise SyncError("Failed to prepare SSH config.d directory.") from exc
 
     tmp_path = Path(tmp_name)
     try:
@@ -216,29 +243,58 @@ def write_ssh_config_atomic(config_path: Path, ip: str, port: int) -> None:
         os.replace(tmp_path, config_path)
     except OSError as exc:
         tmp_path.unlink(missing_ok=True)
-        raise SyncError("Failed to write ~/.ssh/config.d/runpod_active.") from exc
+        raise SyncError("Failed to write SSH alias configuration file.") from exc
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Sync ~/.ssh/config.d/runpod_active from Runpod API without leaking IPs."
+        description="Sync a local Runpod SSH Host alias in config.d without leaking IPs."
     )
     parser.add_argument(
-        "--pod-id",
+        "pod_id",
+        nargs="?",
         default=None,
         help="Target Runpod pod ID (optional if one running SSH pod exists).",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--pod-id",
+        dest="pod_id_flag",
+        default=None,
+        help="Target Runpod pod ID (optional flag alias for positional pod_id).",
+    )
+    parser.add_argument(
+        "--alias",
+        default=ALIAS,
+        help=f"SSH Host alias to write (default: {ALIAS}).",
+    )
+    parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help="Target SSH config.d directory (default: ~/.ssh/config.d).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if (
+            args.pod_id is not None
+            and args.pod_id_flag is not None
+            and args.pod_id != args.pod_id_flag
+        ):
+            raise SyncError("Conflicting positional pod_id and --pod-id arguments.")
+        target_pod_id: str | None = (
+            args.pod_id if args.pod_id is not None else args.pod_id_flag
+        )
+        validated_alias = validate_ssh_alias(args.alias)
+        config_path = resolve_ssh_config_path(validated_alias, args.config_dir)
         api_key = load_api_key()
-        pod_id, ip, port = resolve_pod_ssh(api_key, args.pod_id)
-        write_ssh_config_atomic(CONFIG_PATH, ip, port)
-    except SyncError as exc:
+        pod_id, ip, port = resolve_pod_ssh(api_key, target_pod_id)
+        write_ssh_config_atomic(config_path, ip, port, alias=validated_alias)
+    except (SyncError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"OK: SSH alias '{ALIAS}' synced for pod {pod_id}")
+    print(f"OK: SSH alias '{validated_alias}' synced for pod {pod_id}")
     return 0
 
 
