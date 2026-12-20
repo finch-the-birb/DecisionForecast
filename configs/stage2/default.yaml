@@ -1,0 +1,52 @@
+# Stage 2 Conformal Ellipsoidal SOCP & Val-2 LoRA Configuration (GATE-2 Locked Defaults)
+purge_bars: 9
+embargo_bars: 14
+cal_window: 250
+min_cov_samples: 30
+alpha: 0.10
+alpha_min: 0.001
+alpha_max: 0.50
+pool_shrink_lambda: 0.75
+stage1_gamma: 0.0
+unified_cal_scale: ewma_shared
+tail_mode: left_tail_smooth
+hac_mode: auto_nw94
+hln_adjust: true
+aci_gamma: 0.005
+exo_aci_kappa: 0.15
+exo_aci_vol_weight: 0.5
+exo_aci_news_weight: 0.5
+horizon: 10
+rebalance_every: 5
+funnel_beta: 0.85
+mean_mode: risk_only
+mu_shrink_c: 0.25
+n_factors: 10
+psi_floor: 0.0001
+sigma_floor: 0.0001
+cov_shrinkage: 0.05
+eps_w: 1.0e-08
+eps_tc: 0.0001
+lambda_tc: 0.0005
+lambda_div: 0.01
+markowitz_risk_aversion: 5.0
+tau_risk: 0.035
+c_min: 0.0
+risk_free_annual: 0.0
+solver_backend: auto
+solver_tol: 1.0e-09
+solver_max_iter: 400
+cost_bps_grid:
+  - 0.0
+  - 5.0
+  - 10.0
+bootstrap_reps: 500
+bootstrap_block_len: 10
+seed: 42
+enable_port5_lora: false
+lora_rank: 4
+lora_alpha: 4.0
+lora_trust_rho: 0.25
+lora_lr: 0.005
+lora_epochs: 15
+lora_val2_frac: 0.5
