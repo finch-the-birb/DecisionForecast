@@ -36,6 +36,7 @@ ClassicalBaselineName = Literal[
     "hist_min_cvar",
 ]
 MeanMode = Literal["risk_only", "shrunk_mu"]
+RiskScaleSource = Literal["quantile_spread", "sigma_h", "sigma_panel"]
 
 CALIBRATION_LEVELS: tuple[CalibrationLevel, ...] = (
     "Cal-0",
@@ -60,6 +61,7 @@ CLASSICAL_BASELINES: tuple[ClassicalBaselineName, ...] = (
     "hist_min_cvar",
 )
 MEAN_MODES: tuple[MeanMode, ...] = ("risk_only", "shrunk_mu")
+RISK_SCALE_SOURCES: tuple[RiskScaleSource, ...] = ("quantile_spread", "sigma_h", "sigma_panel")
 _VALID_UNIFIED_CAL_SCALES: frozenset[str] = frozenset({"ewma_shared", "model_native"})
 _VALID_SOLVER_BACKENDS: frozenset[str] = frozenset({"auto", "native", "cvxpy"})
 
@@ -89,6 +91,7 @@ class Stage2Config:
     rebalance_every: int = 5
     funnel_beta: float = 0.85
     mean_mode: MeanMode = "risk_only"
+    risk_scale_source: RiskScaleSource = "quantile_spread"
     mu_shrink_c: float = 0.25
     n_factors: int = 10
     psi_floor: float = 1e-4
@@ -160,6 +163,10 @@ class Stage2Config:
             raise ValueError(f"funnel_beta must lie in (0, 1], got {self.funnel_beta}")
         if self.mean_mode not in MEAN_MODES:
             raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {self.mean_mode!r}")
+        if self.risk_scale_source not in RISK_SCALE_SOURCES:
+            raise ValueError(
+                f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {self.risk_scale_source!r}"
+            )
         if not math.isfinite(self.mu_shrink_c) or self.mu_shrink_c < 0.0:
             raise ValueError(f"mu_shrink_c must be finite and >= 0, got {self.mu_shrink_c}")
         if self.n_factors < 1:
@@ -245,6 +252,7 @@ class Stage2Config:
             "tail_mode",
             "hac_mode",
             "mean_mode",
+            "risk_scale_source",
             "solver_backend",
         }
 
@@ -269,6 +277,12 @@ class Stage2Config:
                     if val not in MEAN_MODES:
                         raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {val!r}")
                     kwargs[key] = cast(MeanMode, val)
+                elif key == "risk_scale_source":
+                    if val not in RISK_SCALE_SOURCES:
+                        raise ValueError(
+                            f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {val!r}"
+                        )
+                    kwargs[key] = cast(RiskScaleSource, val)
                 else:
                     kwargs[key] = str(val)
             else:
@@ -357,3 +371,21 @@ class Stage2BacktestSummary:
             "n_days": int(self.n_days),
             "n_rebalances": int(self.n_rebalances),
         }
+
+
+__all__ = [
+    "CALIBRATION_LEVELS",
+    "CLASSICAL_BASELINES",
+    "MEAN_MODES",
+    "PORTFOLIO_LEVELS",
+    "RISK_SCALE_SOURCES",
+    "STAGE2_DEFAULT_QUANTILES",
+    "CalibrationLevel",
+    "ClassicalBaselineName",
+    "MeanMode",
+    "PortfolioLevel",
+    "PortfolioStepOutput",
+    "RiskScaleSource",
+    "Stage2BacktestSummary",
+    "Stage2Config",
+]

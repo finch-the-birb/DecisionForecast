@@ -20,6 +20,7 @@ horizon: 10
 rebalance_every: 5
 funnel_beta: 0.85
 mean_mode: risk_only
+risk_scale_source: quantile_spread
 mu_shrink_c: 0.25
 n_factors: 10
 psi_floor: 0.0001
