@@ -19,9 +19,12 @@ from scipy import stats  # type: ignore[import-untyped]
 
 from src.stage1.contracts import Stage1Output
 from src.stage2 import (
+    RISK_SCALE_SOURCES,
     STAGE2_DEFAULT_QUANTILES,
     Stage2Config,
+    compute_quantile_spread_scale,
     run_stage2_ablation_backtest,
+    stitch_multifold_backtest_summaries,
 )
 from src.utils.run_summary import classify_exception_status, write_run_summary
 
@@ -64,6 +67,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("risk_only", "shrunk_mu"),
         default=None,
         help="Override expected return specification ('risk_only' or 'shrunk_mu').",
+    )
+    parser.add_argument(
+        "--risk-scale-source",
+        choices=RISK_SCALE_SOURCES,
+        default=None,
+        help="Override conditional risk scale source ('quantile_spread', 'sigma_h', or 'sigma_panel').",
     )
     parser.add_argument(
         "--mu-shrink-c",
@@ -114,6 +123,8 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["rebalance_every"] = int(args.rebalance_every)
     if args.mean_mode is not None:
         cfg_dict["mean_mode"] = str(args.mean_mode)
+    if args.risk_scale_source is not None:
+        cfg_dict["risk_scale_source"] = str(args.risk_scale_source)
     if args.mu_shrink_c is not None:
         cfg_dict["mu_shrink_c"] = float(args.mu_shrink_c)
     if args.n_factors is not None:
@@ -150,6 +161,7 @@ def _derive_sigma_h_from_bundle(
     q_hat: np.ndarray,
     *,
     quantiles: Sequence[float],
+    alpha: float = 0.10,
     sigma_floor: float,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Extract ``sigma_h [T, N, H]`` and optional ``sigma_panel`` from a Stage 1 prediction bundle."""
@@ -167,32 +179,27 @@ def _derive_sigma_h_from_bundle(
         if sh.shape == (t_len, n_assets, h_len):
             return np.maximum(np.where(np.isfinite(sh), sh, sigma_floor), sigma_floor), sigma_panel
 
-    if sigma_panel is not None:
-        if sigma_panel.ndim == 3:
-            return sigma_panel.copy(), sigma_panel
-        return np.ascontiguousarray(sigma_panel[:, :, None] * h_sqrt[None, None, :], dtype=np.float64), sigma_panel
-
     if bundle.get("sigma") is not None:
         sig_raw = _to_numpy(bundle["sigma"], dtype=np.float64)
         if sig_raw.shape == (t_len, n_assets, h_len):
             sh = np.maximum(np.where(np.isfinite(sig_raw), sig_raw, sigma_floor), sigma_floor)
-            return sh, sh
+            return sh, sigma_panel if sigma_panel is not None else sh
         if sig_raw.shape == (t_len, n_assets):
             base_2d = np.maximum(np.where(np.isfinite(sig_raw), sig_raw, sigma_floor), sigma_floor)
             sh = np.ascontiguousarray(base_2d[:, :, None] * h_sqrt[None, None, :], dtype=np.float64)
-            return sh, base_2d
+            return sh, sigma_panel if sigma_panel is not None else base_2d
         if sig_raw.shape == (t_len,):
             base_1d = np.maximum(np.where(np.isfinite(sig_raw), sig_raw, sigma_floor), sigma_floor)
             sh = np.ascontiguousarray(base_1d[:, None, None] * np.ones((1, n_assets, 1)) * h_sqrt[None, None, :])
-            return sh, None
+            return sh, sigma_panel
 
-    taus = np.asarray(tuple(float(q) for q in quantiles), dtype=np.float64)
-    idx_25 = int(np.argmin(np.abs(taus - 0.25)))
-    idx_75 = int(np.argmin(np.abs(taus - 0.75)))
-    iqr = np.maximum(q_hat[:, :, :, idx_75] - q_hat[:, :, :, idx_25], 0.0)
-    iqr_denom = max(float(stats.norm.ppf(0.75) - stats.norm.ppf(0.25)), 1e-6)
-    sh_iqr = np.maximum(np.where(np.isfinite(iqr), iqr / iqr_denom, sigma_floor), sigma_floor)
-    return np.ascontiguousarray(sh_iqr, dtype=np.float64), None
+    sh_spread = compute_quantile_spread_scale(
+        q_hat,
+        quantiles=quantiles,
+        alpha=alpha,
+        sigma_floor=sigma_floor,
+    )
+    return sh_spread, sigma_panel
 
 
 def _load_fold_inputs(
@@ -244,10 +251,10 @@ def _load_fold_inputs(
     )
 
     v2_sig_h, v2_sig_panel = _derive_sigma_h_from_bundle(
-        val2_bundle, v2_q, quantiles=quantiles, sigma_floor=cfg.sigma_floor
+        val2_bundle, v2_q, quantiles=quantiles, alpha=cfg.alpha, sigma_floor=cfg.sigma_floor
     )
     te_sig_h, te_sig_panel = _derive_sigma_h_from_bundle(
-        test_bundle, te_q, quantiles=quantiles, sigma_floor=cfg.sigma_floor
+        test_bundle, te_q, quantiles=quantiles, alpha=cfg.alpha, sigma_floor=cfg.sigma_floor
     )
     if v2_sig_panel is None or te_sig_panel is None or v2_sig_panel.ndim != te_sig_panel.ndim:
         v2_sig_panel = None
@@ -401,65 +408,9 @@ def _generate_synthetic_smoke_panel(
     }
 
 
-def _aggregate_fold_results(fold_results: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, float]], list[dict[str, Any]], dict[str, Any] | None]:
-    """Aggregate ``calibration_ladder``, ``portfolios``, and ``lora_summary`` across one or more folds."""
-    if len(fold_results) == 1:
-        single = fold_results[0]
-        return (
-            dict(single["calibration_ladder"]),
-            list(single["portfolios"]),
-            dict(single["lora_summary"]) if single.get("lora_summary") is not None else None,
-        )
-
-    first_cal = fold_results[0]["calibration_ladder"]
-    agg_cal: dict[str, dict[str, float]] = {}
-    for cal_lvl, rec0 in first_cal.items():
-        agg_cal[cal_lvl] = {
-            metric_k: float(np.mean([fr["calibration_ladder"][cal_lvl][metric_k] for fr in fold_results]))
-            for metric_k in rec0
-        }
-
-    first_ports: Sequence[Mapping[str, Any]] = fold_results[0]["portfolios"]
-    port_maps = [
-        {(str(p["strategy_name"]), float(p["cost_bps"])): p for p in fr["portfolios"]}
-        for fr in fold_results
-    ]
-    str_keys = {"strategy_name", "cal_level", "mean_mode"}
-    int_sum_keys = {"n_days", "n_rebalances"}
-    exact_float_keys = {"cost_bps"}
-    exact_int_keys = {"rebalance_every"}
-
-    agg_ports: list[dict[str, Any]] = []
-    for p0 in first_ports:
-        lookup = (str(p0["strategy_name"]), float(p0["cost_bps"]))
-        matched = [pm[lookup] for pm in port_maps if lookup in pm]
-        merged: dict[str, Any] = {}
-        for k, v0 in p0.items():
-            if k in str_keys:
-                merged[k] = str(v0)
-            elif k in exact_int_keys:
-                merged[k] = int(v0)
-            elif k in exact_float_keys:
-                merged[k] = float(v0)
-            elif k in int_sum_keys:
-                merged[k] = int(sum(int(m[k]) for m in matched))
-            else:
-                merged[k] = float(np.mean([float(m[k]) for m in matched]))
-        agg_ports.append(merged)
-
-    lora_list = [fr["lora_summary"] for fr in fold_results if fr.get("lora_summary") is not None]
-    agg_lora: dict[str, Any] | None = None
-    if lora_list:
-        agg_lora = {}
-        for k, v0 in lora_list[0].items():
-            if isinstance(v0, bool):
-                agg_lora[k] = bool(v0)
-            elif isinstance(v0, int):
-                agg_lora[k] = round(float(np.mean([float(lr[k]) for lr in lora_list])))
-            else:
-                agg_lora[k] = float(np.mean([float(lr[k]) for lr in lora_list]))
-
-    return agg_cal, agg_ports, agg_lora
+_INTERNAL_STITCH_KEYS: frozenset[str] = frozenset(
+    {"_stitch_payload", "daily_paths", "calibration_accum", "terminal_state"}
+)
 
 
 def _build_flat_summary_metrics(
@@ -569,10 +520,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 val2_h_repr=synth_inputs["val2_h_repr"],
                 test_h_repr=synth_inputs["test_h_repr"],
             )
-            fold_reports["synthetic_fold_1"] = res
+            fold_reports["synthetic_fold_1"] = {
+                k: v for k, v in res.items() if k not in _INTERNAL_STITCH_KEYS
+            }
             ordered_results.append(res)
         else:
             mode_label = "fold_dirs"
+            carry_state: Mapping[str, Any] | None = None
             for idx, fold_dir in enumerate(fold_dirs, start=1):
                 fold_inputs = _load_fold_inputs(Path(fold_dir), cfg)
                 res = run_stage2_ablation_backtest(
@@ -588,12 +542,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     test_msg_vol=fold_inputs["test_msg_vol"],
                     val2_h_repr=fold_inputs["val2_h_repr"],
                     test_h_repr=fold_inputs["test_h_repr"],
+                    initial_state=carry_state,
+                    return_daily_paths=True,
                 )
+                carry_state = res["terminal_state"]
                 fold_key = f"fold_{idx}_{Path(fold_dir).name}"
-                fold_reports[fold_key] = res
+                fold_reports[fold_key] = {
+                    k: v for k, v in res.items() if k not in _INTERNAL_STITCH_KEYS
+                }
                 ordered_results.append(res)
 
-        agg_cal, agg_ports, agg_lora = _aggregate_fold_results(ordered_results)
+        agg_cal, agg_ports, agg_lora = stitch_multifold_backtest_summaries(ordered_results, cfg=cfg)
         report_payload: dict[str, Any] = {
             "run_id": run_id,
             "mode": mode_label,
