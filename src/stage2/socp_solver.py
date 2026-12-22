@@ -710,30 +710,47 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
         ft_w = f_s_np.T @ w_s  # [K]
         quad = max(0.0, float(np.dot(ft_w, ft_w) + np.dot(d_s_np, w_s * w_s)))
         sig = float(np.sqrt(quad + eps_w))
-        p_s = f_s_np @ ft_w + d_s_np * w_s  # [m]
+        p_s = f_s_np @ ft_w + d_s_np * w_s  # [m_supp]
 
-        diag_h = (r_val / sig) * d_s_np + lambda_div + 1e-12
+        c_quad = r_val / sig
+        gamma_p = r_val / (sig * sig * sig)
+        diag_h = c_quad * d_s_np + lambda_div + 1e-12
         if ctx.has_w_prev and lambda_tc > 0.0:
             w_prev_s_np = w_prev_saved.detach().cpu().to(dtype=torch.float64).numpy()[supp_idx]
             diff_s = w_s - w_prev_s_np
             stc_s = np.sqrt(diff_s * diff_s + eps_tc * eps_tc)
             diag_h = diag_h + lambda_tc * (eps_tc * eps_tc) / (stc_s * stc_s * stc_s)
 
-        h_ss = (r_val / sig) * (f_s_np @ f_s_np.T) - (r_val / (sig * sig * sig)) * np.outer(p_s, p_s)
-        h_ss[np.diag_indices(m_supp)] += diag_h
+        # O(m_supp K^2 + K^3) Woodbury + rank-1 Sherman-Morrison solve for H_SS^{-1} [u_S, 1_m].
+        inv_d = 1.0 / diag_h  # [m_supp]
+        ones_m = np.ones(m_supp, dtype=np.float64)  # [m_supp]
+        rhs3 = (
+            np.column_stack([u_s, ones_m, p_s])  # [m_supp, 3]
+            if gamma_p > 0.0
+            else np.column_stack([u_s, ones_m])  # [m_supp, 2]
+        )
+        inv_d_rhs = inv_d[:, None] * rhs3
+        k_fac = int(f_s_np.shape[1])
+        if k_fac > 0 and c_quad > 0.0:
+            inv_d_fs = inv_d[:, None] * f_s_np  # [m_supp, K]
+            cap = np.eye(k_fac, dtype=np.float64) + c_quad * (f_s_np.T @ inv_d_fs)  # [K, K]
+            assert cap.shape == (k_fac, k_fac)
+            h0_inv_rhs = inv_d_rhs - c_quad * (inv_d_fs @ np.linalg.solve(cap, f_s_np.T @ inv_d_rhs))
+        else:
+            h0_inv_rhs = inv_d_rhs
 
-        ones_m = np.ones(m_supp, dtype=np.float64)
-        rhs = np.column_stack([u_s, ones_m])  # [m, 2]
-        try:
-            sol = np.linalg.solve(h_ss, rhs)
-        except np.linalg.LinAlgError:
-            h_reg = h_ss.copy()
-            h_reg[np.diag_indices(m_supp)] += 1e-9
-            sol = np.linalg.solve(h_reg, rhs)
+        if gamma_p > 0.0:
+            u_p = h0_inv_rhs[:, 2]  # [m_supp]
+            denom = max(1.0 - gamma_p * float(np.dot(p_s, u_p)), 1e-15)
+            pt_v = p_s @ h0_inv_rhs[:, :2]  # [2]
+            sol = h0_inv_rhs[:, :2] + (gamma_p / denom) * u_p[:, None] * pt_v[None, :]  # [m_supp, 2]
+        else:
+            sol = h0_inv_rhs  # [m_supp, 2]
+        assert sol.shape == (m_supp, 2)
 
         v1, v2 = sol[:, 0], sol[:, 1]
         lam_adj = -float(np.dot(ones_m, v1)) / max(float(np.dot(ones_m, v2)), 1e-18)
-        xi_s_np = -(v1 + lam_adj * v2)  # [m]
+        xi_s_np = -(v1 + lam_adj * v2)  # [m_supp]
 
         device = mu_saved.device
         supp_t = torch.as_tensor(supp_idx, device=device, dtype=torch.long)
