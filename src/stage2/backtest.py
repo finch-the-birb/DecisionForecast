@@ -20,8 +20,8 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
-from collections.abc import Sequence
-from typing import Any, cast
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 import torch
@@ -314,7 +314,7 @@ class _RebalanceDecision:
     covered_portfolio_bound: bool | None
 
 
-def simulate_daily_mtm_backtest(
+def _simulate_daily_mtm_with_terminal(
     decisions: Sequence[_RebalanceDecision],
     daily_ret_test: np.ndarray,
     *,
@@ -322,14 +322,10 @@ def simulate_daily_mtm_backtest(
     rebalance_every: int,
     cost_bps: float,
     risk_free_annual: float,
-) -> tuple[np.ndarray, list[PortfolioStepOutput]]:
-    """Propagate daily mark-to-market drifted weights and deduct transaction costs on rebalance days.
-
-    Returns
-    -------
-    tuple[np.ndarray, list[PortfolioStepOutput]]
-        ``(net_daily_returns [T_test], step_outputs [n_rebalances])``.
-    """
+    initial_weights_risky: np.ndarray | None = None,
+    initial_cash_weight: float | None = None,
+) -> tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]:
+    """Propagate daily MTM drifted weights and return ``(net_returns, step_outputs, term_risky, term_cash)``."""
     ret_test = np.asarray(daily_ret_test, dtype=np.float64)
     if ret_test.ndim != 2 or ret_test.shape[0] == 0 or ret_test.shape[1] == 0:
         raise ValueError(f"Expected non-empty 2D daily_ret_test [T_test, N], got {ret_test.shape}")
@@ -344,9 +340,24 @@ def simulate_daily_mtm_backtest(
     net_returns = np.zeros(t_test, dtype=np.float64)
     step_outputs: list[PortfolioStepOutput] = []
 
-    # Start in 100% cash immediately prior to the first Test rebalance.
-    w_hold_risky = np.zeros(n_assets, dtype=np.float64)
-    w_hold_cash = 1.0
+    if initial_weights_risky is not None:
+        init_risky = np.asarray(initial_weights_risky, dtype=np.float64)
+        if init_risky.shape != (n_assets,):
+            raise ValueError(f"Expected initial_weights_risky shape ({n_assets},), got {init_risky.shape}")
+        if not np.all(np.isfinite(init_risky)):
+            raise ValueError("initial_weights_risky must contain finite values")
+        w_hold_risky = np.ascontiguousarray(init_risky, dtype=np.float64).copy()
+        w_hold_cash = (
+            float(1.0 - float(np.sum(w_hold_risky)))
+            if initial_cash_weight is None
+            else float(initial_cash_weight)
+        )
+    else:
+        # Start in 100% cash immediately prior to the first Test rebalance on Fold 1.
+        w_hold_risky = np.zeros(n_assets, dtype=np.float64)
+        w_hold_cash = 1.0 if initial_cash_weight is None else float(initial_cash_weight)
+    if not math.isfinite(w_hold_cash):
+        raise ValueError(f"initial_cash_weight must be finite, got {initial_cash_weight}")
 
     for dec in decisions:
         local_t = int(dec.step_idx) - int(test_start_idx)
@@ -403,6 +414,70 @@ def simulate_daily_mtm_backtest(
         w_hold_cash = w_cur_cash
 
     assert net_returns.shape == (t_test,)
+    assert w_hold_risky.shape == (n_assets,)
+    return (
+        net_returns,
+        step_outputs,
+        np.ascontiguousarray(w_hold_risky, dtype=np.float64),
+        float(w_hold_cash),
+    )
+
+
+@overload
+def simulate_daily_mtm_backtest(
+    decisions: Sequence[_RebalanceDecision],
+    daily_ret_test: np.ndarray,
+    *,
+    test_start_idx: int,
+    rebalance_every: int,
+    cost_bps: float,
+    risk_free_annual: float,
+    initial_weights_risky: np.ndarray | None = ...,
+    initial_cash_weight: float | None = ...,
+    return_terminal_holdings: Literal[False] = ...,
+) -> tuple[np.ndarray, list[PortfolioStepOutput]]: ...
+
+
+@overload
+def simulate_daily_mtm_backtest(
+    decisions: Sequence[_RebalanceDecision],
+    daily_ret_test: np.ndarray,
+    *,
+    test_start_idx: int,
+    rebalance_every: int,
+    cost_bps: float,
+    risk_free_annual: float,
+    initial_weights_risky: np.ndarray | None = ...,
+    initial_cash_weight: float | None = ...,
+    return_terminal_holdings: Literal[True],
+) -> tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]: ...
+
+
+def simulate_daily_mtm_backtest(
+    decisions: Sequence[_RebalanceDecision],
+    daily_ret_test: np.ndarray,
+    *,
+    test_start_idx: int,
+    rebalance_every: int,
+    cost_bps: float,
+    risk_free_annual: float,
+    initial_weights_risky: np.ndarray | None = None,
+    initial_cash_weight: float | None = None,
+    return_terminal_holdings: bool = False,
+) -> tuple[np.ndarray, list[PortfolioStepOutput]] | tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]:
+    """Propagate daily mark-to-market drifted weights and deduct transaction costs on rebalance days."""
+    net_returns, step_outputs, term_risky, term_cash = _simulate_daily_mtm_with_terminal(
+        decisions,
+        daily_ret_test,
+        test_start_idx=test_start_idx,
+        rebalance_every=rebalance_every,
+        cost_bps=cost_bps,
+        risk_free_annual=risk_free_annual,
+        initial_weights_risky=initial_weights_risky,
+        initial_cash_weight=initial_cash_weight,
+    )
+    if return_terminal_holdings:
+        return net_returns, step_outputs, term_risky, term_cash
     return net_returns, step_outputs
 
 
@@ -561,6 +636,49 @@ def _drifted_prev_simplex(
     return w_prev_simplex
 
 
+def _project_prev_simplex_to_active(
+    w_prev_simplex: np.ndarray | None,
+    active_t: np.ndarray,
+) -> np.ndarray | None:
+    """Project previous-fold terminal simplex weights onto ``active_t`` (returning ``None`` if zero active mass)."""
+    if w_prev_simplex is None:
+        return None
+    arr = np.asarray(w_prev_simplex, dtype=np.float64)
+    if arr.ndim != 1 or arr.shape != active_t.shape or not np.all(np.isfinite(arr)):
+        return None
+    w_pos = np.maximum(arr, 0.0)
+    act_sum = float(np.sum(w_pos[active_t]))
+    if act_sum <= 1e-8:
+        return None
+    out = np.zeros_like(w_pos, dtype=np.float64)
+    out[active_t] = project_simplex(w_pos[active_t] / act_sum)
+    return out
+
+
+def _compute_terminal_simplex(
+    decisions: Sequence[_RebalanceDecision],
+    daily_ret_all: np.ndarray,
+    t_total: int,
+    *,
+    fallback_prev: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Drift the last active rebalance simplex decision through realized returns to the end of the fold."""
+    for dec in reversed(decisions):
+        w = np.asarray(dec.weights_simplex, dtype=np.float64)
+        if float(np.sum(w)) <= 1e-8 or not np.all(np.isfinite(w)):
+            continue
+        w_cur = w.copy()
+        for d in range(int(dec.step_idx), int(t_total)):
+            r_d = daily_ret_all[d]
+            gross = float(np.dot(w_cur, r_d))
+            denom = max(1.0 + gross, 1e-8)
+            w_cur = np.maximum(w_cur * (1.0 + r_d) / denom, 0.0)
+        tot = float(np.sum(w_cur))
+        if tot > 1e-8 and np.all(np.isfinite(w_cur)):
+            return np.ascontiguousarray(project_simplex(w_cur / tot), dtype=np.float64)
+    return fallback_prev
+
+
 def _build_stage2_rebalance_decisions(
     *,
     steps_test: Sequence[ConformalSetStep],
@@ -576,12 +694,17 @@ def _build_stage2_rebalance_decisions(
     lambda_tc: float,
     lambda_div: float,
     tau_risk: float | None,
+    initial_prev_simplex: np.ndarray | None = None,
 ) -> list[_RebalanceDecision]:
     """Solve Stage 2 rebalance weights across ``Test`` at cadence ``rebalance_every``."""
     t_test = len(steps_test)
     n_assets = mu_bar_all.shape[1]
     decisions: list[_RebalanceDecision] = []
     w_prev_simplex: np.ndarray | None = None
+    if initial_prev_simplex is not None:
+        cand_prev = np.asarray(initial_prev_simplex, dtype=np.float64)
+        if cand_prev.shape == (n_assets,) and np.all(np.isfinite(cand_prev)):
+            w_prev_simplex = cand_prev.copy()
     prev_reb_t: int | None = None
 
     for local_t in range(0, t_test, rebalance_every):
@@ -611,7 +734,7 @@ def _build_stage2_rebalance_decisions(
         w_prev_eff = (
             _drifted_prev_simplex(w_prev_simplex, daily_ret_all, prev_reb_t, global_t, active_t)
             if prev_reb_t is not None
-            else None
+            else _project_prev_simplex_to_active(w_prev_simplex, active_t)
         )
         res = solve_calibration_portfolio_step(
             step,
@@ -768,7 +891,7 @@ def _build_classical_baseline_decisions(
     return decisions
 
 
-def _summarize_calibration_level(
+def _summarize_calibration_level_with_accum(
     *,
     cal_level: CalibrationLevel,
     steps_test: Sequence[ConformalSetStep],
@@ -779,11 +902,11 @@ def _summarize_calibration_level(
     test_start_idx: int,
     rebalance_every: int,
     cfg: Stage2Config,
-) -> dict[str, float]:
-    """Summarize ``Cal-0..Cal-5`` joint coverage, optimal ``w*(x_t)`` bound coverage, and radius statistics."""
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Summarize ``Cal-0..Cal-5`` under a uniform ``h_reb`` decision cadence and return raw fold accumulators."""
     t_test = len(steps_test)
     if t_test == 0:
-        return {
+        empty_summary = {
             "joint_coverage": 0.0,
             "portfolio_bound_coverage": 0.0,
             "ew_portfolio_bound_coverage": 0.0,
@@ -791,7 +914,19 @@ def _summarize_calibration_level(
             "avg_joint_radius": 0.0,
             "radius_std": 0.0,
             "avg_realized_score": 0.0,
+            "n_eval_days": 0.0,
         }
+        empty_accum: dict[str, Any] = {
+            "n_eval_days": 0,
+            "n_steps": 0,
+            "joint_cov_sum": 0.0,
+            "opt_port_cov_sum": 0.0,
+            "ew_port_cov_sum": 0.0,
+            "realized_score_sum": 0.0,
+            "radii": np.empty(0, dtype=np.float64),
+            "joint_radii": np.empty(0, dtype=np.float64),
+        }
+        return empty_summary, empty_accum
 
     n_assets = mu_bar_all.shape[1]
     h_reb = max(1, int(rebalance_every))
@@ -823,14 +958,15 @@ def _summarize_calibration_level(
             eps_w=cfg.eps_w,
         )
 
-        # Optimal uncertainty-set portfolio w*(x_t) tests selection-bias invariance (Cal-3..5 vs Cal-1 box).
-        if cal_level in ("Cal-1", "Cal-2") and step.box_lower is not None:
-            act_idx = np.flatnonzero(active_t)
-            best_k = int(act_idx[int(np.argmax(step.box_lower[act_idx]))])
-            w_opt = np.zeros(n_assets, dtype=np.float64)
-            w_opt[best_k] = 1.0
-        else:
-            if w_opt_cur is None or (j % h_reb == 0) or not np.all(active_t | (w_opt_cur == 0.0)):
+        # Optimal uncertainty-set portfolio w*(x_t) updated on the exact same h_reb cadence across Cal-0..Cal-5.
+        if w_opt_cur is None or (j % h_reb == 0) or not np.all(active_t | (w_opt_cur == 0.0)):
+            if cal_level in ("Cal-1", "Cal-2") and step.box_lower is not None:
+                act_idx = np.flatnonzero(active_t)
+                best_k = int(act_idx[int(np.argmax(step.box_lower[act_idx]))])
+                w_box = np.zeros(n_assets, dtype=np.float64)
+                w_box[best_k] = 1.0
+                w_opt_cur = w_box
+            else:
                 res_opt = solve_calibration_portfolio_step(
                     step,
                     cov,
@@ -844,7 +980,7 @@ def _summarize_calibration_level(
                     init_w=w_opt_cur if (w_opt_cur is not None and np.all(active_t | (w_opt_cur == 0.0))) else None,
                 )
                 w_opt_cur = res_opt.weights_simplex
-            w_opt = w_opt_cur
+        w_opt = w_opt_cur
 
         _, cov_opt, _ = evaluate_calibration_step_coverage(
             step,
@@ -861,7 +997,8 @@ def _summarize_calibration_level(
         ew_port_cov_flags.append(1.0 if cov_ew else 0.0)
         realized_scores.append(score_t)
 
-    return {
+    n_eval = len(joint_cov_flags)
+    summary = {
         "joint_coverage": float(np.mean(joint_cov_flags)) if joint_cov_flags else 0.0,
         "portfolio_bound_coverage": float(np.mean(opt_port_cov_flags)) if opt_port_cov_flags else 0.0,
         "ew_portfolio_bound_coverage": float(np.mean(ew_port_cov_flags)) if ew_port_cov_flags else 0.0,
@@ -869,7 +1006,46 @@ def _summarize_calibration_level(
         "avg_joint_radius": float(np.mean(joint_radii)),
         "radius_std": float(np.std(radii, ddof=0)),
         "avg_realized_score": float(np.mean(realized_scores)) if realized_scores else 0.0,
+        "n_eval_days": float(n_eval),
     }
+    accum: dict[str, Any] = {
+        "n_eval_days": int(n_eval),
+        "n_steps": int(t_test),
+        "joint_cov_sum": float(np.sum(joint_cov_flags)) if joint_cov_flags else 0.0,
+        "opt_port_cov_sum": float(np.sum(opt_port_cov_flags)) if opt_port_cov_flags else 0.0,
+        "ew_port_cov_sum": float(np.sum(ew_port_cov_flags)) if ew_port_cov_flags else 0.0,
+        "realized_score_sum": float(np.sum(realized_scores)) if realized_scores else 0.0,
+        "radii": radii,
+        "joint_radii": joint_radii,
+    }
+    return summary, accum
+
+
+def _summarize_calibration_level(
+    *,
+    cal_level: CalibrationLevel,
+    steps_test: Sequence[ConformalSetStep],
+    covs_test: Sequence[WoodburyFactorCovariance],
+    mu_bar_all: np.ndarray,
+    y_fun_all: np.ndarray,
+    valid_mask_all: np.ndarray,
+    test_start_idx: int,
+    rebalance_every: int,
+    cfg: Stage2Config,
+) -> dict[str, float]:
+    """Summarize ``Cal-0..Cal-5`` joint coverage, optimal ``w*(x_t)`` bound coverage, and radius statistics."""
+    summary, _ = _summarize_calibration_level_with_accum(
+        cal_level=cal_level,
+        steps_test=steps_test,
+        covs_test=covs_test,
+        mu_bar_all=mu_bar_all,
+        y_fun_all=y_fun_all,
+        valid_mask_all=valid_mask_all,
+        test_start_idx=test_start_idx,
+        rebalance_every=rebalance_every,
+        cfg=cfg,
+    )
+    return summary
 
 
 def _stitch_optional_panel(
@@ -905,6 +1081,52 @@ def _extract_step1_sigma(
     return np.ascontiguousarray(clean, dtype=np.float64)
 
 
+def _extract_initial_holdings(
+    holdings_map: Mapping[Any, Any] | None,
+    strategy_name: str,
+    cost_bps: float,
+    n_assets: int,
+) -> tuple[np.ndarray | None, float | None]:
+    if holdings_map is None:
+        return None, None
+    key = (str(strategy_name), float(cost_bps))
+    entry = holdings_map.get(key)
+    if entry is None:
+        entry = holdings_map.get(f"{strategy_name}::{float(cost_bps)}")
+    if entry is None:
+        return None, None
+    if isinstance(entry, Mapping):
+        w_raw = entry.get("weights_risky")
+        c_raw = entry.get("cash_weight")
+    elif isinstance(entry, Sequence) and len(entry) == 2:
+        w_raw, c_raw = entry[0], entry[1]
+    else:
+        return None, None
+    if w_raw is None:
+        return None, None
+    w_arr = np.asarray(w_raw, dtype=np.float64)
+    if w_arr.shape != (n_assets,) or not np.all(np.isfinite(w_arr)):
+        return None, None
+    c_val = float(c_raw) if (c_raw is not None and math.isfinite(float(c_raw))) else None
+    return np.ascontiguousarray(w_arr, dtype=np.float64), c_val
+
+
+def _extract_initial_prev_simplex(
+    prev_simplex_map: Mapping[str, Any] | None,
+    strategy_name: str,
+    n_assets: int,
+) -> np.ndarray | None:
+    if prev_simplex_map is None:
+        return None
+    raw = prev_simplex_map.get(str(strategy_name))
+    if raw is None:
+        return None
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.shape != (n_assets,) or not np.all(np.isfinite(arr)):
+        return None
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
 def run_stage2_ablation_backtest(
     val2_out: Stage1Output,
     test_out: Stage1Output,
@@ -923,6 +1145,8 @@ def run_stage2_ablation_backtest(
     port_levels: Sequence[PortfolioLevel] = ("Port-0", "Port-1", "Port-2", "Port-3", "Port-4"),
     include_baselines: bool = True,
     include_box_portfolios: bool = False,
+    initial_state: Mapping[str, Any] | None = None,
+    return_daily_paths: bool = False,
 ) -> dict[str, Any]:
     """Run causal ``Cal-0..Cal-5`` calibration ladder, classical baselines, and ``Port-0..Port-5`` MTM backtests."""
     v2_q = _as_float64(val2_out.q_hat)
@@ -987,6 +1211,8 @@ def run_stage2_ablation_backtest(
         weights=w_fun_traj,
         mean_mode=cfg.mean_mode,
         mu_shrink_c=cfg.mu_shrink_c,
+        risk_scale_source=cfg.risk_scale_source,
+        alpha=cfg.alpha,
         sigma_panel=sigma_panel_all,
         unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
@@ -1001,6 +1227,8 @@ def run_stage2_ablation_backtest(
         weights=w_fun_single,
         mean_mode=cfg.mean_mode,
         mu_shrink_c=cfg.mu_shrink_c,
+        risk_scale_source=cfg.risk_scale_source,
+        alpha=cfg.alpha,
         sigma_panel=sigma_panel_all,
         unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
@@ -1048,9 +1276,10 @@ def run_stage2_ablation_backtest(
         )
         traj_cal_cache[cl] = (steps_cl, covs_cl)
 
+    calibration_accum: dict[str, dict[str, Any]] = {}
     for cl in cal_levels:
         steps_cl, covs_cl = traj_cal_cache[cl]
-        calibration_summary[cl] = _summarize_calibration_level(
+        cal_sum, cal_acc = _summarize_calibration_level_with_accum(
             cal_level=cl,
             steps_test=steps_cl,
             covs_test=covs_cl,
@@ -1061,6 +1290,20 @@ def run_stage2_ablation_backtest(
             rebalance_every=h_reb,
             cfg=cfg,
         )
+        calibration_summary[cl] = cal_sum
+        calibration_accum[cl] = cal_acc
+
+    prev_simplex_in: Mapping[str, Any] | None = None
+    holdings_in: Mapping[Any, Any] | None = None
+    if initial_state is not None:
+        state_n = initial_state.get("n_assets")
+        if state_n is None or int(state_n) == n_assets:
+            raw_prev = initial_state.get("prev_simplex")
+            if isinstance(raw_prev, Mapping):
+                prev_simplex_in = raw_prev
+            raw_hold = initial_state.get("holdings")
+            if isinstance(raw_hold, Mapping):
+                holdings_in = raw_hold
 
     # 4. Build rebalance decision streams for classical baselines (EW & LW-MinVar always built for LW p-values).
     step1_sigma_all = _extract_step1_sigma(sigma_h_all, sigma_panel_all, sigma_floor=cfg.sigma_floor)
@@ -1090,6 +1333,7 @@ def run_stage2_ablation_backtest(
         for box_cl in ("Cal-1", "Cal-2"):
             typed_box = cast(CalibrationLevel, box_cl)
             b_steps, b_covs = traj_cal_cache[typed_box]
+            strat_box = f"{box_cl}-Box"
             box_decs = _build_stage2_rebalance_decisions(
                 steps_test=b_steps,
                 covs_test=b_covs,
@@ -1104,13 +1348,15 @@ def run_stage2_ablation_backtest(
                 lambda_tc=0.0,
                 lambda_div=0.0,
                 tau_risk=None,
+                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, strat_box, n_assets),
             )
-            strategy_specs.append((f"{box_cl}-Box", box_cl, box_decs))
+            strategy_specs.append((strat_box, box_cl, box_decs))
 
     single_cal4_cache: tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]] | None = None
     lora_summary_dict: dict[str, Any] | None = None
 
     for pl in resolved_port_levels:
+        init_prev_pl = _extract_initial_prev_simplex(prev_simplex_in, pl, n_assets)
         if pl == "Port-0":
             s_p0, c_p0 = run_causal_calibration_ladder(
                 mu_single,
@@ -1137,6 +1383,7 @@ def run_stage2_ablation_backtest(
                 lambda_tc=0.0,
                 lambda_div=0.0,
                 tau_risk=None,
+                initial_prev_simplex=init_prev_pl,
             )
             strategy_specs.append(("Port-0", "Cal-0", decs))
 
@@ -1167,6 +1414,7 @@ def run_stage2_ablation_backtest(
                 lambda_tc=0.0,
                 lambda_div=0.0,
                 tau_risk=None,
+                initial_prev_simplex=init_prev_pl,
             )
             strategy_specs.append(("Port-1", "Cal-3", decs))
 
@@ -1200,6 +1448,7 @@ def run_stage2_ablation_backtest(
                 lambda_tc=lam_tc,
                 lambda_div=lam_div,
                 tau_risk=None,
+                initial_prev_simplex=init_prev_pl,
             )
             strategy_specs.append((pl, "Cal-4", decs))
 
@@ -1219,6 +1468,7 @@ def run_stage2_ablation_backtest(
                 lambda_tc=cfg.lambda_tc,
                 lambda_div=cfg.lambda_div,
                 tau_risk=cfg.tau_risk,
+                initial_prev_simplex=init_prev_pl,
             )
             strategy_specs.append(("Port-4", "Cal-5", decs))
 
@@ -1238,6 +1488,7 @@ def run_stage2_ablation_backtest(
                 h_len=h_len,
                 h_reb=h_reb,
                 cfg=cfg,
+                initial_prev_simplex=init_prev_pl,
             )
             strategy_specs.append(("Port-5", "Cal-5", decs_p5))
 
@@ -1245,61 +1496,129 @@ def run_stage2_ablation_backtest(
     r_f_daily = float((1.0 + float(cfg.risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
     ew_excess_by_cost: dict[float, np.ndarray] = {}
     lw_excess_by_cost: dict[float, np.ndarray] = {}
+    ref_mtm_cache: dict[tuple[str, float], tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]] = {}
+    terminal_holdings: dict[tuple[str, float], tuple[np.ndarray, float]] = {}
+    terminal_prev_simplex: dict[str, np.ndarray] = {}
+
+    for ref_b in ("equal_weight_1_n", "ledoit_wolf_min_var"):
+        typed_ref = cast(ClassicalBaselineName, ref_b)
+        term_simp_ref = _compute_terminal_simplex(
+            baseline_decisions[typed_ref],
+            daily_ret_all,
+            t_total,
+            fallback_prev=_extract_initial_prev_simplex(prev_simplex_in, ref_b, n_assets),
+        )
+        if term_simp_ref is not None:
+            terminal_prev_simplex[ref_b] = term_simp_ref
+
     for cost_bps in cfg.cost_bps_grid:
-        ew_ret, _ = simulate_daily_mtm_backtest(
+        c_bps = float(cost_bps)
+        ew_init_r, ew_init_c = _extract_initial_holdings(holdings_in, "equal_weight_1_n", c_bps, n_assets)
+        ew_ret, ew_steps, ew_term_r, ew_term_c = _simulate_daily_mtm_with_terminal(
             baseline_decisions["equal_weight_1_n"],
             daily_ret_test,
             test_start_idx=test_start_idx,
             rebalance_every=h_reb,
-            cost_bps=cost_bps,
+            cost_bps=c_bps,
             risk_free_annual=cfg.risk_free_annual,
+            initial_weights_risky=ew_init_r,
+            initial_cash_weight=ew_init_c,
         )
-        lw_ret, _ = simulate_daily_mtm_backtest(
+        ref_mtm_cache[("equal_weight_1_n", c_bps)] = (ew_ret, ew_steps, ew_term_r, ew_term_c)
+        terminal_holdings[("equal_weight_1_n", c_bps)] = (ew_term_r, ew_term_c)
+
+        lw_init_r, lw_init_c = _extract_initial_holdings(holdings_in, "ledoit_wolf_min_var", c_bps, n_assets)
+        lw_ret, lw_steps, lw_term_r, lw_term_c = _simulate_daily_mtm_with_terminal(
             baseline_decisions["ledoit_wolf_min_var"],
             daily_ret_test,
             test_start_idx=test_start_idx,
             rebalance_every=h_reb,
-            cost_bps=cost_bps,
+            cost_bps=c_bps,
             risk_free_annual=cfg.risk_free_annual,
+            initial_weights_risky=lw_init_r,
+            initial_cash_weight=lw_init_c,
         )
-        ew_excess_by_cost[cost_bps] = ew_ret - r_f_daily
-        lw_excess_by_cost[cost_bps] = lw_ret - r_f_daily
+        ref_mtm_cache[("ledoit_wolf_min_var", c_bps)] = (lw_ret, lw_steps, lw_term_r, lw_term_c)
+        terminal_holdings[("ledoit_wolf_min_var", c_bps)] = (lw_term_r, lw_term_c)
+
+        ew_excess_by_cost[c_bps] = ew_ret - r_f_daily
+        lw_excess_by_cost[c_bps] = lw_ret - r_f_daily
 
     summaries: list[Stage2BacktestSummary] = []
+    daily_paths: dict[tuple[str, float], dict[str, Any]] = {}
     for strat_name, cal_lbl, decs in strategy_specs:
+        term_simp = _compute_terminal_simplex(
+            decs,
+            daily_ret_all,
+            t_total,
+            fallback_prev=_extract_initial_prev_simplex(prev_simplex_in, strat_name, n_assets),
+        )
+        if term_simp is not None:
+            terminal_prev_simplex[strat_name] = term_simp
+
         for cost_bps in cfg.cost_bps_grid:
-            net_ret, step_outs = simulate_daily_mtm_backtest(
-                decs,
-                daily_ret_test,
-                test_start_idx=test_start_idx,
-                rebalance_every=h_reb,
-                cost_bps=cost_bps,
-                risk_free_annual=cfg.risk_free_annual,
-            )
+            c_bps = float(cost_bps)
+            cache_key = (strat_name, c_bps)
+            if cache_key in ref_mtm_cache:
+                net_ret, step_outs, term_r, term_c = ref_mtm_cache[cache_key]
+            else:
+                init_r, init_c = _extract_initial_holdings(holdings_in, strat_name, c_bps, n_assets)
+                net_ret, step_outs, term_r, term_c = _simulate_daily_mtm_with_terminal(
+                    decs,
+                    daily_ret_test,
+                    test_start_idx=test_start_idx,
+                    rebalance_every=h_reb,
+                    cost_bps=c_bps,
+                    risk_free_annual=cfg.risk_free_annual,
+                    initial_weights_risky=init_r,
+                    initial_cash_weight=init_c,
+                )
+            terminal_holdings[cache_key] = (term_r, term_c)
+            if return_daily_paths:
+                daily_paths[cache_key] = {
+                    "strategy_name": strat_name,
+                    "cal_level": cal_lbl,
+                    "cost_bps": c_bps,
+                    "rebalance_every": int(h_reb),
+                    "mean_mode": str(cfg.mean_mode),
+                    "net_returns": net_ret,
+                    "step_outputs": step_outs,
+                    "ew_excess_ret": ew_excess_by_cost[c_bps],
+                    "lw_minvar_excess_ret": lw_excess_by_cost[c_bps],
+                }
             summaries.append(
                 _summarize_backtest_path(
                     strategy_name=strat_name,
                     cal_level=cal_lbl,
-                    cost_bps=cost_bps,
+                    cost_bps=c_bps,
                     rebalance_every=h_reb,
                     mean_mode=cfg.mean_mode,
                     net_returns=net_ret,
                     step_outputs=step_outs,
                     risk_free_annual=cfg.risk_free_annual,
-                    ew_excess_ret=ew_excess_by_cost[cost_bps],
-                    lw_minvar_excess_ret=lw_excess_by_cost[cost_bps],
+                    ew_excess_ret=ew_excess_by_cost[c_bps],
+                    lw_minvar_excess_ret=lw_excess_by_cost[c_bps],
                     bootstrap_block_len=cfg.bootstrap_block_len,
                     bootstrap_reps=cfg.bootstrap_reps,
                     seed=cfg.seed,
                 )
             )
 
-    return {
+    out_payload: dict[str, Any] = {
         "config": cfg.to_dict(),
         "calibration_ladder": calibration_summary,
         "portfolios": [s.to_dict() for s in summaries],
         "lora_summary": lora_summary_dict,
     }
+    if return_daily_paths:
+        out_payload["daily_paths"] = daily_paths
+        out_payload["calibration_accum"] = calibration_accum
+        out_payload["terminal_state"] = {
+            "n_assets": int(n_assets),
+            "prev_simplex": terminal_prev_simplex,
+            "holdings": terminal_holdings,
+        }
+    return out_payload
 
 
 def _run_port5_val2_lora_pipeline(
@@ -1318,6 +1637,7 @@ def _run_port5_val2_lora_pipeline(
     h_len: int,
     h_reb: int,
     cfg: Stage2Config,
+    initial_prev_simplex: np.ndarray | None = None,
 ) -> tuple[list[_RebalanceDecision], dict[str, Any]]:
     """Fit detached-radius Val-2 LoRA strictly on ``lora_idx``, recalibrate on ``Val-2_cal -> Test``, and solve Port-5."""
     lora_idx, cal_warmup_idx = split_val2_lora_and_warmup(
@@ -1447,6 +1767,7 @@ def _run_port5_val2_lora_pipeline(
         lambda_tc=cfg.lambda_tc,
         lambda_div=cfg.lambda_div,
         tau_risk=cfg.tau_risk,
+        initial_prev_simplex=initial_prev_simplex,
     )
 
     summary_out: dict[str, Any] = {
@@ -1459,6 +1780,181 @@ def _run_port5_val2_lora_pipeline(
     return decs_p5, summary_out
 
 
+def stitch_multifold_backtest_summaries(
+    fold_results: Sequence[Mapping[str, Any]],
+    *,
+    cfg: Stage2Config,
+) -> tuple[dict[str, dict[str, float]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Chronologically stitch multi-fold OOS daily return streams and recompute headline metrics & LW p-values."""
+    if not fold_results:
+        raise ValueError("fold_results must contain at least one fold result")
+
+    if len(fold_results) == 1:
+        single = fold_results[0]
+        return (
+            {str(k): dict(v) for k, v in single["calibration_ladder"].items()},
+            [dict(p) for p in single["portfolios"]],
+            dict(single["lora_summary"]) if single.get("lora_summary") is not None else None,
+        )
+
+    for idx, fr in enumerate(fold_results):
+        if "daily_paths" not in fr:
+            raise ValueError(
+                f"fold_results[{idx}] is missing 'daily_paths'; call run_stage2_ablation_backtest(..., return_daily_paths=True)"
+            )
+        if not isinstance(fr["daily_paths"], Mapping):
+            raise TypeError(f"fold_results[{idx}]['daily_paths'] must be a Mapping")
+
+    r_f_daily = float((1.0 + float(cfg.risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
+    first_paths = cast(Mapping[tuple[str, float], Mapping[str, Any]], fold_results[0]["daily_paths"])
+    all_paths = [cast(Mapping[tuple[str, float], Mapping[str, Any]], fr["daily_paths"]) for fr in fold_results]
+
+    stitched_portfolios: list[dict[str, Any]] = []
+    for key, p0 in first_paths.items():
+        strat_name, cost_bps = str(key[0]), float(key[1])
+        matched = []
+        for f_idx, pm in enumerate(all_paths):
+            if key not in pm:
+                raise KeyError(f"Strategy/cost key {key!r} missing from fold_results[{f_idx}]['daily_paths']")
+            matched.append(pm[key])
+
+        stitched_net_ret = np.ascontiguousarray(
+            np.concatenate([np.asarray(fp["net_returns"], dtype=np.float64) for fp in matched], axis=0),
+            dtype=np.float64,
+        )
+        stitched_steps: list[PortfolioStepOutput] = [
+            step for fp in matched for step in cast(Sequence[PortfolioStepOutput], fp["step_outputs"])
+        ]
+
+        if all("ew_excess_ret" in fp for fp in matched):
+            stitched_ew_excess = np.ascontiguousarray(
+                np.concatenate([np.asarray(fp["ew_excess_ret"], dtype=np.float64) for fp in matched], axis=0),
+                dtype=np.float64,
+            )
+        else:
+            ew_key = ("equal_weight_1_n", cost_bps)
+            if not all(ew_key in pm for pm in all_paths):
+                raise ValueError(f"Missing equal_weight_1_n daily path for cost_bps={cost_bps}")
+            stitched_ew_excess = np.ascontiguousarray(
+                np.concatenate(
+                    [np.asarray(pm[ew_key]["net_returns"], dtype=np.float64) - r_f_daily for pm in all_paths],
+                    axis=0,
+                ),
+                dtype=np.float64,
+            )
+
+        if all("lw_minvar_excess_ret" in fp for fp in matched):
+            stitched_lw_excess = np.ascontiguousarray(
+                np.concatenate([np.asarray(fp["lw_minvar_excess_ret"], dtype=np.float64) for fp in matched], axis=0),
+                dtype=np.float64,
+            )
+        else:
+            lw_key = ("ledoit_wolf_min_var", cost_bps)
+            if not all(lw_key in pm for pm in all_paths):
+                raise ValueError(f"Missing ledoit_wolf_min_var daily path for cost_bps={cost_bps}")
+            stitched_lw_excess = np.ascontiguousarray(
+                np.concatenate(
+                    [np.asarray(pm[lw_key]["net_returns"], dtype=np.float64) - r_f_daily for pm in all_paths],
+                    axis=0,
+                ),
+                dtype=np.float64,
+            )
+
+        summary = _summarize_backtest_path(
+            strategy_name=strat_name,
+            cal_level=str(p0["cal_level"]),
+            cost_bps=cost_bps,
+            rebalance_every=int(p0["rebalance_every"]),
+            mean_mode=str(p0["mean_mode"]),
+            net_returns=stitched_net_ret,
+            step_outputs=stitched_steps,
+            risk_free_annual=cfg.risk_free_annual,
+            ew_excess_ret=stitched_ew_excess,
+            lw_minvar_excess_ret=stitched_lw_excess,
+            bootstrap_block_len=cfg.bootstrap_block_len,
+            bootstrap_reps=cfg.bootstrap_reps,
+            seed=cfg.seed,
+        )
+        stitched_portfolios.append(summary.to_dict())
+
+    # Aggregate calibration ladder weighted by evaluation day counts and pooled concatenated step radii.
+    first_cal = cast(Mapping[str, Mapping[str, float]], fold_results[0]["calibration_ladder"])
+    has_accum = all(isinstance(fr.get("calibration_accum"), Mapping) for fr in fold_results)
+    agg_cal: dict[str, dict[str, float]] = {}
+    for cal_lvl, rec0 in first_cal.items():
+        if has_accum and all(cal_lvl in cast(Mapping[str, Any], fr["calibration_accum"]) for fr in fold_results):
+            accums = [cast(Mapping[str, Any], fr["calibration_accum"])[cal_lvl] for fr in fold_results]
+            total_eval_days = sum(int(a["n_eval_days"]) for a in accums)
+            all_radii = np.concatenate([np.asarray(a["radii"], dtype=np.float64) for a in accums], axis=0)
+            all_joint_radii = np.concatenate([np.asarray(a["joint_radii"], dtype=np.float64) for a in accums], axis=0)
+            agg_cal[cal_lvl] = {
+                "joint_coverage": (
+                    float(sum(float(a["joint_cov_sum"]) for a in accums) / total_eval_days)
+                    if total_eval_days > 0
+                    else 0.0
+                ),
+                "portfolio_bound_coverage": (
+                    float(sum(float(a["opt_port_cov_sum"]) for a in accums) / total_eval_days)
+                    if total_eval_days > 0
+                    else 0.0
+                ),
+                "ew_portfolio_bound_coverage": (
+                    float(sum(float(a["ew_port_cov_sum"]) for a in accums) / total_eval_days)
+                    if total_eval_days > 0
+                    else 0.0
+                ),
+                "avg_radius": float(np.mean(all_radii)) if all_radii.size > 0 else 0.0,
+                "avg_joint_radius": float(np.mean(all_joint_radii)) if all_joint_radii.size > 0 else 0.0,
+                "radius_std": float(np.std(all_radii, ddof=0)) if all_radii.size > 0 else 0.0,
+                "avg_realized_score": (
+                    float(sum(float(a["realized_score_sum"]) for a in accums) / total_eval_days)
+                    if total_eval_days > 0
+                    else 0.0
+                ),
+                "n_eval_days": float(total_eval_days),
+            }
+        else:
+            recs = [cast(Mapping[str, float], fr["calibration_ladder"][cal_lvl]) for fr in fold_results]
+            weights = np.array([max(float(r.get("n_eval_days", 1.0)), 0.0) for r in recs], dtype=np.float64)
+            w_sum = float(np.sum(weights))
+            norm_w = (weights / w_sum) if w_sum > 0.0 else np.full(len(recs), 1.0 / float(len(recs)), dtype=np.float64)
+            cal_merged: dict[str, float] = {}
+            for metric_k in rec0:
+                if metric_k == "n_eval_days":
+                    cal_merged[metric_k] = w_sum
+                elif metric_k == "radius_std":
+                    means = np.array([float(r["avg_radius"]) for r in recs], dtype=np.float64)
+                    stds = np.array([float(r["radius_std"]) for r in recs], dtype=np.float64)
+                    pooled_mean = float(np.dot(norm_w, means))
+                    pooled_var = float(np.dot(norm_w, stds * stds + (means - pooled_mean) ** 2))
+                    cal_merged[metric_k] = math.sqrt(max(pooled_var, 0.0))
+                else:
+                    vals = np.array([float(r[metric_k]) for r in recs], dtype=np.float64)
+                    cal_merged[metric_k] = float(np.dot(norm_w, vals))
+            agg_cal[cal_lvl] = cal_merged
+
+    lora_list = [
+        cast(Mapping[str, Any], fr["lora_summary"])
+        for fr in fold_results
+        if fr.get("lora_summary") is not None
+    ]
+    agg_lora: dict[str, Any] | None = None
+    if lora_list:
+        agg_lora = {}
+        sum_int_keys = {"n_lora_bars", "n_cal_warmup_bars"}
+        for k, v0 in lora_list[0].items():
+            if isinstance(v0, bool):
+                agg_lora[k] = bool(v0)
+            elif k in sum_int_keys:
+                agg_lora[k] = int(sum(int(lr[k]) for lr in lora_list))
+            elif isinstance(v0, int):
+                agg_lora[k] = round(float(np.mean([float(lr[k]) for lr in lora_list])))
+            else:
+                agg_lora[k] = float(np.mean([float(lr[k]) for lr in lora_list]))
+
+    return agg_cal, stitched_portfolios, agg_lora
+
+
 __all__ = [
     "build_causal_forecast_h_repr",
     "extract_daily_simple_returns",
@@ -1466,4 +1962,5 @@ __all__ = [
     "run_stage2_ablation_backtest",
     "simulate_daily_mtm_backtest",
     "solve_calibration_portfolio_step",
+    "stitch_multifold_backtest_summaries",
 ]
