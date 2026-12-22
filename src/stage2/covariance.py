@@ -8,10 +8,17 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+from scipy import stats  # type: ignore[import-untyped]
 from scipy.linalg import solve_triangular  # type: ignore[import-untyped]
 
 from src.stage1.contracts import Stage1Output
-from src.stage2.contracts import MEAN_MODES, STAGE2_DEFAULT_QUANTILES, MeanMode
+from src.stage2.contracts import (
+    MEAN_MODES,
+    RISK_SCALE_SOURCES,
+    STAGE2_DEFAULT_QUANTILES,
+    MeanMode,
+    RiskScaleSource,
+)
 
 
 def _to_float64_array(arr: np.ndarray | torch.Tensor) -> np.ndarray:
@@ -61,6 +68,60 @@ def compute_trajectory_funnel_weights(
     return out
 
 
+def compute_quantile_spread_scale(
+    q_hat: np.ndarray | torch.Tensor,
+    *,
+    quantiles: Sequence[float] = STAGE2_DEFAULT_QUANTILES,
+    alpha: float = 0.10,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Derive Gaussian-calibrated conditional scale ``[T, N, H]`` float64 strictly from Stage 1 ``q_hat``.
+
+    Grounded in:
+    - [models/TSmodels/Romano_2019_CQR.pdf | pp. 3-5] (conditional inter-quantile dispersion)
+    - [models/algo_traiding/Yeh_2025_E2E_Conformal_Calibration.pdf | pp. 6, 23]
+    """
+    floor = float(sigma_floor)
+    if not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+        raise ValueError(f"alpha must be finite and lie in (0, 1), got {alpha}")
+
+    q_arr = _to_float64_array(q_hat)
+    if q_arr.ndim != 4:
+        raise ValueError(f"Expected q_hat 4D [T, N, H, Q], got shape {q_arr.shape}")
+    t_len, n_assets, h_len, n_quantiles = q_arr.shape
+
+    taus = np.asarray(tuple(float(q) for q in quantiles), dtype=np.float64)
+    if taus.ndim != 1 or taus.shape[0] != n_quantiles:
+        raise ValueError(f"len(quantiles)={taus.shape[0]} does not match q_hat Q={n_quantiles}")
+    if n_quantiles < 2 or not np.all(np.isfinite(taus)) or np.any((taus <= 0.0) | (taus >= 1.0)):
+        raise ValueError(f"quantiles must contain >= 2 finite levels strictly in (0, 1), got {quantiles!r}")
+    if np.any(np.diff(taus) <= 0.0):
+        raise ValueError(f"quantiles must be strictly increasing, got {quantiles!r}")
+
+    idx_low = int(np.argmin(np.abs(taus - 0.5 * alpha_f)))
+    idx_high = int(np.argmin(np.abs(taus - (1.0 - 0.5 * alpha_f))))
+    if idx_high <= idx_low:
+        idx_low = 0
+        idx_high = int(taus.shape[0]) - 1
+
+    z_denom = max(float(stats.norm.ppf(float(taus[idx_high])) - stats.norm.ppf(float(taus[idx_low]))), 1e-6)
+    q_low = q_arr[:, :, :, idx_low]  # [T, N, H]
+    q_high = q_arr[:, :, :, idx_high]  # [T, N, H]
+    both_finite = np.isfinite(q_low) & np.isfinite(q_high)
+    q_low_clean = np.where(both_finite, q_low, 0.0)
+    q_high_clean = np.where(both_finite, q_high, 0.0)
+    spread = np.maximum(q_high_clean - q_low_clean, 0.0) / z_denom
+    out = np.ascontiguousarray(
+        np.maximum(np.where(both_finite & np.isfinite(spread), spread, floor), floor),
+        dtype=np.float64,
+    )
+    assert out.shape == (t_len, n_assets, h_len)
+    return out
+
+
 def extract_stage1_funnel_inputs(
     stage1_out: Stage1Output,
     *,
@@ -68,11 +129,14 @@ def extract_stage1_funnel_inputs(
     weights: np.ndarray,
     mean_mode: MeanMode = "risk_only",
     mu_shrink_c: float = 0.25,
+    risk_scale_source: RiskScaleSource = "quantile_spread",
+    alpha: float = 0.10,
     sigma_panel: np.ndarray | torch.Tensor | None = None,
     unified_cal_scale: str = "ewma_shared",
     sigma_floor: float = 1e-4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract funnel-aggregated ``(mu_bar, sigma_bar, q_med_fun)`` in ``float64 [T, N]`` from ``Stage1Output``."""
+    del unified_cal_scale  # Preserved in signature for backward compatibility; scale routing uses risk_scale_source.
     floor = float(sigma_floor)
     if not math.isfinite(floor) or floor <= 0.0:
         raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
@@ -80,6 +144,11 @@ def extract_stage1_funnel_inputs(
         raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {mean_mode!r}")
     if not math.isfinite(mu_shrink_c) or float(mu_shrink_c) < 0.0:
         raise ValueError(f"mu_shrink_c must be finite and >= 0, got {mu_shrink_c}")
+    if risk_scale_source not in RISK_SCALE_SOURCES:
+        raise ValueError(f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {risk_scale_source!r}")
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+        raise ValueError(f"alpha must be finite and lie in (0, 1), got {alpha}")
 
     q_hat = _to_float64_array(stage1_out.q_hat)
     if q_hat.ndim != 4:
@@ -105,7 +174,31 @@ def extract_stage1_funnel_inputs(
     else:
         mu_bar = np.ascontiguousarray(float(mu_shrink_c) * q_med_fun, dtype=np.float64)
 
-    if unified_cal_scale == "ewma_shared" and sigma_panel is not None:
+    if risk_scale_source == "quantile_spread":
+        raw_scale = compute_quantile_spread_scale(
+            q_hat,
+            quantiles=taus,
+            alpha=alpha_f,
+            sigma_floor=floor,
+        )
+    elif risk_scale_source == "sigma_h":
+        sigma_h_raw: np.ndarray | torch.Tensor | None = getattr(stage1_out, "sigma_h", None)
+        if sigma_h_raw is not None:
+            raw_scale = _to_float64_array(sigma_h_raw)
+            if raw_scale.shape != (t_len, n_assets, h_len):
+                raise ValueError(
+                    f"Expected stage1_out.sigma_h shape {(t_len, n_assets, h_len)}, got {raw_scale.shape}"
+                )
+        else:
+            raw_scale = compute_quantile_spread_scale(
+                q_hat,
+                quantiles=taus,
+                alpha=alpha_f,
+                sigma_floor=floor,
+            )
+    elif risk_scale_source == "sigma_panel":
+        if sigma_panel is None:
+            raise ValueError("risk_scale_source='sigma_panel' requires non-None sigma_panel")
         raw_scale = _to_float64_array(sigma_panel)
         if raw_scale.ndim == 2 and raw_scale.shape == (t_len, n_assets):
             h_sqrt = np.sqrt(np.arange(1, h_len + 1, dtype=np.float64))
@@ -115,9 +208,7 @@ def extract_stage1_funnel_inputs(
                 f"Expected sigma_panel shape {(t_len, n_assets, h_len)} or {(t_len, n_assets)}, got {raw_scale.shape}"
             )
     else:
-        raw_scale = _to_float64_array(stage1_out.sigma_h)
-        if raw_scale.shape != (t_len, n_assets, h_len):
-            raise ValueError(f"Expected stage1_out.sigma_h shape {(t_len, n_assets, h_len)}, got {raw_scale.shape}")
+        raise ValueError(f"Unknown risk_scale_source={risk_scale_source!r}; expected one of {RISK_SCALE_SOURCES}")
 
     scale_clamped = np.where(np.isfinite(raw_scale), np.maximum(raw_scale, floor), floor)
     sigma_agg = np.tensordot(scale_clamped[:, :, nz], w[nz], axes=([2], [0]))
@@ -527,3 +618,15 @@ def fit_causal_woodbury_covariance(
     return WoodburyFactorCovariance.from_standardized(
         b_full, psi_full, sb_t, psi_floor=psi_floor, sigma_floor=sigma_floor
     )
+
+
+__all__ = [
+    "WoodburyFactorCovariance",
+    "aggregate_targets_funnel",
+    "causal_calibration_indices",
+    "compute_quantile_spread_scale",
+    "compute_trajectory_funnel_weights",
+    "extract_stage1_funnel_inputs",
+    "fit_causal_woodbury_covariance",
+    "split_val2_lora_and_warmup",
+]
