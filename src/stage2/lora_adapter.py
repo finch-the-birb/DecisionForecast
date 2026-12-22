@@ -242,6 +242,8 @@ def fit_val2_detached_lora(
     b_std_tensors: list[torch.Tensor] = []
     psi_std_tensors: list[torch.Tensor] = []
     r_detached_tensors: list[torch.Tensor] = []
+    f_base_det_tensors: list[torch.Tensor] = []
+    d_base_det_tensors: list[torch.Tensor] = []
 
     for m, raw_idx in enumerate(step_indices):
         t_idx = int(raw_idx)
@@ -254,13 +256,25 @@ def fit_val2_detached_lora(
         b_arr = np.asarray(b_std_steps[m], dtype=np.float64)
         if b_arr.ndim != 2 or b_arr.shape[0] != n_assets:
             raise ValueError(f"b_std_steps[{m}] must have shape ({n_assets}, K), got {b_arr.shape}")
-        b_std_tensors.append(torch.as_tensor(np.where(np.isfinite(b_arr), b_arr, 0.0), dtype=torch.float64))
+        b_t = torch.as_tensor(np.where(np.isfinite(b_arr), b_arr, 0.0), dtype=torch.float64)
+        b_std_tensors.append(b_t)
 
         psi_arr = np.asarray(psi_std_steps[m], dtype=np.float64)
         if psi_arr.shape != (n_assets,):
             raise ValueError(f"psi_std_steps[{m}] must have shape ({n_assets},), got {psi_arr.shape}")
         psi_clean = np.maximum(np.where(np.isfinite(psi_arr), psi_arr, 1.0), 1e-8)
-        psi_std_tensors.append(torch.as_tensor(psi_clean, dtype=torch.float64))
+        psi_t = torch.as_tensor(psi_clean, dtype=torch.float64)
+        psi_std_tensors.append(psi_t)
+
+        act_m = mask_all[t_idx]  # [N]
+        sig_m = torch.where(act_m & torch.isfinite(sig_all[t_idx]), sig_all[t_idx], 1e-4)  # [N]
+        f_base_det = (sig_m.detach()[:, None] * b_t).detach()  # [N, K]
+        d_base_det = ((sig_m.detach() * sig_m.detach()) * psi_t).detach()  # [N]
+        assert f_base_det.shape == b_t.shape
+        assert d_base_det.shape == (n_assets,)
+        assert not f_base_det.requires_grad and not d_base_det.requires_grad
+        f_base_det_tensors.append(f_base_det)
+        d_base_det_tensors.append(d_base_det)
 
         r_raw = r_fixed_steps[m]
         if isinstance(r_raw, torch.Tensor):
@@ -298,7 +312,10 @@ def fit_val2_detached_lora(
             f_t = sig_eff_t[:, None] * b_std_tensors[m]  # [N, K]
             d_t = (sig_eff_t * sig_eff_t) * psi_std_tensors[m]  # [N]
             r_t = r_detached_tensors[m]
+            f_base_det = f_base_det_tensors[m]  # [N, K]
+            d_base_det = d_base_det_tensors[m]  # [N]
             assert not r_t.requires_grad
+            assert not f_base_det.requires_grad and not d_base_det.requires_grad
 
             w_m = solve_socp_differentiable(
                 mu_eff=mu_eff_t,
@@ -313,11 +330,13 @@ def fit_val2_detached_lora(
                 lambda_div=lambda_div,
             )  # [N]
 
+            # Pure decision-focused outer loss [Yeh_2025_E2E_Conformal_Calibration.pdf | p. 7 | Sec. 3.3]:
+            # depends on DeltaW exclusively through w_m (and w_prev_t), never directly on live f_t/d_t.
             diff_w = w_m - w_prev_t
             p_turn = torch.sum(torch.sqrt(diff_w * diff_w + eps_tc * eps_tc) - eps_tc)
-            ft_w = torch.matmul(f_t.transpose(0, 1), w_m)  # [K]
-            quad_m = torch.sum(ft_w * ft_w) + torch.sum(d_t * (w_m * w_m))
-            risk_reg = 0.5 * r_t * torch.sqrt(quad_m + eps_w)
+            ft_base_w = torch.matmul(f_base_det.transpose(0, 1), w_m)  # [K]
+            quad_base = torch.sum(ft_base_w * ft_base_w) + torch.sum(d_base_det * (w_m * w_m))
+            risk_reg = 0.5 * r_t * torch.sqrt(quad_base + eps_w)
             step_loss = -torch.dot(w_m, y_t) + float(lambda_tc) * p_turn + risk_reg
             losses.append(step_loss)
             w_prev_t = w_m
