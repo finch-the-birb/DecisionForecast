@@ -19,6 +19,7 @@ from scipy import stats  # type: ignore[import-untyped]
 
 from src.stage1.contracts import Stage1Output
 from src.stage2 import (
+    RADIUS_MODES,
     RISK_SCALE_SOURCES,
     STAGE2_DEFAULT_QUANTILES,
     Stage2Config,
@@ -31,6 +32,7 @@ from src.utils.run_summary import classify_exception_status, write_run_summary
 log = logging.getLogger("run_stage2_socp")
 
 _DEFAULT_CONFIG_PATH = Path("configs/stage2/default.yaml")
+_DEFAULT_300_UNIVERSE_PATH = Path("Data/FNSPID/cache/paper_clean_300_universe.json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -87,6 +89,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override Woodbury low-rank factor count K.",
     )
     parser.add_argument(
+        "--universe-json",
+        type=Path,
+        default=None,
+        help="Path to universe JSON file ({'tickers': [...]} or [...]) mapping asset indices to symbols.",
+    )
+    parser.add_argument(
+        "--exclude-tickers",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Non-equity or restricted tickers to mask out across Val-2 and Test (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--w-max",
+        type=float,
+        default=None,
+        help="Override per-asset simplex concentration cap w_max in (0, 1] for Stage 2 portfolios.",
+    )
+    parser.add_argument(
+        "--tau-risk",
+        type=float,
+        default=None,
+        help="Override conformal worst-case loss budget tau_risk (and projected_tau_risk) for Leverage Dial.",
+    )
+    parser.add_argument(
+        "--risk-free-annual",
+        type=float,
+        default=None,
+        help="Override annualized risk-free rate applied to Leverage Dial cash reserves and excess Sharpe.",
+    )
+    parser.add_argument(
+        "--radius-mode",
+        choices=RADIUS_MODES,
+        default=None,
+        help="Override conformal radius mode ('projected_1d' or 'joint').",
+    )
+    parser.add_argument(
         "--enable-port5-lora",
         action="store_true",
         help="Enable Port-5 detached-radius Val-2 LoRA adaptation and post-adaptation recalibration.",
@@ -129,6 +168,15 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["mu_shrink_c"] = float(args.mu_shrink_c)
     if args.n_factors is not None:
         cfg_dict["n_factors"] = int(args.n_factors)
+    if getattr(args, "w_max", None) is not None:
+        cfg_dict["w_max"] = float(args.w_max)
+    if getattr(args, "tau_risk", None) is not None:
+        cfg_dict["tau_risk"] = float(args.tau_risk)
+        cfg_dict["projected_tau_risk"] = float(args.tau_risk)
+    if getattr(args, "risk_free_annual", None) is not None:
+        cfg_dict["risk_free_annual"] = float(args.risk_free_annual)
+    if getattr(args, "radius_mode", None) is not None:
+        cfg_dict["radius_mode"] = str(args.radius_mode)
     if bool(args.enable_port5_lora):
         cfg_dict["enable_port5_lora"] = True
     if bool(args.synthetic_smoke) and cfg_path == _DEFAULT_CONFIG_PATH:
@@ -202,9 +250,105 @@ def _derive_sigma_h_from_bundle(
     return sh_spread, sigma_panel
 
 
+def _parse_exclude_tickers(raw_tokens: Sequence[str] | None) -> list[str]:
+    """Parse space- or comma-separated ``--exclude-tickers`` tokens into unique uppercase ticker symbols."""
+    if not raw_tokens:
+        return []
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for token in raw_tokens:
+        for part in str(token).split(","):
+            sym = part.strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                ordered.append(sym)
+    return ordered
+
+
+def _extract_ticker_sequence(raw_tickers: Any, *, source_desc: str) -> list[str]:
+    if isinstance(raw_tickers, np.ndarray):
+        items = raw_tickers.reshape(-1).tolist()
+    elif not isinstance(raw_tickers, (str, bytes)) and isinstance(raw_tickers, Sequence):
+        items = list(raw_tickers)
+    else:
+        raise TypeError(f"Expected sequence of ticker symbols in {source_desc}, got {type(raw_tickers).__name__}")
+    return [str(sym).strip().upper() for sym in items]
+
+
+def _load_tickers_from_universe_json(universe_path: Path) -> list[str]:
+    if not universe_path.is_file():
+        raise FileNotFoundError(f"Universe JSON file not found: {universe_path}")
+    payload = json.loads(universe_path.read_text(encoding="utf-8"))
+    if isinstance(payload, Mapping):
+        if "tickers" not in payload:
+            raise ValueError(f"Universe JSON mapping in {universe_path} must contain a 'tickers' key")
+        return _extract_ticker_sequence(payload["tickers"], source_desc=str(universe_path))
+    if isinstance(payload, list):
+        return _extract_ticker_sequence(payload, source_desc=str(universe_path))
+    raise TypeError(
+        f"Universe JSON in {universe_path} must be a JSON list or mapping with 'tickers', got {type(payload).__name__}"
+    )
+
+
+def _resolve_ticker_exclusions(
+    *,
+    n_assets: int,
+    exclude_tickers: Sequence[str],
+    val2_bundle: Mapping[str, Any] | None = None,
+    test_bundle: Mapping[str, Any] | None = None,
+    universe_json: Path | None = None,
+) -> tuple[list[str], list[int]]:
+    """Resolve uppercase ``exclude_tickers`` to sorted/ordered ``(symbols, indices)`` against the universe."""
+    requested = _parse_exclude_tickers(exclude_tickers)
+    if not requested:
+        return [], []
+
+    tickers: list[str] | None = None
+    v2_raw = val2_bundle.get("tickers") if val2_bundle is not None else None
+    te_raw = test_bundle.get("tickers") if test_bundle is not None else None
+    if v2_raw is not None or te_raw is not None:
+        v2_list = _extract_ticker_sequence(v2_raw, source_desc="val2_bundle['tickers']") if v2_raw is not None else None
+        te_list = _extract_ticker_sequence(te_raw, source_desc="test_bundle['tickers']") if te_raw is not None else None
+        if v2_list is not None and te_list is not None and v2_list != te_list:
+            raise ValueError("val2_bundle['tickers'] and test_bundle['tickers'] do not match")
+        tickers = v2_list if v2_list is not None else te_list
+    elif universe_json is not None:
+        tickers = _load_tickers_from_universe_json(Path(universe_json))
+    elif n_assets == 300 and _DEFAULT_300_UNIVERSE_PATH.is_file():
+        tickers = _load_tickers_from_universe_json(_DEFAULT_300_UNIVERSE_PATH)
+    else:
+        raise ValueError(
+            f"Cannot resolve --exclude-tickers={requested} for n_assets={n_assets}: "
+            "prediction bundle lacks 'tickers' and no --universe-json was provided."
+        )
+
+    assert tickers is not None
+    if len(tickers) != n_assets:
+        raise ValueError(
+            f"Universe ticker count ({len(tickers)}) does not match prediction bundle n_assets ({n_assets})"
+        )
+
+    sym_to_idx: dict[str, int] = {}
+    for idx, sym in enumerate(tickers):
+        if sym not in sym_to_idx:
+            sym_to_idx[sym] = idx
+
+    missing = [sym for sym in requested if sym not in sym_to_idx]
+    if missing:
+        raise ValueError(f"Requested --exclude-tickers not found in Stage 2 universe (n_assets={n_assets}): {missing}")
+
+    excl_indices = [sym_to_idx[sym] for sym in requested]
+    if len(set(excl_indices)) >= n_assets:
+        raise ValueError("Cannot exclude all assets from the Stage 2 universe")
+    return list(requested), excl_indices
+
+
 def _load_fold_inputs(
     fold_dir: Path,
     cfg: Stage2Config,
+    *,
+    exclude_tickers: Sequence[str] | None = None,
+    universe_json: Path | None = None,
 ) -> dict[str, Any]:
     """Load ``val2_predictions.pt`` and ``test_predictions.pt`` from ``fold_dir`` into ``Stage1Output`` pairs."""
     val2_path = _resolve_val2_bundle_path(fold_dir)
@@ -249,6 +393,21 @@ def _load_fold_inputs(
         if test_bundle.get("valid_mask") is not None
         else np.ones(te_q.shape[:2], dtype=bool)
     )
+    if v2_q.shape[1] != te_q.shape[1]:
+        raise ValueError(f"Val-2 and Test n_assets mismatch in {fold_dir}: {v2_q.shape[1]} vs {te_q.shape[1]}")
+
+    excl_syms, excl_idx = _resolve_ticker_exclusions(
+        n_assets=int(v2_q.shape[1]),
+        exclude_tickers=exclude_tickers or (),
+        val2_bundle=val2_bundle,
+        test_bundle=test_bundle,
+        universe_json=universe_json,
+    )
+    if excl_idx:
+        v2_vm = v2_vm.copy()
+        te_vm = te_vm.copy()
+        v2_vm[:, excl_idx] = False
+        te_vm[:, excl_idx] = False
 
     v2_sig_h, v2_sig_panel = _derive_sigma_h_from_bundle(
         val2_bundle, v2_q, quantiles=quantiles, alpha=cfg.alpha, sigma_floor=cfg.sigma_floor
@@ -304,6 +463,8 @@ def _load_fold_inputs(
         "test_msg_vol": te_msg,
         "val2_h_repr": v2_h_repr,
         "test_h_repr": te_h_repr,
+        "excluded_tickers": excl_syms,
+        "excluded_ticker_indices": excl_idx,
     }
 
 
@@ -496,6 +657,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         fold_reports: dict[str, dict[str, Any]] = {}
         ordered_results: list[dict[str, Any]] = []
+        exclude_list = _parse_exclude_tickers(args.exclude_tickers)
+        resolved_excluded_tickers: list[str] = []
+        resolved_excluded_indices: list[int] = []
 
         if args.synthetic_smoke:
             mode_label = "synthetic_smoke"
@@ -506,6 +670,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 t_test=60,
                 horizon=cfg.horizon,
             )
+            if exclude_list:
+                resolved_excluded_tickers, resolved_excluded_indices = _resolve_ticker_exclusions(
+                    n_assets=int(synth_inputs["val2_out"].q_hat.shape[1]),
+                    exclude_tickers=exclude_list,
+                    universe_json=args.universe_json,
+                )
+                log.info(
+                    "Excluding %d tickers from Stage 2 universe: %s",
+                    len(resolved_excluded_tickers),
+                    ", ".join(
+                        f"{sym} (idx={idx})"
+                        for sym, idx in zip(resolved_excluded_tickers, resolved_excluded_indices, strict=True)
+                    ),
+                )
+                v2_vm_s = _to_numpy(synth_inputs["val2_out"].valid_mask, dtype=bool).copy()
+                te_vm_s = _to_numpy(synth_inputs["test_out"].valid_mask, dtype=bool).copy()
+                v2_vm_s[:, resolved_excluded_indices] = False
+                te_vm_s[:, resolved_excluded_indices] = False
+                synth_inputs["val2_out"] = Stage1Output(
+                    q_hat=synth_inputs["val2_out"].q_hat,
+                    sigma_h=synth_inputs["val2_out"].sigma_h,
+                    valid_mask=torch.from_numpy(v2_vm_s),
+                    diagnostics=dict(synth_inputs["val2_out"].diagnostics),
+                )
+                synth_inputs["test_out"] = Stage1Output(
+                    q_hat=synth_inputs["test_out"].q_hat,
+                    sigma_h=synth_inputs["test_out"].sigma_h,
+                    valid_mask=torch.from_numpy(te_vm_s),
+                    diagnostics=dict(synth_inputs["test_out"].diagnostics),
+                )
+
             res = run_stage2_ablation_backtest(
                 synth_inputs["val2_out"],
                 synth_inputs["test_out"],
@@ -528,7 +723,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode_label = "fold_dirs"
             carry_state: Mapping[str, Any] | None = None
             for idx, fold_dir in enumerate(fold_dirs, start=1):
-                fold_inputs = _load_fold_inputs(Path(fold_dir), cfg)
+                fold_inputs = _load_fold_inputs(
+                    Path(fold_dir),
+                    cfg,
+                    exclude_tickers=exclude_list,
+                    universe_json=args.universe_json,
+                )
+                fold_excl_syms = list(fold_inputs["excluded_tickers"])
+                fold_excl_idx = list(fold_inputs["excluded_ticker_indices"])
+                if idx == 1:
+                    resolved_excluded_tickers = fold_excl_syms
+                    resolved_excluded_indices = fold_excl_idx
+                    if resolved_excluded_tickers:
+                        log.info(
+                            "Excluding %d tickers from Stage 2 universe: %s",
+                            len(resolved_excluded_tickers),
+                            ", ".join(
+                                f"{sym} (idx={i})"
+                                for sym, i in zip(resolved_excluded_tickers, resolved_excluded_indices, strict=True)
+                            ),
+                        )
+                elif (fold_excl_syms, fold_excl_idx) != (resolved_excluded_tickers, resolved_excluded_indices):
+                    raise ValueError(
+                        f"Inconsistent ticker exclusions across folds: fold 1 resolved "
+                        f"{list(zip(resolved_excluded_tickers, resolved_excluded_indices, strict=True))} vs "
+                        f"fold {idx} ({fold_dir}) {list(zip(fold_excl_syms, fold_excl_idx, strict=True))}"
+                    )
+
                 res = run_stage2_ablation_backtest(
                     fold_inputs["val2_out"],
                     fold_inputs["test_out"],
@@ -558,6 +779,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "mode": mode_label,
             "n_folds": len(ordered_results),
             "config": cfg.to_dict(),
+            "excluded_tickers": resolved_excluded_tickers,
+            "excluded_ticker_indices": resolved_excluded_indices,
             "calibration_ladder": agg_cal,
             "portfolios": agg_ports,
             "lora_summary": agg_lora,
