@@ -31,10 +31,13 @@ from src.stage2 import (
     PortfolioStepOutput,
     Stage2Config,
     WoodburyFactorCovariance,
+    calibrate_causal_projected_1d,
     causal_calibration_indices,
     evaluate_calibration_step_coverage,
     fit_val2_detached_lora,
     ledoit_wolf_sharpe_bootstrap_pvalue,
+    project_capped_simplex,
+    project_simplex,
     run_causal_calibration_ladder,
     run_stage2_ablation_backtest,
     solve_smooth_socp,
@@ -771,6 +774,7 @@ def test_strict_causality_no_future_leakage_and_cli_smoke(tmp_path: Path) -> Non
                 n_factors=4,
                 min_cov_samples=15,
                 cal_window=60,
+                w_max=0.35,
                 enable_port5_lora=True,
                 lora_epochs=2,
                 bootstrap_reps=40,
@@ -933,6 +937,7 @@ def test_p0_1_quantile_spread_prevents_neural_dispersion_erasure(tmp_path: Path)
         cal_window=35,
         min_cov_samples=12,
         n_factors=2,
+        w_max=0.35,
         cost_bps_grid=(0.0,),
         bootstrap_reps=25,
         solver_max_iter=120,
@@ -1094,6 +1099,7 @@ def test_p1_3_multifold_oos_stitching_and_terminal_carryover(tmp_path: Path) -> 
         min_cov_samples=10,
         n_factors=3,
         lambda_div=0.05,
+        w_max=0.35,
         tau_risk=0.35,
         cost_bps_grid=(0.0, 10.0),
         bootstrap_reps=120,
@@ -1277,6 +1283,7 @@ def test_p1_3_multifold_oos_stitching_and_terminal_carryover(tmp_path: Path) -> 
                 "min_cov_samples: 10",
                 "n_factors: 3",
                 "lambda_div: 0.05",
+                "w_max: 0.35",
                 "tau_risk: 0.35",
                 "cost_bps_grid: [0.0, 10.0]",
                 "bootstrap_reps: 120",
@@ -1316,4 +1323,540 @@ def test_p1_3_multifold_oos_stitching_and_terminal_carryover(tmp_path: Path) -> 
         assert forbidden_fold_keys.isdisjoint(fold_payload.keys())
     for rec in report["portfolios"]:
         assert int(rec["n_days"]) == t_test_1 + t_test_2 == 40
+
+
+def test_capped_simplex_socp_uniqueness_and_kkt_gradcheck() -> None:
+    """Contract 8: Capped-simplex projection, 5-start global uniqueness, and KKT gradcheck with active w_max cap."""
+    rng = np.random.default_rng(20260408)
+
+    # 1. project_capped_simplex: feasibility, N_eff >= 20 at w_max=0.05 on N=300, uncapped parity, and safety clamp.
+    v_300 = rng.normal(0.0, 1.5, size=(300,)).astype(np.float64)
+    w_300 = project_capped_simplex(v_300, 0.05)
+    assert w_300.shape == (300,)
+    assert bool(np.all(w_300 >= 0.0)) and bool(np.all(w_300 <= 0.05 + 1e-15))
+    assert abs(float(np.sum(w_300)) - 1.0) < 1e-12
+    n_eff_300 = 1.0 / float(np.sum(w_300 * w_300))
+    assert n_eff_300 >= 20.0 - 1e-9
+    assert int(np.sum(w_300 >= 0.05 - 1e-12)) >= 1
+
+    w_uncapped_ref = project_simplex(v_300)
+    assert float(np.max(np.abs(project_capped_simplex(v_300, 1.0) - w_uncapped_ref))) < 1e-14
+    assert float(np.max(np.abs(project_capped_simplex(v_300, 1.5) - w_uncapped_ref))) < 1e-14
+
+    v_10 = rng.normal(0.0, 1.0, size=(10,)).astype(np.float64)
+    w_clamp_proj = project_capped_simplex(v_10, 0.05)
+    assert float(np.max(np.abs(w_clamp_proj - 0.10))) < 1e-14
+    assert abs(float(np.sum(w_clamp_proj)) - 1.0) < 1e-12
+
+    sol_clamp = solve_smooth_socp(
+        mu_eff=v_10 * 0.02,
+        factor_f=rng.normal(0.0, 0.03, size=(10, 3)).astype(np.float64),
+        diag_d=rng.uniform(1e-3, 5e-3, size=(10,)).astype(np.float64),
+        radius=2.0,
+        w_max=0.05,
+        mode="socp",
+        backend="native",
+    )
+    assert float(np.max(np.abs(sol_clamp.weights_simplex - 0.10))) < 1e-14
+    assert abs(float(np.sum(sol_clamp.weights_simplex)) - 1.0) < 1e-12
+
+    # 2. 5-start global uniqueness (< 1e-6) under active upper-bound saturation (w_max=0.20 on N=12, K=3).
+    n_cap, k_cap = 12, 3
+    w_max_cap = 0.20
+    mu_cap = np.array(
+        [0.055, 0.048, 0.042, 0.012, 0.010, 0.009, 0.008, 0.006, -0.015, -0.020, -0.025, -0.030],
+        dtype=np.float64,
+    )
+    factor_f_cap = rng.normal(0.0, 0.035, size=(n_cap, k_cap)).astype(np.float64)
+    diag_d_cap = np.linspace(0.008, 0.020, n_cap, dtype=np.float64)
+    w_prev_cap = project_capped_simplex(rng.uniform(0.0, 0.3, size=(n_cap,)), w_max_cap)
+
+    capped_solutions: list[np.ndarray] = []
+    for _ in range(5):
+        init_w = project_capped_simplex(rng.normal(0.0, 1.0, size=(n_cap,)), w_max_cap)
+        res_cap = solve_smooth_socp(
+            mu_eff=mu_cap,
+            factor_f=factor_f_cap,
+            diag_d=diag_d_cap,
+            radius=1.8,
+            w_prev=w_prev_cap,
+            eps_w=1e-8,
+            eps_tc=1e-3,
+            lambda_tc=2e-3,
+            lambda_div=0.12,
+            mode="socp",
+            backend="native",
+            tol=1e-13,
+            max_iter=500,
+            init_w=init_w,
+            w_max=w_max_cap,
+        )
+        w_sol = res_cap.weights_simplex
+        assert w_sol.shape == (n_cap,)
+        assert bool(np.all((w_sol >= 0.0) & (w_sol <= w_max_cap + 1e-9)))
+        assert abs(float(np.sum(w_sol)) - 1.0) < 1e-9
+        n_eff_sol = 1.0 / float(np.sum(w_sol * w_sol))
+        assert n_eff_sol >= 5.0 - 1e-6
+        assert int(np.sum(w_sol >= w_max_cap - 1e-7)) >= 2
+        assert int(np.sum(w_sol >= w_max_cap - 1e-6)) >= 1
+        assert int(np.sum((w_sol > 1e-4) & (w_sol < w_max_cap - 1e-4))) >= 2
+        capped_solutions.append(w_sol)
+
+    for i in range(len(capped_solutions)):
+        for j in range(i + 1, len(capped_solutions)):
+            pair_diff = float(np.max(np.abs(capped_solutions[i] - capped_solutions[j])))
+            assert pair_diff < 1e-6, f"Starts ({i}, {j}) differed by {pair_diff:.3e} >= 1e-6"
+
+    # 3. Central finite-difference KKT gradcheck (< 1e-5) when >= 1 asset is actively pinned at w_max=0.20.
+    active_mask_kkt = np.ones(n_cap, dtype=bool)
+    active_mask_kkt[-1] = False  # 11 active assets -> eff_w_max = max(0.20, 1/11) = 0.20.
+    wp_kkt_np = np.zeros(n_cap, dtype=np.float64)
+    wp_kkt_np[active_mask_kkt] = project_capped_simplex(
+        rng.uniform(0.05, 0.25, size=(int(np.sum(active_mask_kkt)),)),
+        w_max_cap,
+    )
+    probe_np = rng.normal(0.0, 1.0, size=(n_cap,)).astype(np.float64)
+    probe_np[:6] += np.array([1.2, -0.9, 0.7, 1.1, -0.8, 0.6], dtype=np.float64)
+
+    mu_t = torch.tensor(mu_cap, dtype=torch.float64, requires_grad=True)
+    f_t = torch.tensor(factor_f_cap, dtype=torch.float64, requires_grad=True)
+    d_t = torch.tensor(diag_d_cap, dtype=torch.float64, requires_grad=True)
+    r_t = torch.tensor(1.8, dtype=torch.float64, requires_grad=False)
+    mask_t = torch.tensor(active_mask_kkt, dtype=torch.bool)
+    wp_t = torch.tensor(wp_kkt_np, dtype=torch.float64)
+    probe_t = torch.tensor(probe_np, dtype=torch.float64)
+
+    w_star = solve_socp_differentiable(
+        mu_t,
+        f_t,
+        d_t,
+        r_t,
+        active_mask=mask_t,
+        w_prev=wp_t,
+        eps_w=1e-8,
+        eps_tc=1e-3,
+        lambda_tc=2e-3,
+        lambda_div=0.12,
+        tol=1e-14,
+        max_iter=500,
+        w_max=w_max_cap,
+    )
+    n_pinned_upper = int(torch.sum(w_star >= w_max_cap - 1e-6).item())
+    n_free_interior = int(torch.sum((w_star > 1e-4) & (w_star < w_max_cap - 1e-4)).item())
+    assert n_pinned_upper >= 1
+    assert n_free_interior >= 2
+
+    scalar_loss = torch.dot(w_star, probe_t)
+    scalar_loss.backward()
+    assert mu_t.grad is not None and f_t.grad is not None and d_t.grad is not None
+
+    pinned_mask_np = w_star.detach().numpy() >= w_max_cap - 1e-6
+    assert float(np.max(np.abs(f_t.grad.detach().numpy()[pinned_mask_np]))) > 1e-6
+    assert float(np.max(np.abs(d_t.grad.detach().numpy()[pinned_mask_np]))) > 1e-6
+
+    def eval_capped_probe(mu_arg: np.ndarray, f_arg: np.ndarray, d_arg: np.ndarray) -> float:
+        with torch.no_grad():
+            w_val = solve_socp_differentiable(
+                torch.tensor(mu_arg, dtype=torch.float64),
+                torch.tensor(f_arg, dtype=torch.float64),
+                torch.tensor(d_arg, dtype=torch.float64),
+                r_t,
+                active_mask=mask_t,
+                w_prev=wp_t,
+                eps_w=1e-8,
+                eps_tc=1e-3,
+                lambda_tc=2e-3,
+                lambda_div=0.12,
+                tol=1e-14,
+                max_iter=500,
+                w_max=w_max_cap,
+            )
+        return float(torch.dot(w_val, probe_t).item())
+
+    fd_eps = 1e-7
+    fd_mu = np.zeros_like(mu_cap)
+    for i in range(n_cap):
+        e_i = np.zeros_like(mu_cap)
+        e_i[i] = fd_eps
+        fd_mu[i] = (
+            eval_capped_probe(mu_cap + e_i, factor_f_cap, diag_d_cap)
+            - eval_capped_probe(mu_cap - e_i, factor_f_cap, diag_d_cap)
+        ) / (2.0 * fd_eps)
+
+    fd_d = np.zeros_like(diag_d_cap)
+    for i in range(n_cap):
+        e_i = np.zeros_like(diag_d_cap)
+        e_i[i] = fd_eps
+        fd_d[i] = (
+            eval_capped_probe(mu_cap, factor_f_cap, diag_d_cap + e_i)
+            - eval_capped_probe(mu_cap, factor_f_cap, diag_d_cap - e_i)
+        ) / (2.0 * fd_eps)
+
+    fd_f = np.zeros_like(factor_f_cap)
+    for i in range(n_cap):
+        for k in range(k_cap):
+            e_ik = np.zeros_like(factor_f_cap)
+            e_ik[i, k] = fd_eps
+            fd_f[i, k] = (
+                eval_capped_probe(mu_cap, factor_f_cap + e_ik, diag_d_cap)
+                - eval_capped_probe(mu_cap, factor_f_cap - e_ik, diag_d_cap)
+            ) / (2.0 * fd_eps)
+
+    assert float(np.max(np.abs(mu_t.grad.detach().numpy() - fd_mu))) < 1e-5
+    assert float(np.max(np.abs(f_t.grad.detach().numpy() - fd_f))) < 1e-5
+    assert float(np.max(np.abs(d_t.grad.detach().numpy() - fd_d))) < 1e-5
+
+
+def test_exclude_tickers_and_dual_radius_projected_causality(tmp_path: Path) -> None:
+    """Contract 9: --exclude-tickers + --universe-json masking, projected_1d 0.0 causality, and Dual-Radius coverage."""
+    rng = np.random.default_rng(20260409)
+    quantiles = STAGE2_DEFAULT_QUANTILES
+    z_grid = np.asarray([float(stats.norm.ppf(q)) for q in quantiles], dtype=np.float64)
+
+    # 1. Non-equity ticker exclusion (--exclude-tickers BSV + --universe-json without 'tickers' in .pt).
+    tickers = ["AAPL", "MSFT", "BSV", "NVDA", "AMZN", "GOOG", "META", "TSLA", "JPM", "UNH"]
+    bsv_idx = 2
+    assert tickers[bsv_idx] == "BSV"
+    n_excl_assets, t_val2_ex, t_test_ex, h_ex = len(tickers), 45, 20, 5
+    t_tot_ex = t_val2_ex + t_test_ex
+    t_raw_ex = t_tot_ex + h_ex + 2
+
+    vol_vec = np.full(n_excl_assets, 0.020, dtype=np.float64)
+    vol_vec[bsv_idx] = 0.001  # Artificially tiny bond-ETF volatility that attracts unmasked risk-minimizing solvers.
+    r_daily_ex = rng.normal(0.0, 1.0, size=(t_raw_ex, n_excl_assets)) * vol_vec[None, :]
+    targets_ex = np.zeros((t_tot_ex, n_excl_assets, h_ex), dtype=np.float64)
+    targets_ex[:, :, 0] = r_daily_ex[:t_tot_ex]
+    for h_i in range(1, h_ex):
+        targets_ex[:, :, h_i] = targets_ex[:, :, h_i - 1] + r_daily_ex[h_i : t_tot_ex + h_i]
+
+    h_sqrt_ex = np.sqrt(np.arange(1, h_ex + 1, dtype=np.float64))[None, None, :]
+    sig_h_ex = np.ascontiguousarray(
+        vol_vec[None, :, None] * h_sqrt_ex * np.ones((t_tot_ex, 1, 1), dtype=np.float64),
+        dtype=np.float64,
+    )
+    q_hat_ex = np.ascontiguousarray(sig_h_ex[:, :, :, None] * z_grid[None, None, None, :], dtype=np.float64)
+
+    fold_dir = tmp_path / "fold_bsv"
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "preds": torch.from_numpy(q_hat_ex[:t_val2_ex]),
+            "targets": torch.from_numpy(targets_ex[:t_val2_ex]),
+            "sigma_panel": torch.from_numpy(sig_h_ex[:t_val2_ex, :, 0]),
+        },
+        fold_dir / "val2_predictions.pt",
+    )
+    torch.save(
+        {
+            "preds": torch.from_numpy(q_hat_ex[t_val2_ex:]),
+            "targets": torch.from_numpy(targets_ex[t_val2_ex:]),
+            "sigma_panel": torch.from_numpy(sig_h_ex[t_val2_ex:, :, 0]),
+        },
+        fold_dir / "test_predictions.pt",
+    )
+    univ_json = tmp_path / "universe.json"
+    univ_json.write_text(json.dumps({"tickers": tickers}), encoding="utf-8")
+
+    rc = run_stage2_socp.main(
+        [
+            "--fold-dirs",
+            str(fold_dir),
+            "--universe-json",
+            str(univ_json),
+            "--exclude-tickers",
+            "BSV",
+            "--w-max",
+            "0.25",
+            "--runs-dir",
+            str(tmp_path),
+            "--run-id",
+            "excl_bsv",
+        ]
+    )
+    assert rc == 0
+    excl_report = json.loads((tmp_path / "excl_bsv" / "stage2_report.json").read_text(encoding="utf-8"))
+    assert excl_report["excluded_tickers"] == ["BSV"]
+    assert excl_report["excluded_ticker_indices"] == [bsv_idx]
+
+    cfg_excl = Stage2Config(
+        horizon=h_ex,
+        rebalance_every=5,
+        w_max=0.25,
+        cal_window=35,
+        min_cov_samples=10,
+        min_score_burnin=15,
+        n_factors=3,
+        cost_bps_grid=(0.0,),
+        bootstrap_reps=20,
+        solver_max_iter=80,
+        solver_backend="native",
+    )
+    unmasked_loaded = run_stage2_socp._load_fold_inputs(fold_dir, cfg_excl)
+    unmasked_res = run_stage2_ablation_backtest(
+        unmasked_loaded["val2_out"],
+        unmasked_loaded["test_out"],
+        val2_targets=unmasked_loaded["val2_targets"],
+        test_targets=unmasked_loaded["test_targets"],
+        cfg=cfg_excl,
+        val2_sigma_panel=unmasked_loaded["val2_sigma_panel"],
+        test_sigma_panel=unmasked_loaded["test_sigma_panel"],
+        return_daily_paths=True,
+    )
+    unmasked_p1_bsv = max(
+        float(s.weights_simplex[bsv_idx])
+        for s in unmasked_res["daily_paths"][("Port-1", 0.0)]["step_outputs"]
+    )
+    unmasked_gjr_bsv = max(
+        float(s.weights_simplex[bsv_idx])
+        for s in unmasked_res["daily_paths"][("gjr_garch_risk_parity", 0.0)]["step_outputs"]
+    )
+    assert unmasked_p1_bsv >= 0.25 - 1e-6
+    assert unmasked_gjr_bsv > 0.50
+
+    masked_loaded = run_stage2_socp._load_fold_inputs(
+        fold_dir,
+        cfg_excl,
+        exclude_tickers=["BSV"],
+        universe_json=univ_json,
+    )
+    assert masked_loaded["excluded_tickers"] == ["BSV"]
+    assert masked_loaded["excluded_ticker_indices"] == [bsv_idx]
+    assert not bool(torch.any(masked_loaded["val2_out"].valid_mask[:, bsv_idx]).item())
+    assert not bool(torch.any(masked_loaded["test_out"].valid_mask[:, bsv_idx]).item())
+
+    # Verify Val-2 & Test zero-allocation to excluded index 2 across Port-0..Port-4 and all 4 classical baselines.
+    masked_test_res = run_stage2_ablation_backtest(
+        masked_loaded["val2_out"],
+        masked_loaded["test_out"],
+        val2_targets=masked_loaded["val2_targets"],
+        test_targets=masked_loaded["test_targets"],
+        cfg=cfg_excl,
+        val2_sigma_panel=masked_loaded["val2_sigma_panel"],
+        test_sigma_panel=masked_loaded["test_sigma_panel"],
+        return_daily_paths=True,
+    )
+    masked_val2_res = run_stage2_ablation_backtest(
+        Stage1Output(
+            q_hat=masked_loaded["val2_out"].q_hat[:15],
+            sigma_h=masked_loaded["val2_out"].sigma_h[:15],
+            valid_mask=masked_loaded["val2_out"].valid_mask[:15],
+        ),
+        Stage1Output(
+            q_hat=masked_loaded["val2_out"].q_hat[15:],
+            sigma_h=masked_loaded["val2_out"].sigma_h[15:],
+            valid_mask=masked_loaded["val2_out"].valid_mask[15:],
+        ),
+        val2_targets=masked_loaded["val2_targets"][:15],
+        test_targets=masked_loaded["val2_targets"][15:],
+        cfg=cfg_excl,
+        val2_sigma_panel=masked_loaded["val2_sigma_panel"][:15],
+        test_sigma_panel=masked_loaded["val2_sigma_panel"][15:],
+        return_daily_paths=True,
+    )
+    all_checked_strategies = ("Port-0", "Port-1", "Port-2", "Port-3", "Port-4", *CLASSICAL_BASELINES)
+    for strat_name in all_checked_strategies:
+        for split_res in (masked_val2_res, masked_test_res):
+            step_outs: list[PortfolioStepOutput] = split_res["daily_paths"][(strat_name, 0.0)]["step_outputs"]
+            assert len(step_outs) > 0
+            max_bsv_simp = max(abs(float(s.weights_simplex[bsv_idx])) for s in step_outs)
+            max_bsv_risky = max(abs(float(s.weights_risky[bsv_idx])) for s in step_outs)
+            assert max_bsv_simp == 0.0, f"{strat_name} allocated simplex weight {max_bsv_simp} to excluded BSV"
+            assert max_bsv_risky == 0.0, f"{strat_name} allocated risky weight {max_bsv_risky} to excluded BSV"
+
+    # 2. Strict causality (bit-identical 0.0 diff) of projected_1d r_proj and rebalance weights.
+    t_v2_c, t_te_c, n_c, h_lag = 55, 30, 12, 5
+    t_len_c = t_v2_c + t_te_c
+    target_t = t_v2_c + 15  # Test rebalance bar (local_t = 15, multiple of rebalance_every = 5).
+    mu_clean = rng.normal(0.0004, 0.002, size=(t_len_c, n_c)).astype(np.float64)
+    sig_clean = rng.uniform(0.010, 0.022, size=(t_len_c, n_c)).astype(np.float64)
+    y_clean = rng.normal(0.0, 0.018, size=(t_len_c, n_c)).astype(np.float64)
+    ret_clean = rng.normal(0.0, 0.010, size=(t_len_c, n_c)).astype(np.float64)
+    msg_clean = np.abs(rng.normal(1.0, 0.3, size=(t_len_c,))).astype(np.float64)
+    vm_c = np.ones((t_len_c, n_c), dtype=bool)
+
+    cfg_proj_causal = Stage2Config(
+        horizon=h_lag,
+        rebalance_every=5,
+        cal_window=40,
+        min_cov_samples=15,
+        min_score_burnin=20,
+        n_factors=3,
+        w_max=0.25,
+        radius_mode="projected_1d",
+        solver_backend="native",
+        solver_max_iter=100,
+    )
+    steps_ref, covs_ref = run_causal_calibration_ladder(
+        mu_clean,
+        sig_clean,
+        y_clean,
+        valid_mask=vm_c,
+        cal_level="Cal-5",
+        cfg=cfg_proj_causal,
+        eval_start_idx=0,
+        horizon_lag=h_lag,
+        msg_vol=msg_clean,
+    )
+    r_proj_ref, decs_ref = calibrate_causal_projected_1d(
+        steps_ref,
+        covs_ref,
+        mu_clean,
+        y_clean,
+        valid_mask_slice=vm_c,
+        cfg=cfg_proj_causal,
+        eval_offset=t_v2_c,
+        horizon_lag=h_lag,
+        rebalance_every=5,
+        daily_ret_slice=ret_clean,
+        lambda_tc=cfg_proj_causal.lambda_tc,
+        lambda_div=cfg_proj_causal.lambda_div,
+        tau_risk=cfg_proj_causal.projected_tau_risk,
+    )
+
+    mu_mut = mu_clean.copy()
+    sig_mut = sig_clean.copy()
+    y_mut = y_clean.copy()
+    ret_mut = ret_clean.copy()
+    msg_mut = msg_clean.copy()
+    y_mut[target_t - h_lag + 1 :] = 999.0
+    mu_mut[target_t + 1 :] = 999.0
+    sig_mut[target_t + 1 :] = 999.0
+    ret_mut[target_t:] = 0.95
+    msg_mut[target_t + 1 :] = 999.0
+
+    steps_mut, covs_mut = run_causal_calibration_ladder(
+        mu_mut,
+        sig_mut,
+        y_mut,
+        valid_mask=vm_c,
+        cal_level="Cal-5",
+        cfg=cfg_proj_causal,
+        eval_start_idx=0,
+        horizon_lag=h_lag,
+        msg_vol=msg_mut,
+    )
+    r_proj_mut, decs_mut = calibrate_causal_projected_1d(
+        steps_mut,
+        covs_mut,
+        mu_mut,
+        y_mut,
+        valid_mask_slice=vm_c,
+        cfg=cfg_proj_causal,
+        eval_offset=t_v2_c,
+        horizon_lag=h_lag,
+        rebalance_every=5,
+        daily_ret_slice=ret_mut,
+        lambda_tc=cfg_proj_causal.lambda_tc,
+        lambda_div=cfg_proj_causal.lambda_div,
+        tau_risk=cfg_proj_causal.projected_tau_risk,
+    )
+
+    assert float(np.max(np.abs(r_proj_mut[: target_t + 1] - r_proj_ref[: target_t + 1]))) == 0.0
+    assert abs(float(r_proj_mut[target_t]) - float(r_proj_ref[target_t])) == 0.0
+    dec_ref_t = next(d for d in decs_ref if d.step_idx == target_t)
+    dec_mut_t = next(d for d in decs_mut if d.step_idx == target_t)
+    assert abs(dec_mut_t.radius - dec_ref_t.radius) == 0.0
+    assert abs(dec_mut_t.leverage_c - dec_ref_t.leverage_c) == 0.0
+    assert float(np.max(np.abs(dec_mut_t.weights_simplex - dec_ref_t.weights_simplex))) == 0.0
+
+    # 3. Dual-Radius geometry, realistic Leverage Dial, and tight 1D portfolio_bound_coverage on correlated Gaussian.
+    n_g, k_g, t_val2_g, t_test_g, h_g = 28, 4, 130, 160, 5
+    t_tot_g = t_val2_g + t_test_g
+    t_raw_g = t_tot_g + h_g + 4
+
+    loadings_g = rng.normal(0.0, 0.35, size=(n_g, k_g)).astype(np.float64)
+    loadings_g[:, 0] = np.abs(loadings_g[:, 0]) + 0.45
+    idio_g = rng.uniform(0.011, 0.018, size=(n_g,)).astype(np.float64)
+    fac_shocks_g = rng.normal(0.0, 0.017, size=(t_raw_g, k_g)).astype(np.float64)
+    idio_shocks_g = rng.normal(0.0, 1.0, size=(t_raw_g, n_g)) * idio_g[None, :]
+    r_daily_g = fac_shocks_g @ loadings_g.T + idio_shocks_g  # [T_raw, 28]
+
+    targets_g = np.zeros((t_tot_g, n_g, h_g), dtype=np.float64)
+    targets_g[:, :, 0] = r_daily_g[:t_tot_g]
+    for h_i in range(1, h_g):
+        targets_g[:, :, h_i] = targets_g[:, :, h_i - 1] + r_daily_g[h_i : t_tot_g + h_i]
+
+    asset_1d_sd = np.sqrt(np.sum(loadings_g * loadings_g, axis=1) * (0.017**2) + idio_g * idio_g)
+    h_sqrt_g = np.sqrt(np.arange(1, h_g + 1, dtype=np.float64))[None, None, :]
+    sigma_h_g = np.ascontiguousarray(
+        asset_1d_sd[None, :, None] * h_sqrt_g * np.ones((t_tot_g, 1, 1), dtype=np.float64),
+        dtype=np.float64,
+    )
+    q_hat_g = np.ascontiguousarray(sigma_h_g[:, :, :, None] * z_grid[None, None, None, :], dtype=np.float64)
+    vm_g = np.ones((t_tot_g, n_g), dtype=bool)
+
+    val2_g = Stage1Output(
+        q_hat=torch.from_numpy(q_hat_g[:t_val2_g]),
+        sigma_h=torch.from_numpy(sigma_h_g[:t_val2_g]),
+        valid_mask=torch.from_numpy(vm_g[:t_val2_g]),
+    )
+    test_g = Stage1Output(
+        q_hat=torch.from_numpy(q_hat_g[t_val2_g:]),
+        sigma_h=torch.from_numpy(sigma_h_g[t_val2_g:]),
+        valid_mask=torch.from_numpy(vm_g[t_val2_g:]),
+    )
+
+    cfg_dual_proj = Stage2Config(
+        alpha=0.10,
+        horizon=h_g,
+        rebalance_every=2,
+        cal_window=120,
+        min_cov_samples=30,
+        min_score_burnin=45,
+        n_factors=k_g,
+        w_max=0.10,
+        tau_risk=0.035,
+        projected_tau_risk=0.035,
+        radius_mode="projected_1d",
+        cost_bps_grid=(0.0,),
+        bootstrap_reps=25,
+        solver_max_iter=80,
+        solver_backend="native",
+    )
+    cfg_dual_joint = Stage2Config.from_mapping({**cfg_dual_proj.to_dict(), "radius_mode": "joint"})
+
+    rep_proj = run_stage2_ablation_backtest(
+        val2_g,
+        test_g,
+        val2_targets=targets_g[:t_val2_g],
+        test_targets=targets_g[t_val2_g:],
+        cfg=cfg_dual_proj,
+        cal_levels=("Cal-3", "Cal-5"),
+        port_levels=("Port-1", "Port-4"),
+        include_baselines=False,
+    )
+    rep_joint = run_stage2_ablation_backtest(
+        val2_g,
+        test_g,
+        val2_targets=targets_g[:t_val2_g],
+        test_targets=targets_g[t_val2_g:],
+        cfg=cfg_dual_joint,
+        cal_levels=("Cal-3", "Cal-5"),
+        port_levels=("Port-1", "Port-4"),
+        include_baselines=False,
+    )
+
+    ports_proj = {str(p["strategy_name"]): p for p in rep_proj["portfolios"]}
+    ports_joint = {str(p["strategy_name"]): p for p in rep_joint["portfolios"]}
+
+    cal3_avg_joint_r = float(rep_proj["calibration_ladder"]["Cal-3"]["avg_joint_radius"])
+    p1_proj = ports_proj["Port-1"]
+    p4_proj = ports_proj["Port-4"]
+    p4_joint = ports_joint["Port-4"]
+
+    assert float(p1_proj["avg_radius"]) < 0.45 * cal3_avg_joint_r
+    assert float(p4_proj["avg_radius"]) < 0.45 * cal3_avg_joint_r
+
+    p4_lev_proj = float(p4_proj["avg_leverage_c"])
+    p4_lev_joint = float(p4_joint["avg_leverage_c"])
+    assert 0.50 <= p4_lev_proj <= 1.0, f"Expected Port-4 projected avg_leverage_c in [0.50, 1.0], got {p4_lev_proj:.3f}"
+    assert p4_lev_joint < p4_lev_proj - 0.25, (
+        f"Expected joint-mode leverage ({p4_lev_joint:.3f}) << projected-mode leverage ({p4_lev_proj:.3f})"
+    )
+
+    p1_pb_cov = float(p1_proj["portfolio_bound_coverage"])
+    p1_joint_cov = float(p1_proj["joint_coverage"])
+    assert 0.80 <= p1_pb_cov <= 0.96, f"Expected tight 1D Port-1 bound coverage in [0.80, 0.96], got {p1_pb_cov:.3f}"
+    assert p1_joint_cov >= 0.85, f"Expected Port-1 N-D joint ellipsoid coverage >= 0.85, got {p1_joint_cov:.3f}"
+
 
