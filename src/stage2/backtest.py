@@ -25,12 +25,15 @@ from typing import Any, Literal, cast, overload
 
 import numpy as np
 import torch
+from scipy import stats  # type: ignore[import-untyped]
 from sklearn.covariance import LedoitWolf  # type: ignore[import-untyped]
 
 from src.stage1.contracts import Stage1Output
 from src.stage2.conformal_set import (
     ConformalSetStep,
+    conformal_superquantile,
     evaluate_calibration_step_coverage,
+    finite_sample_conformal_quantile,
     run_causal_calibration_ladder,
 )
 from src.stage2.contracts import (
@@ -294,7 +297,15 @@ def solve_calibration_portfolio_step(
         tol=cfg.solver_tol if tol is None else float(tol),
         max_iter=cfg.solver_max_iter if max_iter is None else int(max_iter),
         init_w=init_w,
+        w_max=cfg.w_max,
     )
+
+
+def _resolve_effective_tau_risk(cfg: Stage2Config) -> float:
+    """Resolve ``Port-4``/``Port-5`` risk budget across ``joint`` vs. ``projected_1d`` radius modes."""
+    if cfg.radius_mode == "joint" or not math.isclose(cfg.tau_risk, 0.035, rel_tol=0.0, abs_tol=1e-12):
+        return float(cfg.tau_risk)
+    return float(cfg.projected_tau_risk)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -679,6 +690,341 @@ def _compute_terminal_simplex(
     return fallback_prev
 
 
+def calibrate_causal_projected_1d(
+    steps_slice: Sequence[ConformalSetStep],
+    covs_slice: Sequence[WoodburyFactorCovariance],
+    mu_slice: np.ndarray,
+    y_fun_slice: np.ndarray,
+    *,
+    valid_mask_slice: np.ndarray,
+    cfg: Stage2Config,
+    eval_offset: int = 0,
+    horizon_lag: int | None = None,
+    rebalance_every: int | None = None,
+    daily_ret_slice: np.ndarray | None = None,
+    mode_override: SOCPMode | None = "socp",
+    lambda_tc: float = 0.0,
+    lambda_div: float = 0.0,
+    tau_risk: float | None = None,
+    initial_prev_simplex: np.ndarray | None = None,
+) -> tuple[np.ndarray, list[_RebalanceDecision]]:
+    """Run strictly causal 1D projected portfolio conformal calibration and Test rebalance solves.
+
+    Grounded in:
+    - [models/TSmodels/Romano_2019_CQR.pdf | pp. 3-5]
+    - [models/TSmodels/Gibbs_Candes_2021_ACI.pdf | pp. 3-4 | Eq. (2)]
+    - [models/algo_traiding/Yeh_2025_E2E_Conformal_Calibration.pdf | pp. 6-7, 25]
+
+    At step ``s``, matured 1D projected nonconformity scores are revealed strictly at
+    ``lag = s - horizon_lag`` (``lag + horizon_lag == s``, zero future lookahead) on the actual
+    past optimal simplex weights ``w_lag^*`` computed at step ``lag``. Preserves ``step.joint_radius``
+    for N-D joint ellipsoid coverage evaluation while applying ``r_s^proj`` in SOCP & Leverage Dial.
+    """
+    t_len = len(steps_slice)
+    if len(covs_slice) != t_len:
+        raise ValueError(f"steps_slice length {t_len} != covs_slice length {len(covs_slice)}")
+    mu_arr = np.asarray(mu_slice, dtype=np.float64)
+    y_arr = np.asarray(y_fun_slice, dtype=np.float64)
+    vm_arr = np.asarray(valid_mask_slice, dtype=bool)
+    if mu_arr.ndim != 2 or mu_arr.shape[0] != t_len or mu_arr.shape[1] == 0:
+        raise ValueError(f"Expected 2D mu_slice of shape ({t_len}, N>0), got {mu_arr.shape}")
+    n_assets = int(mu_arr.shape[1])
+    if y_arr.shape != (t_len, n_assets) or vm_arr.shape != (t_len, n_assets):
+        raise ValueError(
+            f"Shape mismatch across mu_slice={mu_arr.shape}, y_fun_slice={y_arr.shape}, "
+            f"valid_mask_slice={vm_arr.shape}"
+        )
+
+    ret_arr: np.ndarray | None = None
+    if daily_ret_slice is not None:
+        ret_arr = np.asarray(daily_ret_slice, dtype=np.float64)
+        if ret_arr.shape != (t_len, n_assets):
+            raise ValueError(f"Expected daily_ret_slice shape {(t_len, n_assets)}, got {ret_arr.shape}")
+
+    offset = int(eval_offset)
+    if not (0 <= offset <= t_len):
+        raise ValueError(f"eval_offset={eval_offset} out of range [0, {t_len}]")
+    h_lag = int(cfg.horizon if horizon_lag is None else horizon_lag)
+    if h_lag < 1:
+        raise ValueError(f"horizon_lag must be >= 1, got {h_lag}")
+    h_reb = int(cfg.rebalance_every if rebalance_every is None else rebalance_every)
+    if h_reb < 1:
+        raise ValueError(f"rebalance_every must be >= 1, got {h_reb}")
+
+    if t_len == 0:
+        return np.empty(0, dtype=np.float64), []
+
+    cal_level = steps_slice[0].cal_level
+    resolved_mode: SOCPMode
+    if mode_override is not None:
+        resolved_mode = mode_override
+    elif cal_level in ("Cal-1", "Cal-2") and steps_slice[0].box_lower is not None:
+        resolved_mode = "box_lp"
+    else:
+        resolved_mode = "socp"
+
+    decisions: list[_RebalanceDecision] = []
+    w_prev_simplex: np.ndarray | None = None
+    if initial_prev_simplex is not None:
+        cand_prev = np.asarray(initial_prev_simplex, dtype=np.float64)
+        if cand_prev.shape == (n_assets,) and np.all(np.isfinite(cand_prev)):
+            w_prev_simplex = cand_prev.copy()
+    prev_reb_s: int | None = None
+
+    if cfg.radius_mode == "joint" or resolved_mode != "socp" or cal_level not in ("Cal-3", "Cal-4", "Cal-5"):
+        r_joint = np.array([float(st.radius) for st in steps_slice], dtype=np.float64)
+        for local_t in range(0, t_len - offset, h_reb):
+            s = offset + local_t
+            step = steps_slice[s]
+            cov = covs_slice[s]
+            active_s = vm_arr[s] & np.isfinite(mu_arr[s])
+            if not np.any(active_s):
+                decisions.append(
+                    _RebalanceDecision(
+                        step_idx=int(step.step_idx),
+                        weights_simplex=np.zeros(n_assets, dtype=np.float64),
+                        leverage_c=0.0,
+                        radius=float(step.radius),
+                        alpha_t=float(step.alpha_t),
+                        expected_return=0.0,
+                        ellipsoid_sigma=0.0,
+                        worst_case_loss=0.0,
+                        solver_ms=0.0,
+                        covered_joint=None,
+                        covered_portfolio_bound=None,
+                    )
+                )
+                continue
+
+            w_prev_eff = (
+                _drifted_prev_simplex(w_prev_simplex, ret_arr, prev_reb_s, s, active_s)
+                if (prev_reb_s is not None and ret_arr is not None)
+                else _project_prev_simplex_to_active(w_prev_simplex, active_s)
+            )
+            res = solve_calibration_portfolio_step(
+                step,
+                cov,
+                mu_arr[s],
+                active_mask_t=active_s,
+                cfg=cfg,
+                w_prev=w_prev_eff,
+                mode_override=mode_override,
+                lambda_tc=lambda_tc,
+                lambda_div=lambda_div,
+                tau_risk=tau_risk,
+                init_w=w_prev_eff,
+            )
+
+            has_target = bool(np.any(active_s & np.isfinite(y_arr[s])))
+            cov_j_joint: bool | None = None
+            cov_pb_joint: bool | None = None
+            if has_target:
+                cov_j_joint, cov_pb_joint, _ = evaluate_calibration_step_coverage(
+                    step,
+                    cov,
+                    mu_arr[s],
+                    y_arr[s],
+                    active_mask_t=active_s,
+                    weights_simplex=res.weights_simplex,
+                    eps_w=cfg.eps_w,
+                )
+
+            decisions.append(
+                _RebalanceDecision(
+                    step_idx=int(step.step_idx),
+                    weights_simplex=res.weights_simplex,
+                    leverage_c=res.leverage_c,
+                    radius=float(step.radius),
+                    alpha_t=float(step.alpha_t),
+                    expected_return=res.expected_return,
+                    ellipsoid_sigma=res.ellipsoid_sigma,
+                    worst_case_loss=res.worst_case_loss,
+                    solver_ms=res.solver_ms,
+                    covered_joint=cov_j_joint,
+                    covered_portfolio_bound=cov_pb_joint,
+                )
+            )
+            w_prev_simplex = res.weights_simplex
+            prev_reb_s = s
+        return r_joint, decisions
+
+    z_proj_scores = np.full(t_len, np.nan, dtype=np.float64)
+    z_proj_valid = np.zeros(t_len, dtype=bool)
+    r_proj_applied = np.full(t_len, np.nan, dtype=np.float64)
+    past_w_opt: list[np.ndarray | None] = [None] * t_len
+
+    alpha_proj_curr = float(np.clip(cfg.alpha, cfg.alpha_min, cfg.alpha_max))
+    w_warm_cur: np.ndarray | None = None
+    w_last_test_reb: np.ndarray | None = w_prev_simplex.copy() if w_prev_simplex is not None else None
+
+    for s in range(t_len):
+        # 1. Reveal matured 1D projected score strictly at lag = s - h_lag (lag + h_lag == s, zero lookahead).
+        lag = s - h_lag
+        if lag >= 0:
+            w_lag = past_w_opt[lag]
+            obs_lag = vm_arr[lag] & np.isfinite(y_arr[lag]) & np.isfinite(mu_arr[lag])
+            if w_lag is not None and bool(np.any(obs_lag)) and float(np.sum(w_lag[obs_lag])) > 1e-8:
+                w_eval = np.where(obs_lag, w_lag, 0.0)
+                w_sum = float(np.sum(w_eval))
+                if not math.isclose(w_sum, 1.0, rel_tol=0.0, abs_tol=1e-9):
+                    w_eval = w_eval / w_sum
+                mu_clean_lag = np.where(obs_lag, mu_arr[lag], 0.0)
+                y_clean_lag = np.where(obs_lag, y_arr[lag], 0.0)
+                denom_lag = math.sqrt(covs_slice[lag].quad_form(w_eval) + float(cfg.eps_w))
+                z_lag = (float(np.dot(w_eval, mu_clean_lag)) - float(np.dot(w_eval, y_clean_lag))) / denom_lag
+                z_proj_scores[lag] = z_lag
+                z_proj_valid[lag] = True
+                if cfg.aci_gamma > 0.0 and math.isfinite(r_proj_applied[lag]):
+                    err_lag = 1.0 if z_lag > r_proj_applied[lag] else 0.0
+                    alpha_proj_curr = float(
+                        np.clip(
+                            alpha_proj_curr + cfg.aci_gamma * (cfg.alpha - err_lag),
+                            cfg.alpha_min,
+                            cfg.alpha_max,
+                        )
+                    )
+
+        # 2. Calibrate step-s 1D projected conformal quantile / superquantile over causal_calibration_indices.
+        step_s = steps_slice[s]
+        if cal_level == "Cal-5":
+            alpha_step = float(
+                np.clip(
+                    alpha_proj_curr * math.exp(-cfg.exo_aci_kappa * max(float(step_s.exo_shock_z), 0.0)),
+                    cfg.alpha_min,
+                    cfg.alpha_max,
+                )
+            )
+        else:
+            alpha_step = alpha_proj_curr
+
+        cal_idx = causal_calibration_indices(s, h_lag, cfg.cal_window, min_idx=0)
+        avail_idx = cal_idx[z_proj_valid[cal_idx]]
+        if avail_idx.size > 0:
+            pool_z = z_proj_scores[avail_idx]
+            if cal_level == "Cal-3":
+                r_raw = finite_sample_conformal_quantile(pool_z, alpha_step)
+            else:
+                r_raw = conformal_superquantile(pool_z, alpha_step)
+        else:
+            r_raw = float(stats.norm.ppf(1.0 - alpha_step))
+
+        r_proj_s = max(float(r_raw), 0.25)
+        r_proj_applied[s] = r_proj_s
+        step_applied = dataclasses.replace(
+            step_s,
+            radius=r_proj_s,
+            alpha_t=alpha_step,
+            n_cal_samples=int(avail_idx.size),
+        )
+
+        # 3. Solve step-s optimal simplex weight w_s^* and build Test rebalance decisions.
+        active_s = vm_arr[s] & np.isfinite(mu_arr[s])
+        if s < offset:
+            if not np.any(active_s):
+                past_w_opt[s] = None
+            else:
+                need_warm_solve = (
+                    w_warm_cur is None
+                    or (s % h_reb == 0)
+                    or not bool(np.all(active_s | (w_warm_cur == 0.0)))
+                )
+                if need_warm_solve:
+                    w_warm_prev = _project_prev_simplex_to_active(w_warm_cur, active_s)
+                    res_warm = solve_calibration_portfolio_step(
+                        step_applied,
+                        covs_slice[s],
+                        mu_arr[s],
+                        active_mask_t=active_s,
+                        cfg=cfg,
+                        w_prev=w_warm_prev,
+                        mode_override="socp",
+                        lambda_tc=lambda_tc,
+                        lambda_div=lambda_div,
+                        tau_risk=None,
+                        max_iter=min(cfg.solver_max_iter, 100),
+                        init_w=w_warm_prev,
+                    )
+                    w_warm_cur = res_warm.weights_simplex
+                past_w_opt[s] = w_warm_cur
+        else:
+            local_t = s - offset
+            if local_t % h_reb == 0:
+                if not np.any(active_s):
+                    decisions.append(
+                        _RebalanceDecision(
+                            step_idx=int(step_applied.step_idx),
+                            weights_simplex=np.zeros(n_assets, dtype=np.float64),
+                            leverage_c=0.0,
+                            radius=float(step_applied.radius),
+                            alpha_t=float(step_applied.alpha_t),
+                            expected_return=0.0,
+                            ellipsoid_sigma=0.0,
+                            worst_case_loss=0.0,
+                            solver_ms=0.0,
+                            covered_joint=None,
+                            covered_portfolio_bound=None,
+                        )
+                    )
+                    past_w_opt[s] = None
+                else:
+                    w_prev_eff = (
+                        _drifted_prev_simplex(w_prev_simplex, ret_arr, prev_reb_s, s, active_s)
+                        if (prev_reb_s is not None and ret_arr is not None)
+                        else _project_prev_simplex_to_active(w_prev_simplex, active_s)
+                    )
+                    res = solve_calibration_portfolio_step(
+                        step_applied,
+                        covs_slice[s],
+                        mu_arr[s],
+                        active_mask_t=active_s,
+                        cfg=cfg,
+                        w_prev=w_prev_eff,
+                        mode_override=mode_override,
+                        lambda_tc=lambda_tc,
+                        lambda_div=lambda_div,
+                        tau_risk=tau_risk,
+                        init_w=w_prev_eff,
+                    )
+
+                    has_target = bool(np.any(active_s & np.isfinite(y_arr[s])))
+                    cov_j: bool | None = None
+                    cov_pb: bool | None = None
+                    if has_target:
+                        cov_j, cov_pb, _ = evaluate_calibration_step_coverage(
+                            step_applied,
+                            covs_slice[s],
+                            mu_arr[s],
+                            y_arr[s],
+                            active_mask_t=active_s,
+                            weights_simplex=res.weights_simplex,
+                            eps_w=cfg.eps_w,
+                        )
+
+                    decisions.append(
+                        _RebalanceDecision(
+                            step_idx=int(step_applied.step_idx),
+                            weights_simplex=res.weights_simplex,
+                            leverage_c=res.leverage_c,
+                            radius=float(step_applied.radius),
+                            alpha_t=float(step_applied.alpha_t),
+                            expected_return=res.expected_return,
+                            ellipsoid_sigma=res.ellipsoid_sigma,
+                            worst_case_loss=res.worst_case_loss,
+                            solver_ms=res.solver_ms,
+                            covered_joint=cov_j,
+                            covered_portfolio_bound=cov_pb,
+                        )
+                    )
+                    w_prev_simplex = res.weights_simplex
+                    prev_reb_s = s
+                    w_last_test_reb = res.weights_simplex
+                    past_w_opt[s] = res.weights_simplex
+            else:
+                past_w_opt[s] = _project_prev_simplex_to_active(w_last_test_reb, active_s)
+
+    return r_proj_applied, decisions
+
+
 def _build_stage2_rebalance_decisions(
     *,
     steps_test: Sequence[ConformalSetStep],
@@ -695,9 +1041,62 @@ def _build_stage2_rebalance_decisions(
     lambda_div: float,
     tau_risk: float | None,
     initial_prev_simplex: np.ndarray | None = None,
+    steps_all: Sequence[ConformalSetStep] | None = None,
+    covs_all: Sequence[WoodburyFactorCovariance] | None = None,
+    horizon_lag: int | None = None,
+    warmup_start_idx: int = 0,
 ) -> list[_RebalanceDecision]:
     """Solve Stage 2 rebalance weights across ``Test`` at cadence ``rebalance_every``."""
     t_test = len(steps_test)
+    if t_test == 0:
+        return []
+    cal_level = steps_test[0].cal_level
+    resolved_mode: SOCPMode = (
+        mode_override
+        if mode_override is not None
+        else ("box_lp" if cal_level in ("Cal-1", "Cal-2") else "socp")
+    )
+    if cfg.radius_mode == "projected_1d" and resolved_mode == "socp" and cal_level in ("Cal-3", "Cal-4", "Cal-5"):
+        if steps_all is not None and covs_all is not None:
+            w_start = int(warmup_start_idx)
+            _, proj_decisions = calibrate_causal_projected_1d(
+                steps_all,
+                covs_all,
+                mu_bar_all[w_start:],
+                y_fun_all[w_start:],
+                valid_mask_slice=valid_mask_all[w_start:],
+                cfg=cfg,
+                eval_offset=int(test_start_idx) - w_start,
+                horizon_lag=horizon_lag,
+                rebalance_every=rebalance_every,
+                daily_ret_slice=daily_ret_all[w_start:],
+                mode_override=mode_override,
+                lambda_tc=lambda_tc,
+                lambda_div=lambda_div,
+                tau_risk=tau_risk,
+                initial_prev_simplex=initial_prev_simplex,
+            )
+            return proj_decisions
+        end_idx = int(test_start_idx) + t_test
+        _, proj_decisions = calibrate_causal_projected_1d(
+            steps_test,
+            covs_test,
+            mu_bar_all[test_start_idx:end_idx],
+            y_fun_all[test_start_idx:end_idx],
+            valid_mask_slice=valid_mask_all[test_start_idx:end_idx],
+            cfg=cfg,
+            eval_offset=0,
+            horizon_lag=horizon_lag,
+            rebalance_every=rebalance_every,
+            daily_ret_slice=daily_ret_all[test_start_idx:end_idx],
+            mode_override=mode_override,
+            lambda_tc=lambda_tc,
+            lambda_div=lambda_div,
+            tau_risk=tau_risk,
+            initial_prev_simplex=initial_prev_simplex,
+        )
+        return proj_decisions
+
     n_assets = mu_bar_all.shape[1]
     decisions: list[_RebalanceDecision] = []
     w_prev_simplex: np.ndarray | None = None
@@ -1246,6 +1645,7 @@ def run_stage2_ablation_backtest(
         resolved_port_levels.append("Port-5")
 
     traj_cal_cache: dict[CalibrationLevel, tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]]] = {}
+    traj_cal_all_cache: dict[CalibrationLevel, tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]]] = {}
     calibration_summary: dict[str, dict[str, float]] = {}
 
     needed_traj_cals: list[CalibrationLevel] = []
@@ -1263,18 +1663,33 @@ def run_stage2_ablation_backtest(
                 needed_traj_cals.append(typed_box)
 
     for cl in needed_traj_cals:
-        steps_cl, covs_cl = run_causal_calibration_ladder(
-            mu_traj,
-            sig_traj,
-            y_fun_traj,
-            valid_mask=valid_mask_all,
-            cal_level=cl,
-            cfg=cfg,
-            eval_start_idx=test_start_idx,
-            horizon_lag=h_len,
-            msg_vol=msg_vol_all,
-        )
-        traj_cal_cache[cl] = (steps_cl, covs_cl)
+        if cl in ("Cal-3", "Cal-4", "Cal-5"):
+            steps_all_cl, covs_all_cl = run_causal_calibration_ladder(
+                mu_traj,
+                sig_traj,
+                y_fun_traj,
+                valid_mask=valid_mask_all,
+                cal_level=cl,
+                cfg=cfg,
+                eval_start_idx=0,
+                horizon_lag=h_len,
+                msg_vol=msg_vol_all,
+            )
+            traj_cal_all_cache[cl] = (steps_all_cl, covs_all_cl)
+            traj_cal_cache[cl] = (steps_all_cl[test_start_idx:], covs_all_cl[test_start_idx:])
+        else:
+            steps_cl, covs_cl = run_causal_calibration_ladder(
+                mu_traj,
+                sig_traj,
+                y_fun_traj,
+                valid_mask=valid_mask_all,
+                cal_level=cl,
+                cfg=cfg,
+                eval_start_idx=test_start_idx,
+                horizon_lag=h_len,
+                msg_vol=msg_vol_all,
+            )
+            traj_cal_cache[cl] = (steps_cl, covs_cl)
 
     calibration_accum: dict[str, dict[str, Any]] = {}
     for cl in cal_levels:
@@ -1389,20 +1804,20 @@ def run_stage2_ablation_backtest(
 
         elif pl == "Port-1":
             cfg_static = dataclasses.replace(cfg, aci_gamma=0.0)
-            s_p1, c_p1 = run_causal_calibration_ladder(
+            s_p1_all, c_p1_all = run_causal_calibration_ladder(
                 mu_single,
                 sig_single,
                 y_fun_single,
                 valid_mask=valid_mask_all,
                 cal_level="Cal-3",
                 cfg=cfg_static,
-                eval_start_idx=test_start_idx,
+                eval_start_idx=0,
                 horizon_lag=eff_h_single,
                 msg_vol=msg_vol_all,
             )
             decs = _build_stage2_rebalance_decisions(
-                steps_test=s_p1,
-                covs_test=c_p1,
+                steps_test=s_p1_all[test_start_idx:],
+                covs_test=c_p1_all[test_start_idx:],
                 mu_bar_all=mu_single,
                 y_fun_all=y_fun_single,
                 valid_mask_all=valid_mask_all,
@@ -1415,6 +1830,9 @@ def run_stage2_ablation_backtest(
                 lambda_div=0.0,
                 tau_risk=None,
                 initial_prev_simplex=init_prev_pl,
+                steps_all=s_p1_all,
+                covs_all=c_p1_all,
+                horizon_lag=eff_h_single,
             )
             strategy_specs.append(("Port-1", "Cal-3", decs))
 
@@ -1427,16 +1845,16 @@ def run_stage2_ablation_backtest(
                     valid_mask=valid_mask_all,
                     cal_level="Cal-4",
                     cfg=cfg,
-                    eval_start_idx=test_start_idx,
+                    eval_start_idx=0,
                     horizon_lag=eff_h_single,
                     msg_vol=msg_vol_all,
                 )
-            s_c4, c_c4 = single_cal4_cache
+            s_c4_all, c_c4_all = single_cal4_cache
             lam_tc = cfg.lambda_tc if pl == "Port-3" else 0.0
             lam_div = cfg.lambda_div if pl == "Port-3" else 0.0
             decs = _build_stage2_rebalance_decisions(
-                steps_test=s_c4,
-                covs_test=c_c4,
+                steps_test=s_c4_all[test_start_idx:],
+                covs_test=c_c4_all[test_start_idx:],
                 mu_bar_all=mu_single,
                 y_fun_all=y_fun_single,
                 valid_mask_all=valid_mask_all,
@@ -1449,11 +1867,16 @@ def run_stage2_ablation_backtest(
                 lambda_div=lam_div,
                 tau_risk=None,
                 initial_prev_simplex=init_prev_pl,
+                steps_all=s_c4_all,
+                covs_all=c_c4_all,
+                horizon_lag=eff_h_single,
             )
             strategy_specs.append((pl, "Cal-4", decs))
 
         elif pl == "Port-4":
             s_c5, c_c5 = traj_cal_cache["Cal-5"]
+            s_c5_all, c_c5_all = traj_cal_all_cache["Cal-5"]
+            eff_tau_risk = _resolve_effective_tau_risk(cfg)
             decs = _build_stage2_rebalance_decisions(
                 steps_test=s_c5,
                 covs_test=c_c5,
@@ -1467,8 +1890,11 @@ def run_stage2_ablation_backtest(
                 mode_override="socp",
                 lambda_tc=cfg.lambda_tc,
                 lambda_div=cfg.lambda_div,
-                tau_risk=cfg.tau_risk,
+                tau_risk=eff_tau_risk,
                 initial_prev_simplex=init_prev_pl,
+                steps_all=s_c5_all,
+                covs_all=c_c5_all,
+                horizon_lag=h_len,
             )
             strategy_specs.append(("Port-4", "Cal-5", decs))
 
@@ -1694,7 +2120,26 @@ def _run_port5_val2_lora_pipeline(
 
     b_std_steps = [lora_covs[t].b_std for t in step_indices]
     psi_std_steps = [lora_covs[t].psi_std for t in step_indices]
-    r_fixed_steps = [float(lora_steps[t].radius) for t in step_indices]
+    if cfg.radius_mode == "projected_1d":
+        r_proj_lora, _ = calibrate_causal_projected_1d(
+            lora_steps,
+            lora_covs,
+            mu_traj[lora_idx],
+            y_fun_traj[lora_idx],
+            valid_mask_slice=vm_lora,
+            cfg=cfg,
+            eval_offset=0,
+            horizon_lag=h_len,
+            rebalance_every=h_reb,
+            daily_ret_slice=None,
+            mode_override="socp",
+            lambda_tc=cfg.lambda_tc,
+            lambda_div=cfg.lambda_div,
+            tau_risk=None,
+        )
+        r_fixed_steps = [float(r_proj_lora[t]) for t in step_indices]
+    else:
+        r_fixed_steps = [float(lora_steps[t].radius) for t in step_indices]
 
     # 2. Fit detached-radius LoRA strictly on Val-2_lora (adapt_mu enabled only in shrunk_mu mode).
     adapt_mu = bool(cfg.mean_mode == "shrunk_mu")
@@ -1718,6 +2163,7 @@ def _run_port5_val2_lora_pipeline(
         eps_tc=cfg.eps_tc,
         lambda_tc=cfg.lambda_tc,
         lambda_div=cfg.lambda_div,
+        w_max=cfg.w_max,
         seed=cfg.seed,
     )
     adapter.eval()
@@ -1736,22 +2182,26 @@ def _run_port5_val2_lora_pipeline(
     sig_post[warmup_start:] = np.maximum(sig_adapted_tail, cfg.sigma_floor)
 
     msg_tail = msg_vol_all[warmup_start:] if msg_vol_all is not None else None
-    steps_p5_raw, covs_p5 = run_causal_calibration_ladder(
+    steps_p5_all_raw, covs_p5_all = run_causal_calibration_ladder(
         mu_post[warmup_start:],
         sig_post[warmup_start:],
         y_fun_traj[warmup_start:],
         valid_mask=valid_mask_all[warmup_start:],
         cal_level="Cal-5",
         cfg=cfg,
-        eval_start_idx=t_val2 - warmup_start,
+        eval_start_idx=0,
         horizon_lag=h_len,
         msg_vol=msg_tail,
     )
     # Shift step_idx from tail-relative indices back to global [Val-2, Test] indices.
-    steps_p5 = [
+    steps_p5_all = [
         dataclasses.replace(s, step_idx=int(s.step_idx) + warmup_start)
-        for s in steps_p5_raw
+        for s in steps_p5_all_raw
     ]
+    eval_offset_p5 = t_val2 - warmup_start
+    steps_p5 = steps_p5_all[eval_offset_p5:]
+    covs_p5 = covs_p5_all[eval_offset_p5:]
+    eff_tau_risk = _resolve_effective_tau_risk(cfg)
 
     decs_p5 = _build_stage2_rebalance_decisions(
         steps_test=steps_p5,
@@ -1766,8 +2216,12 @@ def _run_port5_val2_lora_pipeline(
         mode_override="socp",
         lambda_tc=cfg.lambda_tc,
         lambda_div=cfg.lambda_div,
-        tau_risk=cfg.tau_risk,
+        tau_risk=eff_tau_risk,
         initial_prev_simplex=initial_prev_simplex,
+        steps_all=steps_p5_all,
+        covs_all=covs_p5_all,
+        horizon_lag=h_len,
+        warmup_start_idx=warmup_start,
     )
 
     summary_out: dict[str, Any] = {
@@ -1957,6 +2411,7 @@ def stitch_multifold_backtest_summaries(
 
 __all__ = [
     "build_causal_forecast_h_repr",
+    "calibrate_causal_projected_1d",
     "extract_daily_simple_returns",
     "ledoit_wolf_sharpe_bootstrap_pvalue",
     "run_stage2_ablation_backtest",
