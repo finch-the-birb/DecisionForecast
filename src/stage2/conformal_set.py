@@ -250,6 +250,7 @@ def run_causal_calibration_ladder(
     realized_scores = np.full(t_len, np.nan, dtype=np.float64)
     score_valid = np.zeros(t_len, dtype=bool)
     is_factor_cov = np.zeros(t_len, dtype=bool)
+    cov_sample_count = np.zeros(t_len, dtype=np.int64)
     applied_radius = np.full(t_len, np.nan, dtype=np.float64)
     past_covs: list[WoodburyFactorCovariance] = []
 
@@ -298,12 +299,14 @@ def run_causal_calibration_ladder(
             psi_floor=cfg.psi_floor,
             sigma_floor=cfg.sigma_floor,
             cov_shrinkage=cfg.cov_shrinkage,
+            adaptive_cov_shrinkage=cfg.adaptive_cov_shrinkage,
         )
-        if cal_idx.size >= min_req and np.any(active_t):
+        if cal_idx.size > 0 and np.any(active_t):
             v_act = v_win[:, active_t]
             m_eff_t = int(np.sum(np.any(v_act, axis=1)))
             has_two_t = bool(np.any(np.sum(v_act, axis=0) >= 2))
-            is_factor_cov[t] = bool(m_eff_t >= min_req and has_two_t)
+            cov_sample_count[t] = m_eff_t
+            is_factor_cov[t] = bool(cal_idx.size >= min_req and m_eff_t >= min_req and has_two_t)
         past_covs.append(cov_t)
 
         # 3. Calibrate step-t uncertainty set on out-of-sample scores {S_i}.
@@ -336,7 +339,11 @@ def run_causal_calibration_ladder(
                 n_cal = 0
         else:
             avail_idx = cal_idx[score_valid[cal_idx]]
-            if is_factor_cov[t]:
+            burnin_req = max(int(cfg.min_score_burnin), min_req)
+            mature_idx = avail_idx[is_factor_cov[avail_idx] & (cov_sample_count[avail_idx] >= burnin_req)]
+            if mature_idx.size >= min_req:
+                pool_idx = mature_idx
+            elif is_factor_cov[t]:
                 factor_idx = avail_idx[is_factor_cov[avail_idx]]
                 pool_idx = factor_idx if factor_idx.size >= min_req else avail_idx
             else:

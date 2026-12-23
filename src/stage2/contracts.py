@@ -36,6 +36,7 @@ ClassicalBaselineName = Literal[
     "hist_min_cvar",
 ]
 MeanMode = Literal["risk_only", "shrunk_mu"]
+RadiusMode = Literal["projected_1d", "joint"]
 RiskScaleSource = Literal["quantile_spread", "sigma_h", "sigma_panel"]
 
 CALIBRATION_LEVELS: tuple[CalibrationLevel, ...] = (
@@ -61,6 +62,7 @@ CLASSICAL_BASELINES: tuple[ClassicalBaselineName, ...] = (
     "hist_min_cvar",
 )
 MEAN_MODES: tuple[MeanMode, ...] = ("risk_only", "shrunk_mu")
+RADIUS_MODES: tuple[RadiusMode, ...] = ("projected_1d", "joint")
 RISK_SCALE_SOURCES: tuple[RiskScaleSource, ...] = ("quantile_spread", "sigma_h", "sigma_panel")
 _VALID_UNIFIED_CAL_SCALES: frozenset[str] = frozenset({"ewma_shared", "model_native"})
 _VALID_SOLVER_BACKENDS: frozenset[str] = frozenset({"auto", "native", "cvxpy"})
@@ -74,6 +76,7 @@ class Stage2Config:
     embargo_bars: int = 14
     cal_window: int = 250
     min_cov_samples: int = 30
+    min_score_burnin: int = 60
     alpha: float = 0.10
     alpha_min: float = 1e-3
     alpha_max: float = 0.50
@@ -97,12 +100,16 @@ class Stage2Config:
     psi_floor: float = 1e-4
     sigma_floor: float = 1e-4
     cov_shrinkage: float = 0.05
+    adaptive_cov_shrinkage: bool = True
     eps_w: float = 1e-8
     eps_tc: float = 1e-4
     lambda_tc: float = 5e-4
     lambda_div: float = 1e-2
+    w_max: float = 0.05
     markowitz_risk_aversion: float = 5.0
     tau_risk: float = 0.035
+    radius_mode: RadiusMode = "projected_1d"
+    projected_tau_risk: float = 0.035
     c_min: float = 0.0
     risk_free_annual: float = 0.0
     solver_backend: str = "auto"
@@ -132,6 +139,8 @@ class Stage2Config:
             raise ValueError(
                 f"cal_window and min_cov_samples must be >= 2, got ({self.cal_window}, {self.min_cov_samples})"
             )
+        if self.min_score_burnin < 1:
+            raise ValueError(f"min_score_burnin must be >= 1, got {self.min_score_burnin}")
         if not (0.0 < self.alpha < 1.0):
             raise ValueError(f"alpha must lie in (0, 1), got {self.alpha}")
         if not (0.0 < self.alpha_min <= self.alpha_max < 1.0):
@@ -179,10 +188,16 @@ class Stage2Config:
             raise ValueError(f"eps_w and eps_tc must be > 0, got ({self.eps_w}, {self.eps_tc})")
         if self.lambda_tc < 0.0 or self.lambda_div < 0.0:
             raise ValueError(f"lambda_tc and lambda_div must be >= 0, got ({self.lambda_tc}, {self.lambda_div})")
+        if not math.isfinite(self.w_max) or not (0.0 < self.w_max <= 1.0):
+            raise ValueError(f"w_max must be finite and lie in (0, 1], got {self.w_max}")
         if self.markowitz_risk_aversion <= 0.0:
             raise ValueError(f"markowitz_risk_aversion must be > 0, got {self.markowitz_risk_aversion}")
         if self.tau_risk <= 0.0 or not (0.0 <= self.c_min <= 1.0):
             raise ValueError(f"Require tau_risk > 0 and c_min in [0, 1], got ({self.tau_risk}, {self.c_min})")
+        if self.radius_mode not in RADIUS_MODES:
+            raise ValueError(f"radius_mode must be one of {RADIUS_MODES}, got {self.radius_mode!r}")
+        if not math.isfinite(self.projected_tau_risk) or self.projected_tau_risk <= 0.0:
+            raise ValueError(f"projected_tau_risk must be finite and > 0, got {self.projected_tau_risk}")
         if not math.isfinite(self.risk_free_annual):
             raise ValueError(f"risk_free_annual must be finite, got {self.risk_free_annual}")
         if self.solver_backend not in _VALID_SOLVER_BACKENDS:
@@ -236,6 +251,7 @@ class Stage2Config:
             "embargo_bars",
             "cal_window",
             "min_cov_samples",
+            "min_score_burnin",
             "horizon",
             "rebalance_every",
             "n_factors",
@@ -246,12 +262,13 @@ class Stage2Config:
             "lora_rank",
             "lora_epochs",
         }
-        bool_fields = {"hln_adjust", "enable_port5_lora"}
+        bool_fields = {"hln_adjust", "adaptive_cov_shrinkage", "enable_port5_lora"}
         str_fields = {
             "unified_cal_scale",
             "tail_mode",
             "hac_mode",
             "mean_mode",
+            "radius_mode",
             "risk_scale_source",
             "solver_backend",
         }
@@ -277,6 +294,10 @@ class Stage2Config:
                     if val not in MEAN_MODES:
                         raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {val!r}")
                     kwargs[key] = cast(MeanMode, val)
+                elif key == "radius_mode":
+                    if val not in RADIUS_MODES:
+                        raise ValueError(f"radius_mode must be one of {RADIUS_MODES}, got {val!r}")
+                    kwargs[key] = cast(RadiusMode, val)
                 elif key == "risk_scale_source":
                     if val not in RISK_SCALE_SOURCES:
                         raise ValueError(
@@ -378,6 +399,7 @@ __all__ = [
     "CLASSICAL_BASELINES",
     "MEAN_MODES",
     "PORTFOLIO_LEVELS",
+    "RADIUS_MODES",
     "RISK_SCALE_SOURCES",
     "STAGE2_DEFAULT_QUANTILES",
     "CalibrationLevel",
@@ -385,6 +407,7 @@ __all__ = [
     "MeanMode",
     "PortfolioLevel",
     "PortfolioStepOutput",
+    "RadiusMode",
     "RiskScaleSource",
     "Stage2BacktestSummary",
     "Stage2Config",

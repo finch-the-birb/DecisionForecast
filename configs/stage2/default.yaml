@@ -3,6 +3,7 @@ purge_bars: 9
 embargo_bars: 14
 cal_window: 250
 min_cov_samples: 30
+min_score_burnin: 60
 alpha: 0.10
 alpha_min: 0.001
 alpha_max: 0.50
@@ -26,12 +27,16 @@ n_factors: 10
 psi_floor: 0.0001
 sigma_floor: 0.0001
 cov_shrinkage: 0.05
+adaptive_cov_shrinkage: true
 eps_w: 1.0e-08
 eps_tc: 0.0001
 lambda_tc: 0.0005
 lambda_div: 0.01
+w_max: 0.05
 markowitz_risk_aversion: 5.0
 tau_risk: 0.035
+radius_mode: projected_1d
+projected_tau_risk: 0.035
 c_min: 0.0
 risk_free_annual: 0.0
 solver_backend: auto

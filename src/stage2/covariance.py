@@ -526,6 +526,7 @@ def fit_causal_woodbury_covariance(
     psi_floor: float = 1e-4,
     sigma_floor: float = 1e-4,
     cov_shrinkage: float = 0.05,
+    adaptive_cov_shrinkage: bool = False,
 ) -> WoodburyFactorCovariance:
     """Fit causal low-rank + diagonal standardized residual covariance via thin SVD in ``O(M^2 N)``."""
     k_target = int(n_factors)
@@ -600,7 +601,12 @@ def fit_causal_woodbury_covariance(
         signs = np.where(vt_k[np.arange(k_eff), max_col] < 0.0, -1.0, 1.0)
         vt_k *= signs[:, None]
 
-        shrink_scale = math.sqrt(1.0 - shrink)
+        if adaptive_cov_shrinkage:
+            n_act = int(act_idx.size)
+            delta_eff = max(shrink, min(0.65, float(n_act) / float(n_act + 2 * m_eff)))
+        else:
+            delta_eff = shrink
+        shrink_scale = math.sqrt(1.0 - delta_eff)
         b_act = shrink_scale * (vt_k.T * s_vals[:k_eff][None, :])  # [N_act, k_eff]
         b_act[~has_two, :] = 0.0
         b_full[act_idx, :k_eff] = b_act
