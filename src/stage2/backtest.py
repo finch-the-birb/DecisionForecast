@@ -850,19 +850,34 @@ def calibrate_causal_projected_1d(
 
     z_proj_scores = np.full(t_len, np.nan, dtype=np.float64)
     z_proj_valid = np.zeros(t_len, dtype=bool)
+    obs_valid_buf = np.zeros((t_len, n_assets), dtype=bool)
+    is_factor_cov = np.zeros(t_len, dtype=bool)
+    cov_sample_count = np.zeros(t_len, dtype=np.int64)
     r_proj_applied = np.full(t_len, np.nan, dtype=np.float64)
     past_w_opt: list[np.ndarray | None] = [None] * t_len
 
-    alpha_proj_curr = float(np.clip(cfg.alpha, cfg.alpha_min, cfg.alpha_max))
+    min_req = max(2, int(cfg.min_cov_samples))
+    burnin_req = max(int(cfg.min_score_burnin), min_req)
+    alpha_init = float(np.clip(cfg.alpha, cfg.alpha_min, cfg.alpha_max))
+    alpha_proj_curr = alpha_init
+    entered_factor_regime = False
     w_warm_cur: np.ndarray | None = None
     w_last_test_reb: np.ndarray | None = w_prev_simplex.copy() if w_prev_simplex is not None else None
 
     for s in range(t_len):
+        active_s = vm_arr[s] & np.isfinite(mu_arr[s])
+        is_fac_s = bool(covs_slice[s].n_factors > 0 and np.any(covs_slice[s].b_std != 0.0))
+        is_factor_cov[s] = is_fac_s
+        if is_fac_s and not entered_factor_regime:
+            entered_factor_regime = True
+            alpha_proj_curr = alpha_init
+
         # 1. Reveal matured 1D projected score strictly at lag = s - h_lag (lag + h_lag == s, zero lookahead).
         lag = s - h_lag
         if lag >= 0:
             w_lag = past_w_opt[lag]
             obs_lag = vm_arr[lag] & np.isfinite(y_arr[lag]) & np.isfinite(mu_arr[lag])
+            obs_valid_buf[lag] = obs_lag
             if w_lag is not None and bool(np.any(obs_lag)) and float(np.sum(w_lag[obs_lag])) > 1e-8:
                 w_eval = np.where(obs_lag, w_lag, 0.0)
                 w_sum = float(np.sum(w_eval))
@@ -874,7 +889,11 @@ def calibrate_causal_projected_1d(
                 z_lag = (float(np.dot(w_eval, mu_clean_lag)) - float(np.dot(w_eval, y_clean_lag))) / denom_lag
                 z_proj_scores[lag] = z_lag
                 z_proj_valid[lag] = True
-                if cfg.aci_gamma > 0.0 and math.isfinite(r_proj_applied[lag]):
+                if (
+                    cfg.aci_gamma > 0.0
+                    and math.isfinite(r_proj_applied[lag])
+                    and (bool(is_factor_cov[lag]) or not is_fac_s)
+                ):
                     err_lag = 1.0 if z_lag > r_proj_applied[lag] else 0.0
                     alpha_proj_curr = float(
                         np.clip(
@@ -898,15 +917,30 @@ def calibrate_causal_projected_1d(
             alpha_step = alpha_proj_curr
 
         cal_idx = causal_calibration_indices(s, h_lag, cfg.cal_window, min_idx=0)
+        if cal_idx.size > 0 and bool(np.any(active_s)):
+            v_act_s = obs_valid_buf[cal_idx][:, active_s]
+            cov_sample_count[s] = int(np.sum(np.any(v_act_s, axis=1)))
+
         avail_idx = cal_idx[z_proj_valid[cal_idx]]
-        if avail_idx.size > 0:
-            pool_z = z_proj_scores[avail_idx]
+        if is_fac_s:
+            fac_idx = avail_idx[is_factor_cov[avail_idx]]
+            mature_idx = fac_idx[cov_sample_count[fac_idx] >= burnin_req]
+            pool_idx = mature_idx if mature_idx.size >= min_req else fac_idx
+        else:
+            pool_idx = avail_idx
+
+        if pool_idx.size > 0:
+            pool_z = z_proj_scores[pool_idx]
             if cal_level == "Cal-3":
                 r_raw = finite_sample_conformal_quantile(pool_z, alpha_step)
             else:
                 r_raw = conformal_superquantile(pool_z, alpha_step)
         else:
-            r_raw = float(stats.norm.ppf(1.0 - alpha_step))
+            z_q = float(stats.norm.ppf(1.0 - alpha_step))
+            if cal_level == "Cal-3":
+                r_raw = z_q
+            else:
+                r_raw = float(stats.norm.pdf(z_q) / max(alpha_step, 1e-6))
 
         r_proj_s = max(float(r_raw), 0.25)
         r_proj_applied[s] = r_proj_s
@@ -914,11 +948,10 @@ def calibrate_causal_projected_1d(
             step_s,
             radius=r_proj_s,
             alpha_t=alpha_step,
-            n_cal_samples=int(avail_idx.size),
+            n_cal_samples=int(pool_idx.size),
         )
 
         # 3. Solve step-s optimal simplex weight w_s^* and build Test rebalance decisions.
-        active_s = vm_arr[s] & np.isfinite(mu_arr[s])
         if s < offset:
             if not np.any(active_s):
                 past_w_opt[s] = None
