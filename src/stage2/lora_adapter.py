@@ -200,6 +200,7 @@ def fit_val2_detached_lora(
     eps_tc: float = 1e-4,
     lambda_tc: float = 5e-4,
     lambda_div: float = 1e-2,
+    w_max: float = 1.0,
     seed: int = 42,
 ) -> tuple[DetachedRadiusLoRAAdapter, LoRAFitSummary]:
     """Fit ``DetachedRadiusLoRAAdapter`` strictly on ``Val-2_lora`` with detached conformal radii ``r_fixed``."""
@@ -229,6 +230,8 @@ def fit_val2_detached_lora(
         raise ValueError(f"epochs must be >= 0, got {epochs}")
     if lr <= 0.0:
         raise ValueError(f"lr must be > 0, got {lr}")
+    if not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
+        raise ValueError(f"w_max must lie in (0, 1], got {w_max}")
 
     if valid_mask_lora is None:
         mask_all = torch.ones((t_lora, n_assets), dtype=torch.bool)
@@ -328,6 +331,7 @@ def fit_val2_detached_lora(
                 eps_tc=eps_tc,
                 lambda_tc=lambda_tc,
                 lambda_div=lambda_div,
+                w_max=float(w_max),
             )  # [N]
 
             # Pure decision-focused outer loss [Yeh_2025_E2E_Conformal_Calibration.pdf | p. 7 | Sec. 3.3]:
