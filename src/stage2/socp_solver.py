@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -58,6 +59,79 @@ def project_simplex(v: np.ndarray) -> np.ndarray:
     rho = int(np.nonzero(u - cssv / ind > 0.0)[0][-1])
     theta = float(cssv[rho]) / float(rho + 1)
     return np.maximum(arr - theta, 0.0)
+
+
+def project_capped_simplex(v: np.ndarray, w_max: float) -> np.ndarray:
+    """Project a 1D vector ``v [n]`` onto the capped simplex ``{0 <= w <= eff_w_max, sum(w) == 1}`` in ``O(n log n)``."""
+    arr = np.asarray(v, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(f"project_capped_simplex expects a non-empty 1D array, got shape={arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("project_capped_simplex received non-finite entries")
+    if not (math.isfinite(w_max) and float(w_max) > 0.0):
+        raise ValueError(f"project_capped_simplex requires finite w_max > 0, got {w_max}")
+    if float(w_max) >= 1.0:
+        return project_simplex(arr)
+    n = arr.size
+    if n == 1:
+        return np.ones(1, dtype=np.float64)
+    u = max(min(float(w_max), 1.0), 1.0 / float(n))
+    if u * float(n) <= 1.0 + 1e-15:
+        return np.full(n, 1.0 / float(n), dtype=np.float64)
+
+    bps = np.sort(np.concatenate([arr - u, arr]))
+    lo = 0
+    hi = bps.size - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        s_mid = float(np.sum(np.clip(arr - bps[mid], 0.0, u)))
+        if s_mid >= 1.0:
+            lo = mid
+        else:
+            hi = mid
+
+    lo_val = float(bps[lo])
+    hi_val = float(bps[hi])
+    if hi_val - lo_val <= 1e-16:
+        theta = lo_val
+    else:
+        t_mid = 0.5 * (lo_val + hi_val)
+        upper = (arr - t_mid) >= u
+        free = ((arr - t_mid) > 0.0) & (~upper)
+        if np.any(free):
+            theta = (float(np.sum(upper)) * u + float(np.sum(arr[free])) - 1.0) / float(np.sum(free))
+            theta = min(max(theta, lo_val), hi_val)
+        else:
+            theta = t_mid
+
+    if abs(float(np.sum(np.clip(arr - theta, 0.0, u))) - 1.0) > 1e-13:
+        s_lo = float(np.sum(np.clip(arr - lo_val, 0.0, u)))
+        s_hi = float(np.sum(np.clip(arr - hi_val, 0.0, u)))
+        b_lo = lo_val if s_lo >= 1.0 else float(bps[0])
+        b_hi = hi_val if s_hi <= 1.0 else float(bps[-1])
+        for _ in range(60):
+            b_mid = 0.5 * (b_lo + b_hi)
+            if float(np.sum(np.clip(arr - b_mid, 0.0, u))) >= 1.0:
+                b_lo = b_mid
+            else:
+                b_hi = b_mid
+        theta = 0.5 * (b_lo + b_hi)
+
+    return np.ascontiguousarray(np.clip(arr - theta, 0.0, u), dtype=np.float64)
+
+
+def _capped_simplex_fw_gap(w: np.ndarray, g: np.ndarray, u: float) -> float:
+    """Compute exact Frank-Wolfe duality gap ``max_{0 <= v <= u, sum(v)=1} <g, w - v>`` in ``O(n)``."""
+    if u >= 1.0 - 1e-15:
+        min_dot = float(np.min(g))
+    else:
+        k_full = min(w.size, math.floor(1.0 / u))
+        rem = max(0.0, 1.0 - float(k_full) * u)
+        part = np.partition(g, k_full) if k_full < g.size else g
+        min_dot = u * float(np.sum(part[:k_full])) + (
+            rem * float(part[k_full]) if (k_full < g.size and rem > 0.0) else 0.0
+        )
+    return max(0.0, float(np.dot(w, g)) - min_dot)
 
 
 def compute_leverage_dial(
@@ -108,35 +182,11 @@ def _solve_active_native(
     tol: float,
     max_iter: int,
     init_w: np.ndarray | None,
+    w_max: float = 1.0,
 ) -> tuple[np.ndarray, float, float, int]:
-    """Solve active-subset convex objective on ``Delta_n`` via adaptive-restart FISTA + Woodbury active-set Newton."""
+    """Solve active-subset convex objective on capped simplex via adaptive-restart FISTA + Woodbury active-set Newton."""
     n, k_fac = factor_f.shape
-    if n == 1:
-        w1 = np.ones(1, dtype=np.float64)
-        val1, _, _, _ = _eval_active_obj_grad(
-            w1,
-            lin_reward=lin_reward,
-            factor_f=factor_f,
-            diag_d=diag_d,
-            radius=radius,
-            w_prev=w_prev,
-            eps_w=eps_w,
-            eps_tc=eps_tc,
-            lambda_tc=lambda_tc,
-            eff_lambda_div=eff_lambda_div,
-            mode=mode,
-            markowitz_risk_aversion=markowitz_risk_aversion,
-        )
-        return w1, val1, 0.0, 0
-
-    if init_w is None:
-        w = np.full(n, 1.0 / float(n), dtype=np.float64)
-    else:
-        w = project_simplex(init_w)
-
-    use_tc = w_prev is not None and lambda_tc > 0.0
-    eye_k = np.eye(k_fac, dtype=np.float64)
-    target_tol = min(max(float(tol), 1e-15), 1e-12)
+    eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(n))
 
     def eval_fg(x: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, float]:
         return _eval_active_obj_grad(
@@ -153,6 +203,20 @@ def _solve_active_native(
             mode=mode,
             markowitz_risk_aversion=markowitz_risk_aversion,
         )
+
+    if n == 1 or eff_w_max * float(n) <= 1.0 + 1e-15:
+        w_unif = np.full(n, 1.0 / float(n), dtype=np.float64)
+        val_unif, _, _, _ = eval_fg(w_unif)
+        return w_unif, val_unif, 0.0, 0
+
+    if init_w is None:
+        w = np.full(n, 1.0 / float(n), dtype=np.float64)
+    else:
+        w = project_capped_simplex(init_w, eff_w_max)
+
+    use_tc = w_prev is not None and lambda_tc > 0.0
+    eye_k = np.eye(k_fac, dtype=np.float64)
+    target_tol = min(max(float(tol), 1e-15), 1e-12)
 
     def woodbury_newton_dir(
         x: np.ndarray,
@@ -228,13 +292,17 @@ def _solve_active_native(
 
     for _ in range(fista_budget):
         fy, gy, _, _ = eval_fg(y)
-        if float(np.dot(y, gy) - np.min(gy)) <= target_tol and np.all(y >= -1e-14):
-            w = project_simplex(y)
+        if (
+            _capped_simplex_fw_gap(y, gy, eff_w_max) <= target_tol
+            and np.all(y >= -1e-14)
+            and np.all(y <= eff_w_max + 1e-14)
+        ):
+            w = project_capped_simplex(y, eff_w_max)
             break
         n_iter += 1
         w_cand = w
         for _ in range(25):
-            w_cand = project_simplex(y - gy / lip)
+            w_cand = project_capped_simplex(y - gy / lip, eff_w_max)
             diff = w_cand - y
             fc, _, _, _ = eval_fg(w_cand)
             if fc <= fy + float(np.dot(gy, diff)) + 0.5 * lip * float(np.dot(diff, diff)) + 1e-15:
@@ -253,27 +321,54 @@ def _solve_active_native(
     enter_slack = 0.1 * max(target_tol, 1e-14)
     for _ in range(newton_budget):
         fw, gw, ftx, sig_eps = eval_fg(w)
-        dual_nu = float(np.dot(w, gw))
-        gap = max(0.0, dual_nu - float(np.min(gw)))
+        gap = _capped_simplex_fw_gap(w, gw, eff_w_max)
         if gap <= target_tol:
             return w, fw, gap, n_iter
         n_iter += 1
 
-        pos = w > 1e-13
-        free = np.flatnonzero(pos | (gw < dual_nu - enter_slack))
+        at_lower = w <= 1e-13
+        at_upper = (w >= eff_w_max - 1e-13) & (~at_lower)
+        interior = (~at_lower) & (~at_upper)
+        if np.any(interior):
+            weights_int = w[interior] * (eff_w_max - w[interior])
+            sum_w_int = float(np.sum(weights_int))
+            dual_nu = (
+                float(np.average(gw[interior], weights=weights_int))
+                if sum_w_int > 0.0
+                else float(np.mean(gw[interior]))
+            )
+        else:
+            hi_u = float(np.max(gw[at_upper])) if np.any(at_upper) else float(np.min(gw))
+            lo_l = float(np.min(gw[at_lower])) if np.any(at_lower) else float(np.max(gw))
+            dual_nu = 0.5 * (hi_u + lo_l)
+
+        frozen_lower = at_lower & (gw >= dual_nu - enter_slack)
+        frozen_upper = at_upper & (gw <= dual_nu + enter_slack)
+        free = np.flatnonzero(~(frozen_lower | frozen_upper))
         accepted = False
         if free.size >= 2:
             d_free = woodbury_newton_dir(w, gw, ftx, sig_eps, free)
-            zero_in_free = ~pos[free]
-            if np.any(zero_in_free & (d_free <= 0.0)):
-                free = free[pos[free] | (d_free > 0.0)]
+            bad_zero = at_lower[free] & (d_free <= 0.0)
+            bad_upper = at_upper[free] & (d_free >= 0.0)
+            if np.any(bad_zero | bad_upper):
+                frozen_lower[free[bad_zero]] = True
+                frozen_upper[free[bad_upper]] = True
+                free = free[~(bad_zero | bad_upper)]
                 if free.size >= 2:
                     d_free = woodbury_newton_dir(w, gw, ftx, sig_eps, free)
-            if free.size >= 2:
+            fixed_upper_idx = np.flatnonzero(frozen_upper)
+            rem_mass = 1.0 - float(fixed_upper_idx.size) * eff_w_max
+            if free.size >= 2 and 1e-14 < rem_mass < float(free.size) * eff_w_max - 1e-14:
                 alpha = 1.0
+                cap_ratio = eff_w_max / rem_mass
                 for _ in range(25):
-                    w_sub = project_simplex(w[free] + alpha * d_free)
+                    trial_sub = w[free] + alpha * d_free
+                    w_sub = np.minimum(
+                        rem_mass * project_capped_simplex(trial_sub / rem_mass, cap_ratio),
+                        eff_w_max,
+                    )
                     w_cand = np.zeros_like(w)
+                    w_cand[fixed_upper_idx] = eff_w_max
                     w_cand[free] = w_sub
                     diff = w_cand - w
                     directional = float(np.dot(gw, diff))
@@ -289,7 +384,7 @@ def _solve_active_native(
             step_lip = max(lip, 1e-3)
             moved = False
             for _ in range(35):
-                w_cand = project_simplex(w - gw / step_lip)
+                w_cand = project_capped_simplex(w - gw / step_lip, eff_w_max)
                 diff = w_cand - w
                 fc, _, _, _ = eval_fg(w_cand)
                 if fc <= fw + float(np.dot(gw, diff)) + 0.5 * step_lip * float(np.dot(diff, diff)) + 1e-15:
@@ -302,7 +397,7 @@ def _solve_active_native(
                 break
 
     fw, gw, _, _ = eval_fg(w)
-    gap = max(0.0, float(np.dot(w, gw) - np.min(gw)))
+    gap = _capped_simplex_fw_gap(w, gw, eff_w_max)
     return w, fw, gap, n_iter
 
 
@@ -363,6 +458,7 @@ def _solve_active_cvxpy(
     markowitz_risk_aversion: float,
     tol: float,
     max_iter: int,
+    w_max: float = 1.0,
 ) -> tuple[np.ndarray, float, float, int]:
     """Optional ``cvxpy`` (Clarabel/ECOS) backend when ``cvxpy`` is installed and requested."""
     if not _HAS_CVXPY:
@@ -370,6 +466,25 @@ def _solve_active_cvxpy(
     cp: Any = importlib.import_module("cvxpy")
 
     n = lin_reward.size
+    eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(n))
+    if n == 1 or eff_w_max * float(n) <= 1.0 + 1e-15:
+        w_unif = np.full(n, 1.0 / float(n), dtype=np.float64)
+        val_unif, _, _, _ = _eval_active_obj_grad(
+            w_unif,
+            lin_reward=lin_reward,
+            factor_f=factor_f,
+            diag_d=diag_d,
+            radius=radius,
+            w_prev=w_prev,
+            eps_w=eps_w,
+            eps_tc=eps_tc,
+            lambda_tc=lambda_tc,
+            eff_lambda_div=eff_lambda_div,
+            mode=mode,
+            markowitz_risk_aversion=markowitz_risk_aversion,
+        )
+        return w_unif, val_unif, 0.0, 0
+
     w_var = cp.Variable(n, nonneg=True)
     expr: Any = -lin_reward @ w_var
     if mode == "socp" and radius > 0.0:
@@ -385,7 +500,10 @@ def _solve_active_cvxpy(
     if eff_lambda_div > 0.0:
         expr = expr + 0.5 * float(eff_lambda_div) * cp.sum_squares(w_var)
 
-    prob = cp.Problem(cp.Minimize(expr), [cp.sum(w_var) == 1.0])
+    constraints: list[Any] = [cp.sum(w_var) == 1.0]
+    if eff_w_max < 1.0:
+        constraints.append(w_var <= eff_w_max)
+    prob = cp.Problem(cp.Minimize(expr), constraints)
     solved = False
     solver_errors: list[str] = []
     for solver_name in ("CLARABEL", "ECOS", "SCS"):
@@ -402,7 +520,7 @@ def _solve_active_cvxpy(
     if w_var.value is None:
         raise RuntimeError(f"cvxpy failed to solve SOCP (status={prob.status}, errors={solver_errors})")
 
-    w_sol = project_simplex(np.asarray(w_var.value, dtype=np.float64))
+    w_sol = project_capped_simplex(np.asarray(w_var.value, dtype=np.float64), eff_w_max)
     val, grad, _, _ = _eval_active_obj_grad(
         w_sol,
         lin_reward=lin_reward,
@@ -417,7 +535,7 @@ def _solve_active_cvxpy(
         mode=mode,
         markowitz_risk_aversion=markowitz_risk_aversion,
     )
-    gap = max(0.0, float(np.dot(w_sol, grad) - np.min(grad)))
+    gap = _capped_simplex_fw_gap(w_sol, grad, eff_w_max)
     n_it = int(getattr(prob.solver_stats, "num_iters", 0) or 0)
     if gap > max(tol * 10.0, 1e-8):
         return _solve_active_native(
@@ -435,6 +553,7 @@ def _solve_active_cvxpy(
             tol=tol,
             max_iter=max_iter,
             init_w=w_sol,
+            w_max=eff_w_max,
         )
     return w_sol, val, gap, n_it
 
@@ -460,8 +579,9 @@ def solve_smooth_socp(
     tol: float = 1e-9,
     max_iter: int = 400,
     init_w: np.ndarray | None = None,
+    w_max: float = 1.0,
 ) -> SOCPSolveResult:
-    """Minimize smooth Stage 2 portfolio objective ``g(w)`` over ``Delta_N`` with ``w[~active_mask] = 0``."""
+    """Minimize smooth Stage 2 portfolio objective ``g(w)`` over capped simplex with ``w[~active_mask] = 0``."""
     t_start = time.perf_counter()
 
     mu = np.asarray(mu_eff, dtype=np.float64)
@@ -486,8 +606,12 @@ def solve_smooth_socp(
         raise ValueError(f"Invalid mode={mode!r}; expected 'socp', 'markowitz', or 'box_lp'")
     if backend not in ("auto", "native", "cvxpy"):
         raise ValueError(f"Invalid backend={backend!r}; expected 'auto', 'native', or 'cvxpy'")
+    if not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
+        raise ValueError(f"w_max must lie in (0, 1], got {w_max}")
 
     mask = _validate_active_mask(n_assets, active_mask)
+    n_active = int(np.sum(mask))
+    eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(n_active))
 
     w_prev_full: np.ndarray | None = None
     w_prev_act: np.ndarray | None = None
@@ -538,6 +662,7 @@ def solve_smooth_socp(
             markowitz_risk_aversion=float(markowitz_risk_aversion),
             tol=float(tol),
             max_iter=int(max_iter),
+            w_max=eff_w_max,
         )
     else:
         w_act, obj_act, gap, n_it = _solve_active_native(
@@ -555,6 +680,7 @@ def solve_smooth_socp(
             tol=float(tol),
             max_iter=int(max_iter),
             init_w=init_act,
+            w_max=eff_w_max,
         )
 
     w_full = np.zeros(n_assets, dtype=np.float64)
@@ -582,7 +708,11 @@ def solve_smooth_socp(
     weights_risky = leverage_c * w_full
     cash_weight = float(1.0 - leverage_c)
 
-    feas_err = max(abs(float(np.sum(w_full)) - 1.0), float(np.max(np.maximum(-w_full, 0.0))))
+    feas_err = max(
+        abs(float(np.sum(w_full)) - 1.0),
+        float(np.max(np.maximum(-w_full, 0.0))),
+        float(np.max(np.maximum(w_act - eff_w_max, 0.0))),
+    )
     kkt_residual = float(max(gap, feas_err))
     solver_ms = float((time.perf_counter() - t_start) * 1000.0)
 
@@ -602,7 +732,7 @@ def solve_smooth_socp(
 
 
 class _DifferentiableSOCPFunction(torch.autograd.Function):
-    """Exact KKT implicit differentiation on the optimal active support ``S = {j in A : w_j^* > 1e-10}``."""
+    """Exact KKT implicit differentiation on the free interior support ``S = {j in A : 0 < w_j^* < eff_w_max}``."""
 
     @staticmethod
     def forward(
@@ -620,6 +750,7 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
         lambda_div: float,
         tol: float,
         max_iter: int,
+        w_max: float,
     ) -> torch.Tensor:
         mu_np = mu_eff.detach().cpu().to(dtype=torch.float64).numpy()
         f_np = factor_f.detach().cpu().to(dtype=torch.float64).numpy()
@@ -628,6 +759,8 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
         w_prev_np = (
             w_prev_tensor.detach().cpu().to(dtype=torch.float64).numpy() if has_w_prev else None
         )
+        n_active = int(np.sum(active_mask_np))
+        eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(n_active))
 
         res = solve_smooth_socp(
             mu_eff=mu_np,
@@ -644,6 +777,7 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
             backend="native",
             tol=min(tol, 1e-15),
             max_iter=max_iter,
+            w_max=float(w_max),
         )
         w_star = torch.from_numpy(res.weights_simplex).to(device=mu_eff.device, dtype=mu_eff.dtype)
 
@@ -661,18 +795,22 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
         ctx.eps_tc = float(eps_tc)
         ctx.lambda_tc = float(lambda_tc)
         ctx.lambda_div = float(lambda_div)
+        ctx.eff_w_max = eff_w_max
         return w_star
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         need_grads = ctx.needs_input_grad[:5]
         if not any(need_grads):
-            return (None,) * 13
+            return (None,) * 14
 
         mu_saved, f_saved, d_saved, r_saved, w_prev_saved = ctx.saved_tensors
         w_star_np: np.ndarray = ctx.w_star_np
         active_mask_np: np.ndarray = ctx.active_mask_np
-        supp_idx = np.flatnonzero(active_mask_np & (w_star_np > 1e-10))
+        eff_w_max: float = ctx.eff_w_max
+        supp_idx = np.flatnonzero(
+            active_mask_np & (w_star_np > 1e-10) & (w_star_np < eff_w_max - 1e-10)
+        )
         m_supp = int(supp_idx.size)
 
         def zero_like_or_none(tensor: torch.Tensor, needed: bool) -> torch.Tensor | None:
@@ -693,22 +831,26 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
 
         u_full_np = grad_output.detach().cpu().to(dtype=torch.float64).numpy()
         u_s = u_full_np[supp_idx]  # [m]
         w_s = w_star_np[supp_idx]  # [m]
+        w_act_np = np.where(active_mask_np, w_star_np, 0.0)  # [N]
 
-        f_s_np = f_saved.detach().cpu().to(dtype=torch.float64).numpy()[supp_idx]  # [m, K]
-        d_s_np = d_saved.detach().cpu().to(dtype=torch.float64).numpy()[supp_idx]  # [m]
+        f_all_np = f_saved.detach().cpu().to(dtype=torch.float64).numpy()  # [N, K]
+        d_all_np = d_saved.detach().cpu().to(dtype=torch.float64).numpy()  # [N]
+        f_s_np = f_all_np[supp_idx]  # [m, K]
+        d_s_np = d_all_np[supp_idx]  # [m]
         r_val = float(r_saved.detach().cpu().to(dtype=torch.float64).reshape(()).item())
         eps_w = ctx.eps_w
         eps_tc = ctx.eps_tc
         lambda_tc = ctx.lambda_tc
         lambda_div = ctx.lambda_div
 
-        ft_w = f_s_np.T @ w_s  # [K]
-        quad = max(0.0, float(np.dot(ft_w, ft_w) + np.dot(d_s_np, w_s * w_s)))
+        ft_w = f_all_np.T @ w_act_np  # [K]
+        quad = max(0.0, float(np.dot(ft_w, ft_w) + np.dot(d_all_np, w_act_np * w_act_np)))
         sig = float(np.sqrt(quad + eps_w))
         p_s = f_s_np @ ft_w + d_s_np * w_s  # [m_supp]
 
@@ -755,6 +897,7 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
         device = mu_saved.device
         supp_t = torch.as_tensor(supp_idx, device=device, dtype=torch.long)
         w_s_t = torch.as_tensor(w_s, device=device, dtype=torch.float64)
+        w_all_t = torch.as_tensor(w_act_np, device=device, dtype=torch.float64)
         xi_s_t = torch.as_tensor(xi_s_np, device=device, dtype=torch.float64)
 
         with torch.enable_grad():
@@ -771,8 +914,8 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
             d_s = d_f64.index_select(0, supp_t)  # [m]
             r_scalar = r_f64.reshape(())
 
-            ft_w_t = torch.matmul(f_s.transpose(0, 1), w_s_t)  # [K]
-            quad_t = torch.sum(ft_w_t * ft_w_t) + torch.sum(d_s * (w_s_t * w_s_t))
+            ft_w_t = torch.matmul(f_f64.transpose(0, 1), w_all_t)  # [K]
+            quad_t = torch.sum(ft_w_t * ft_w_t) + torch.sum(d_f64 * (w_all_t * w_all_t))
             sig_t = torch.sqrt(quad_t + eps_w)
             p_s_t = torch.matmul(f_s, ft_w_t) + d_s * w_s_t  # [m]
 
@@ -817,6 +960,7 @@ class _DifferentiableSOCPFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -834,6 +978,7 @@ def solve_socp_differentiable(
     lambda_div: float = 1e-2,
     tol: float = 1e-10,
     max_iter: int = 400,
+    w_max: float = 1.0,
 ) -> torch.Tensor:
     """Differentiable Stage 2 SOCP layer (``Port-5``) returning ``w^* [N]`` via KKT implicit differentiation."""
     if mu_eff.ndim != 1 or mu_eff.numel() == 0:
@@ -845,6 +990,8 @@ def solve_socp_differentiable(
         raise ValueError(f"diag_d must have shape ({n_assets},), got {tuple(diag_d.shape)}")
     if r_fixed.numel() != 1:
         raise ValueError(f"r_fixed must be a scalar tensor, got shape={tuple(r_fixed.shape)}")
+    if not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
+        raise ValueError(f"w_max must lie in (0, 1], got {w_max}")
 
     if active_mask is None:
         mask_np = np.ones(n_assets, dtype=bool)
@@ -877,6 +1024,7 @@ def solve_socp_differentiable(
         float(lambda_div),
         float(tol),
         int(max_iter),
+        float(w_max),
     )
     assert out.shape == (n_assets,)
     return out
@@ -1174,6 +1322,7 @@ __all__ = [
     "SOCPSolveResult",
     "SolverBackend",
     "compute_leverage_dial",
+    "project_capped_simplex",
     "project_simplex",
     "solve_historical_min_cvar_simplex",
     "solve_min_variance_simplex",
