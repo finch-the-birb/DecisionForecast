@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from src.stage2 import (
     STAGE2_DEFAULT_QUANTILES,
     DetachedRadiusLoRAAdapter,
     PortfolioStepOutput,
+    Stage2BacktestSummary,
     Stage2Config,
     WoodburyFactorCovariance,
     calibrate_causal_projected_1d,
@@ -1858,5 +1860,567 @@ def test_exclude_tickers_and_dual_radius_projected_causality(tmp_path: Path) -> 
     p1_joint_cov = float(p1_proj["joint_coverage"])
     assert 0.80 <= p1_pb_cov <= 0.96, f"Expected tight 1D Port-1 bound coverage in [0.80, 0.96], got {p1_pb_cov:.3f}"
     assert p1_joint_cov >= 0.85, f"Expected Port-1 N-D joint ellipsoid coverage >= 0.85, got {p1_joint_cov:.3f}"
+
+
+_NEW_LORA_ALL_CALS_STRATEGIES: tuple[str, ...] = (
+    "Port-0_lora",
+    "Port-1_lora",
+    "Port-2_lora",
+    "Port-3_lora_cal3",
+    "Port-3_lora_cal4",
+    "Port-3_lora_cal5",
+    "Port-4_lora_cal3",
+    "Port-4_lora_cal4",
+)
+
+
+def _make_correlated_n24_fold_bundle(
+    *,
+    seed: int,
+    n_assets: int = 24,
+    t_val2: int = 76,
+    t_test: int = 20,
+    horizon: int = 8,
+    test_news_surge: bool = False,
+) -> dict[str, Any]:
+    """Build deterministic causal correlated N=24 (Val-2, Test) Stage1Output bundle with active factor structure."""
+    rng = np.random.default_rng(seed)
+    quantiles = STAGE2_DEFAULT_QUANTILES
+    z_grid = np.asarray([float(stats.norm.ppf(q)) for q in quantiles], dtype=np.float64)
+    t_total = t_val2 + t_test
+    t_raw = t_total + horizon + 3
+    k_true = 4
+
+    loadings = rng.normal(0.0, 0.38, size=(n_assets, k_true)).astype(np.float64)
+    loadings[:, 0] = np.abs(loadings[:, 0]) + 0.42
+    idio_vol = np.linspace(0.008, 0.022, n_assets, dtype=np.float64)
+    drift = np.linspace(0.0014, -0.0010, n_assets, dtype=np.float64) + rng.normal(0.0, 0.0002, size=(n_assets,))
+
+    factors = rng.normal(0.0, 0.013, size=(t_raw, k_true)).astype(np.float64)
+    eps = rng.normal(0.0, 1.0, size=(t_raw, n_assets)) * idio_vol[None, :]
+    r_daily = drift[None, :] + factors @ loadings.T + eps
+
+    targets_all = np.zeros((t_total, n_assets, horizon), dtype=np.float64)
+    targets_all[:, :, 0] = r_daily[:t_total]
+    for h_idx in range(1, horizon):
+        targets_all[:, :, h_idx] = targets_all[:, :, h_idx - 1] + r_daily[h_idx : t_total + h_idx]
+
+    base_sig = np.sqrt(np.sum(loadings * loadings, axis=1) * (0.013**2) + idio_vol * idio_vol)
+    h_steps = np.arange(1, horizon + 1, dtype=np.float64)
+    time_vol_mod = 1.0 + 0.12 * np.sin(np.linspace(0.0, 3.5 * math.pi, t_total, dtype=np.float64))
+    sigma_h_all = np.ascontiguousarray(
+        base_sig[None, :, None] * np.sqrt(h_steps)[None, None, :] * time_vol_mod[:, None, None],
+        dtype=np.float64,
+    )
+
+    mu_pred_1d = np.zeros((t_total, n_assets), dtype=np.float64)
+    for t in range(1, t_total):
+        mu_pred_1d[t] = 0.20 * np.mean(r_daily[max(0, t - 5) : t], axis=0)
+    mu_pred_all = (0.65 * drift[None, :, None] + mu_pred_1d[:, :, None]) * h_steps[None, None, :]
+
+    asym = rng.uniform(0.90, 1.14, size=(1, n_assets, 1, 1))
+    offsets = sigma_h_all[:, :, :, None] * z_grid[None, None, None, :]
+    offsets = np.where(offsets < 0.0, offsets * asym, offsets / asym)
+    q_hat_all = np.ascontiguousarray(mu_pred_all[:, :, :, None] + offsets, dtype=np.float64)
+
+    valid_mask_all = np.ones((t_total, n_assets), dtype=bool)
+    msg_vol_all = np.abs(rng.normal(0.50, 0.12, size=(t_total,))).astype(np.float64)
+    if test_news_surge:
+        # Causal monotone + spiky news volume surge across Test so trailing z-scores trigger Exo-ACI (exo_shock_z > 0).
+        msg_vol_all[t_val2:] = 1.60 + 0.14 * np.arange(t_test, dtype=np.float64)
+
+    return {
+        "val2_out": Stage1Output(
+            q_hat=torch.from_numpy(q_hat_all[:t_val2]),
+            sigma_h=torch.from_numpy(sigma_h_all[:t_val2]),
+            valid_mask=torch.from_numpy(valid_mask_all[:t_val2]),
+        ),
+        "test_out": Stage1Output(
+            q_hat=torch.from_numpy(q_hat_all[t_val2:]),
+            sigma_h=torch.from_numpy(sigma_h_all[t_val2:]),
+            valid_mask=torch.from_numpy(valid_mask_all[t_val2:]),
+        ),
+        "val2_targets": targets_all[:t_val2],
+        "test_targets": targets_all[t_val2:],
+        "val2_msg_vol": msg_vol_all[:t_val2],
+        "test_msg_vol": msg_vol_all[t_val2:],
+    }
+
+
+def test_lora_all_cals_emission_validity_diagnostics_and_2fold_stitching_n24() -> None:
+    """Contract 10: enable_lora_all_cals=True emits all 8 LoRA variants + Port-5, caps weights, and stitches 2 folds."""
+    n_assets, t_val2, t_test_1, t_test_2, horizon = 24, 76, 20, 24, 8
+    fold1 = _make_correlated_n24_fold_bundle(
+        seed=20260410,
+        n_assets=n_assets,
+        t_val2=t_val2,
+        t_test=t_test_1,
+        horizon=horizon,
+        test_news_surge=True,
+    )
+    fold2 = _make_correlated_n24_fold_bundle(
+        seed=20260411,
+        n_assets=n_assets,
+        t_val2=t_val2,
+        t_test=t_test_2,
+        horizon=horizon,
+        test_news_surge=False,
+    )
+
+    cfg = Stage2Config(
+        horizon=horizon,
+        rebalance_every=4,
+        purge_bars=5,
+        embargo_bars=8,
+        cal_window=50,
+        min_cov_samples=12,
+        min_score_burnin=12,
+        n_factors=4,
+        mean_mode="shrunk_mu",
+        w_max=0.12,
+        tau_risk=0.018,
+        projected_tau_risk=0.018,
+        cost_bps_grid=(0.0, 10.0),
+        enable_port5_lora=True,
+        enable_lora_all_cals=True,
+        lora_epochs=1,
+        lora_val2_frac=0.60,
+        bootstrap_reps=15,
+        bootstrap_block_len=4,
+        solver_max_iter=80,
+        solver_backend="native",
+        seed=42,
+    )
+
+    res1 = run_stage2_ablation_backtest(
+        fold1["val2_out"],
+        fold1["test_out"],
+        val2_targets=fold1["val2_targets"],
+        test_targets=fold1["test_targets"],
+        val2_msg_vol=fold1["val2_msg_vol"],
+        test_msg_vol=fold1["test_msg_vol"],
+        cfg=cfg,
+        return_daily_paths=True,
+    )
+    res2 = run_stage2_ablation_backtest(
+        fold2["val2_out"],
+        fold2["test_out"],
+        val2_targets=fold2["val2_targets"],
+        test_targets=fold2["test_targets"],
+        val2_msg_vol=fold2["val2_msg_vol"],
+        test_msg_vol=fold2["test_msg_vol"],
+        cfg=cfg,
+        initial_state=res1["terminal_state"],
+        return_daily_paths=True,
+    )
+
+    expected_stage2_strats = set(PORTFOLIO_LEVELS) | set(_NEW_LORA_ALL_CALS_STRATEGIES)
+    expected_all_strats = expected_stage2_strats | set(CLASSICAL_BASELINES)
+    uncapped_baselines = {
+        "ledoit_wolf_min_var",
+        "gjr_garch_risk_parity",
+        "ewma20_risk_parity",
+        "hist_min_cvar",
+    }
+    unlevered_lora_strats = {
+        "Port-0_lora",
+        "Port-1_lora",
+        "Port-2_lora",
+        "Port-3_lora_cal3",
+        "Port-3_lora_cal4",
+        "Port-3_lora_cal5",
+    }
+    levered_lora_strats = {"Port-4_lora_cal3", "Port-4_lora_cal4", "Port-5"}
+
+    for fold_res, expected_days in ((res1, t_test_1), (res2, t_test_2)):
+        ports = fold_res["portfolios"]
+        pairs = [(str(p["strategy_name"]), float(p["cost_bps"])) for p in ports]
+        # Zero duplicate (strategy_name, cost_bps) entries and exact expected emission set.
+        assert len(pairs) == len(set(pairs)) == len(expected_all_strats) * len(cfg.cost_bps_grid)
+        emitted_names = {name for name, _ in pairs}
+        assert emitted_names == expected_all_strats
+
+        saw_active_upper_cap = False
+        for p in ports:
+            strat = str(p["strategy_name"])
+            assert int(p["n_days"]) == expected_days
+            for k, v in p.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    assert math.isfinite(float(v)), f"Non-finite metric {k}={v} for {strat}"
+
+            if strat in unlevered_lora_strats:
+                assert abs(float(p["avg_leverage_c"]) - 1.0) < 1e-12
+            elif strat in levered_lora_strats:
+                assert 0.0 < float(p["avg_leverage_c"]) <= 1.0
+
+        # Check every rebalance step's simplex weights and Leverage Dial behavior.
+        for strat in expected_all_strats:
+            step_outs: list[PortfolioStepOutput] = fold_res["daily_paths"][(strat, 0.0)]["step_outputs"]
+            assert len(step_outs) >= 5
+            for step in step_outs:
+                w = step.weights_simplex
+                assert w.shape == (n_assets,)
+                assert bool(np.all(w >= -1e-10)), f"{strat} negative simplex weight min={float(np.min(w)):.3e}"
+                assert abs(float(np.sum(w)) - 1.0) < 1e-8, f"{strat} sum(w)={float(np.sum(w)):.12f} != 1.0"
+                if strat not in uncapped_baselines:
+                    assert bool(np.all(w <= cfg.w_max + 1e-9)), (
+                        f"{strat} exceeded w_max={cfg.w_max}: max={float(np.max(w)):.6f}"
+                    )
+                if strat in _NEW_LORA_ALL_CALS_STRATEGIES and bool(np.any(w >= cfg.w_max - 1e-5)):
+                    saw_active_upper_cap = True
+                if strat in unlevered_lora_strats:
+                    assert abs(float(step.leverage_c) - 1.0) < 1e-12
+                elif strat in levered_lora_strats:
+                    assert 0.0 < float(step.leverage_c) <= 1.0
+
+        assert saw_active_upper_cap, "Expected w_max=0.12 upper bound to actively bind on at least one LoRA strategy"
+        # Tight tau_risk=0.018 must engage Leverage Dial (< 1.0) on trajectory-funnel LoRA strategies.
+        for lev_strat in levered_lora_strats:
+            lev_vals = [float(s.leverage_c) for s in fold_res["daily_paths"][(lev_strat, 0.0)]["step_outputs"]]
+            assert min(lev_vals) < 1.0 - 1e-6, f"Expected Leverage Dial to engage (< 1.0) for {lev_strat}"
+
+        # Verify single_horizon_lora_summary diagnostics (both top-level and nested in lora_summary).
+        lora_sum = fold_res["lora_summary"]
+        assert isinstance(lora_sum, dict)
+        assert "single_horizon_lora_summary" in fold_res
+        single_sum = lora_sum["single_horizon_lora_summary"]
+        assert single_sum == fold_res["single_horizon_lora_summary"]
+        for req_key in (
+            "factor_active_steps",
+            "total_steps",
+            "delta_w_frobenius",
+            "n_factor_active_steps",
+            "n_steps",
+            "delta_w_fro_norm",
+            "grad_norm_step0",
+            "initial_loss",
+            "final_loss",
+        ):
+            assert req_key in single_sum
+            assert math.isfinite(float(single_sum[req_key]))
+
+        assert int(single_sum["total_steps"]) == int(single_sum["n_steps"]) > 0
+        assert int(single_sum["factor_active_steps"]) == int(single_sum["n_factor_active_steps"]) > 0
+        assert int(single_sum["factor_active_steps"]) <= int(single_sum["total_steps"])
+        assert abs(float(single_sum["delta_w_frobenius"]) - float(single_sum["delta_w_fro_norm"])) < 1e-15
+        assert 0.0 < float(single_sum["delta_w_frobenius"]) <= cfg.lora_trust_rho + 1e-7
+        assert float(single_sum["grad_norm_step0"]) > 0.0
+        # Distinct single-horizon (h_reb=4) vs trajectory-funnel (horizon=8) step counts verify non-tautology.
+        assert int(single_sum["total_steps"]) != int(lora_sum["n_steps"])
+
+    # Verify terminal carryover populated all new LoRA strategies and reduced Fold-2 day-0 turnover from 1.0.
+    assert expected_stage2_strats.issubset(set(res1["terminal_state"]["prev_simplex"].keys()))
+    for strat_carry in ("Port-3_lora_cal4", "Port-4_lora_cal4", "Port-5"):
+        day0_to = float(res2["daily_paths"][(strat_carry, 10.0)]["step_outputs"][0].one_way_turnover)
+        assert day0_to < 0.85, f"Expected terminal carryover day-0 turnover < 0.85 for {strat_carry}, got {day0_to:.3f}"
+
+    # Verify 2-fold stitching across all strategies and nested single_horizon_lora_summary.
+    agg_cal, stitched_ports, agg_lora = stitch_multifold_backtest_summaries([res1, res2], cfg=cfg)
+    assert set(agg_cal.keys()) == set(CALIBRATION_LEVELS)
+    stitched_pairs = [(str(p["strategy_name"]), float(p["cost_bps"])) for p in stitched_ports]
+    assert len(stitched_pairs) == len(set(stitched_pairs)) == len(expected_all_strats) * len(cfg.cost_bps_grid)
+    assert {name for name, _ in stitched_pairs} == expected_all_strats
+    for p in stitched_ports:
+        assert int(p["n_days"]) == t_test_1 + t_test_2
+        for k, v in p.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                assert math.isfinite(float(v))
+
+    assert isinstance(agg_lora, dict) and "single_horizon_lora_summary" in agg_lora
+    agg_single = agg_lora["single_horizon_lora_summary"]
+    s1 = res1["lora_summary"]["single_horizon_lora_summary"]
+    s2 = res2["lora_summary"]["single_horizon_lora_summary"]
+    assert int(agg_single["n_lora_bars"]) == int(s1["n_lora_bars"]) + int(s2["n_lora_bars"])
+    assert int(agg_single["n_cal_warmup_bars"]) == int(s1["n_cal_warmup_bars"]) + int(s2["n_cal_warmup_bars"])
+    assert int(agg_single["factor_active_steps"]) > 0
+    assert int(agg_single["total_steps"]) > 0
+    assert abs(
+        float(agg_single["delta_w_frobenius"])
+        - 0.5 * (float(s1["delta_w_frobenius"]) + float(s2["delta_w_frobenius"]))
+    ) < 1e-12
+
+
+def test_lora_all_cals_bit_exact_parity_with_port0_to_port5_n24() -> None:
+    """Contract 11: enable_lora_all_cals=True preserves <1e-12 parity on Port-0..Port-5 and top-level lora_summary."""
+    fold = _make_correlated_n24_fold_bundle(
+        seed=20260412,
+        n_assets=24,
+        t_val2=72,
+        t_test=20,
+        horizon=8,
+        test_news_surge=True,
+    )
+    base_kwargs: dict[str, Any] = {
+        "horizon": 8,
+        "rebalance_every": 4,
+        "purge_bars": 5,
+        "embargo_bars": 7,
+        "cal_window": 48,
+        "min_cov_samples": 12,
+        "min_score_burnin": 12,
+        "n_factors": 4,
+        "mean_mode": "shrunk_mu",
+        "w_max": 0.15,
+        "tau_risk": 0.022,
+        "projected_tau_risk": 0.022,
+        "cost_bps_grid": (0.0, 5.0),
+        "lora_epochs": 1,
+        "lora_val2_frac": 0.60,
+        "bootstrap_reps": 15,
+        "bootstrap_block_len": 4,
+        "solver_max_iter": 80,
+        "solver_backend": "native",
+        "seed": 77,
+    }
+    cfg_ref = Stage2Config(**base_kwargs, enable_lora_all_cals=False, enable_port5_lora=True)
+    cfg_all_p5_true = Stage2Config(**base_kwargs, enable_lora_all_cals=True, enable_port5_lora=True)
+    cfg_all_p5_false = Stage2Config(**base_kwargs, enable_lora_all_cals=True, enable_port5_lora=False)
+
+    res_ref = run_stage2_ablation_backtest(
+        fold["val2_out"],
+        fold["test_out"],
+        val2_targets=fold["val2_targets"],
+        test_targets=fold["test_targets"],
+        val2_msg_vol=fold["val2_msg_vol"],
+        test_msg_vol=fold["test_msg_vol"],
+        cfg=cfg_ref,
+        cal_levels=("Cal-5",),
+        include_baselines=False,
+        return_daily_paths=True,
+    )
+    res_all_true = run_stage2_ablation_backtest(
+        fold["val2_out"],
+        fold["test_out"],
+        val2_targets=fold["val2_targets"],
+        test_targets=fold["test_targets"],
+        val2_msg_vol=fold["val2_msg_vol"],
+        test_msg_vol=fold["test_msg_vol"],
+        cfg=cfg_all_p5_true,
+        cal_levels=("Cal-5",),
+        include_baselines=False,
+        return_daily_paths=True,
+    )
+    res_all_false = run_stage2_ablation_backtest(
+        fold["val2_out"],
+        fold["test_out"],
+        val2_targets=fold["val2_targets"],
+        test_targets=fold["test_targets"],
+        val2_msg_vol=fold["val2_msg_vol"],
+        test_msg_vol=fold["test_msg_vol"],
+        cfg=cfg_all_p5_false,
+        cal_levels=("Cal-5",),
+        include_baselines=False,
+        return_daily_paths=True,
+    )
+
+    summary_field_names = [f.name for f in fields(Stage2BacktestSummary)]
+    ref_lookup = {(str(p["strategy_name"]), float(p["cost_bps"])): p for p in res_ref["portfolios"]}
+    assert res_ref["lora_summary"] is not None
+
+    for label, cand_res in (("p5_true", res_all_true), ("p5_false", res_all_false)):
+        cand_pairs = [(str(p["strategy_name"]), float(p["cost_bps"])) for p in cand_res["portfolios"]]
+        assert len(cand_pairs) == len(set(cand_pairs))
+        cand_lookup = {(str(p["strategy_name"]), float(p["cost_bps"])): p for p in cand_res["portfolios"]}
+
+        for strat in PORTFOLIO_LEVELS:
+            for bps in cfg_ref.cost_bps_grid:
+                key = (strat, float(bps))
+                assert key in ref_lookup and key in cand_lookup, f"Missing {key} in {label}"
+                rec_ref = ref_lookup[key]
+                rec_cand = cand_lookup[key]
+
+                for f_name in summary_field_names:
+                    v_ref = rec_ref[f_name]
+                    v_cand = rec_cand[f_name]
+                    if f_name == "avg_solver_ms":
+                        assert math.isfinite(float(v_cand)) and float(v_cand) >= 0.0
+                    elif isinstance(v_ref, str):
+                        assert v_cand == v_ref
+                    else:
+                        diff = abs(float(v_cand) - float(v_ref))
+                        assert diff < 1e-12, f"{label} {key} field {f_name} diff={diff:.3e} >= 1e-12"
+
+                path_ref = res_ref["daily_paths"][key]
+                path_cand = cand_res["daily_paths"][key]
+                ret_diff = float(np.max(np.abs(path_cand["net_returns"] - path_ref["net_returns"])))
+                assert ret_diff < 1e-12, f"{label} {key} net_returns diff={ret_diff:.3e} >= 1e-12"
+
+                steps_ref: list[PortfolioStepOutput] = path_ref["step_outputs"]
+                steps_cand: list[PortfolioStepOutput] = path_cand["step_outputs"]
+                assert len(steps_cand) == len(steps_ref) > 0
+                for s_ref, s_cand in zip(steps_ref, steps_cand, strict=True):
+                    assert s_cand.step_idx == s_ref.step_idx
+                    assert float(np.max(np.abs(s_cand.weights_simplex - s_ref.weights_simplex))) < 1e-12
+                    assert float(np.max(np.abs(s_cand.weights_risky - s_ref.weights_risky))) < 1e-12
+                    assert abs(float(s_cand.cash_weight) - float(s_ref.cash_weight)) < 1e-12
+                    assert abs(float(s_cand.leverage_c) - float(s_ref.leverage_c)) < 1e-12
+                    assert abs(float(s_cand.radius) - float(s_ref.radius)) < 1e-12
+                    assert abs(float(s_cand.alpha_t) - float(s_ref.alpha_t)) < 1e-12
+                    assert abs(float(s_cand.expected_return) - float(s_ref.expected_return)) < 1e-12
+                    assert abs(float(s_cand.ellipsoid_sigma) - float(s_ref.ellipsoid_sigma)) < 1e-12
+                    assert abs(float(s_cand.worst_case_loss) - float(s_ref.worst_case_loss)) < 1e-12
+                    assert abs(float(s_cand.one_way_turnover) - float(s_ref.one_way_turnover)) < 1e-12
+                    assert abs(float(s_cand.n_eff) - float(s_ref.n_eff)) < 1e-12
+                    assert s_cand.covered_joint == s_ref.covered_joint
+                    assert s_cand.covered_portfolio_bound == s_ref.covered_portfolio_bound
+
+        # Verify all top-level scalar fields of lora_summary match to < 1e-12.
+        lora_ref = res_ref["lora_summary"]
+        lora_cand = cand_res["lora_summary"]
+        assert isinstance(lora_cand, dict) and "single_horizon_lora_summary" in lora_cand
+        cand_scalar_keys = {k for k, v in lora_cand.items() if not isinstance(v, dict)}
+        assert cand_scalar_keys == set(lora_ref.keys())
+        for k, v_ref in lora_ref.items():
+            v_cand = lora_cand[k]
+            if isinstance(v_ref, bool):
+                assert v_cand is v_ref
+            elif isinstance(v_ref, int):
+                assert int(v_cand) == int(v_ref)
+            else:
+                assert abs(float(v_cand) - float(v_ref)) < 1e-12, (
+                    f"{label} lora_summary[{k!r}] diff={abs(float(v_cand) - float(v_ref)):.3e} >= 1e-12"
+                )
+
+
+def test_lora_all_cals_risk_only_scalar_radius_invariance_and_calibration_ordering_n24() -> None:
+    """Contract 12: Under mean_mode='risk_only', pure scalar radius leaves simplex weights & Sharpe invariant."""
+    fold = _make_correlated_n24_fold_bundle(
+        seed=20260413,
+        n_assets=24,
+        t_val2=72,
+        t_test=36,
+        horizon=6,
+        test_news_surge=True,
+    )
+
+    # 1. lambda_tc=0.0, lambda_div=0.0, mean_mode="risk_only": r_t > 0 is a pure scalar multiplier on
+    #    r_t * sqrt(w^T Omega_t w + eps_w), so Port-3_lora_cal{3,4,5} (and Port-1_lora, Port-2_lora) share
+    #    identical simplex weights and net_sharpe (< 1e-9) while differing in avg_radius & bound coverage.
+    cfg_pure_socp = Stage2Config(
+        horizon=6,
+        rebalance_every=4,
+        purge_bars=4,
+        embargo_bars=6,
+        cal_window=50,
+        min_cov_samples=10,
+        min_score_burnin=12,
+        n_factors=4,
+        mean_mode="risk_only",
+        aci_gamma=0.0,
+        exo_aci_kappa=0.25,
+        lambda_tc=0.0,
+        lambda_div=0.0,
+        w_max=0.12,
+        cost_bps_grid=(0.0, 5.0),
+        enable_lora_all_cals=True,
+        lora_epochs=1,
+        lora_val2_frac=0.58,
+        bootstrap_reps=15,
+        bootstrap_block_len=4,
+        solver_tol=1e-12,
+        solver_max_iter=240,
+        solver_backend="native",
+        seed=99,
+    )
+    res_pure = run_stage2_ablation_backtest(
+        fold["val2_out"],
+        fold["test_out"],
+        val2_targets=fold["val2_targets"],
+        test_targets=fold["test_targets"],
+        val2_msg_vol=fold["val2_msg_vol"],
+        test_msg_vol=fold["test_msg_vol"],
+        cfg=cfg_pure_socp,
+        cal_levels=("Cal-3", "Cal-4", "Cal-5"),
+        port_levels=("Port-1", "Port-2", "Port-3"),
+        include_baselines=False,
+        return_daily_paths=True,
+    )
+    pure_lookup = {(str(p["strategy_name"]), float(p["cost_bps"])): p for p in res_pure["portfolios"]}
+
+    invariant_family = ("Port-1_lora", "Port-2_lora", "Port-3_lora_cal3", "Port-3_lora_cal4", "Port-3_lora_cal5")
+    ref_steps_c3: list[PortfolioStepOutput] = res_pure["daily_paths"][("Port-3_lora_cal3", 0.0)]["step_outputs"]
+    assert len(ref_steps_c3) >= 9
+
+    for bps in cfg_pure_socp.cost_bps_grid:
+        ref_sharpe = float(pure_lookup[("Port-3_lora_cal3", float(bps))]["net_sharpe"])
+        ref_ret = res_pure["daily_paths"][("Port-3_lora_cal3", float(bps))]["net_returns"]
+        for strat in invariant_family:
+            cand_sharpe = float(pure_lookup[(strat, float(bps))]["net_sharpe"])
+            assert abs(cand_sharpe - ref_sharpe) < 1e-9, (
+                f"{strat}@{bps}bps net_sharpe={cand_sharpe:.12f} != Port-3_lora_cal3={ref_sharpe:.12f}"
+            )
+            cand_ret = res_pure["daily_paths"][(strat, float(bps))]["net_returns"]
+            assert float(np.max(np.abs(cand_ret - ref_ret))) < 1e-9
+
+    for strat in invariant_family:
+        cand_steps: list[PortfolioStepOutput] = res_pure["daily_paths"][(strat, 0.0)]["step_outputs"]
+        max_w_diff = max(
+            float(np.max(np.abs(sc.weights_simplex - sr.weights_simplex)))
+            for sc, sr in zip(cand_steps, ref_steps_c3, strict=True)
+        )
+        assert max_w_diff < 1e-8, f"{strat} simplex weights drifted from Port-3_lora_cal3 by {max_w_diff:.3e}"
+
+    p3_c3 = pure_lookup[("Port-3_lora_cal3", 0.0)]
+    p3_c4 = pure_lookup[("Port-3_lora_cal4", 0.0)]
+    p3_c5 = pure_lookup[("Port-3_lora_cal5", 0.0)]
+    assert float(p3_c4["avg_radius"]) > float(p3_c3["avg_radius"]) + 1e-4
+    assert abs(float(p3_c5["avg_radius"]) - float(p3_c4["avg_radius"])) > 1e-4
+    assert float(p3_c5["avg_radius"]) > float(p3_c4["avg_radius"]) + 1e-4
+    assert float(p3_c4["portfolio_bound_coverage"]) >= float(p3_c3["portfolio_bound_coverage"]) - 1e-12
+    assert float(p3_c5["portfolio_bound_coverage"]) >= float(p3_c4["portfolio_bound_coverage"]) - 1e-12
+
+    # 2. Even when lambda_tc > 0 and lambda_div > 0 (and aci_gamma > 0), Port-1_lora and Port-2_lora set
+    #    lambda_tc=lambda_div=0 internally so they remain scalar-radius invariant (< 1e-9 Sharpe), whereas
+    #    Port-3_lora_cal{3,4} now trade off r_t against nonzero penalties and diverge nontrivially in weights.
+    cfg_penalized = Stage2Config.from_mapping(
+        {
+            **cfg_pure_socp.to_dict(),
+            "aci_gamma": 0.005,
+            "lambda_tc": 3e-3,
+            "lambda_div": 5e-2,
+        }
+    )
+    res_pen = run_stage2_ablation_backtest(
+        fold["val2_out"],
+        fold["test_out"],
+        val2_targets=fold["val2_targets"],
+        test_targets=fold["test_targets"],
+        val2_msg_vol=fold["val2_msg_vol"],
+        test_msg_vol=fold["test_msg_vol"],
+        cfg=cfg_penalized,
+        cal_levels=("Cal-3", "Cal-4", "Cal-5"),
+        port_levels=("Port-1", "Port-2", "Port-3"),
+        include_baselines=False,
+        return_daily_paths=True,
+    )
+    pen_lookup = {(str(p["strategy_name"]), float(p["cost_bps"])): p for p in res_pen["portfolios"]}
+
+    for bps in cfg_penalized.cost_bps_grid:
+        p1_rec = pen_lookup[("Port-1_lora", float(bps))]
+        p2_rec = pen_lookup[("Port-2_lora", float(bps))]
+        assert abs(float(p1_rec["net_sharpe"]) - float(p2_rec["net_sharpe"])) < 1e-9
+        p1_ret = res_pen["daily_paths"][("Port-1_lora", float(bps))]["net_returns"]
+        p2_ret = res_pen["daily_paths"][("Port-2_lora", float(bps))]["net_returns"]
+        assert float(np.max(np.abs(p1_ret - p2_ret))) < 1e-9
+
+    p1_steps: list[PortfolioStepOutput] = res_pen["daily_paths"][("Port-1_lora", 0.0)]["step_outputs"]
+    p2_steps: list[PortfolioStepOutput] = res_pen["daily_paths"][("Port-2_lora", 0.0)]["step_outputs"]
+    p1_p2_w_diff = max(
+        float(np.max(np.abs(s1.weights_simplex - s2.weights_simplex)))
+        for s1, s2 in zip(p1_steps, p2_steps, strict=True)
+    )
+    assert p1_p2_w_diff < 1e-8
+    assert float(pen_lookup[("Port-2_lora", 0.0)]["avg_radius"]) > float(
+        pen_lookup[("Port-1_lora", 0.0)]["avg_radius"]
+    ) + 1e-4
+
+    p3_pen_c3_steps: list[PortfolioStepOutput] = res_pen["daily_paths"][("Port-3_lora_cal3", 0.0)]["step_outputs"]
+    p3_pen_c4_steps: list[PortfolioStepOutput] = res_pen["daily_paths"][("Port-3_lora_cal4", 0.0)]["step_outputs"]
+    pen_c3_c4_diff = max(
+        float(np.max(np.abs(s3.weights_simplex - s4.weights_simplex)))
+        for s3, s4 in zip(p3_pen_c3_steps, p3_pen_c4_steps, strict=True)
+    )
+    assert pen_c3_c4_diff > 1e-4, "Nonzero lambda_tc/lambda_div should break scalar-radius invariance on Port-3_lora"
+
 
 

@@ -134,6 +134,7 @@ class Stage2Config:
     lora_epochs: int = 15
     lora_val2_frac: float = 0.65
     include_port4_decomp: bool = False
+    enable_lora_all_cals: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.cost_bps_grid, (str, bytes)) or not isinstance(self.cost_bps_grid, Sequence):
@@ -244,6 +245,8 @@ class Stage2Config:
             )
         if not isinstance(self.include_port4_decomp, bool):
             raise TypeError(f"include_port4_decomp must be a bool, got {self.include_port4_decomp!r}")
+        if not isinstance(self.enable_lora_all_cals, bool):
+            raise TypeError(f"enable_lora_all_cals must be a bool, got {self.enable_lora_all_cals!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration into a JSON/YAML-friendly dictionary."""
@@ -285,6 +288,7 @@ class Stage2Config:
             "adaptive_cov_shrinkage",
             "enable_port5_lora",
             "include_port4_decomp",
+            "enable_lora_all_cals",
         }
         str_fields = {
             "unified_cal_scale",

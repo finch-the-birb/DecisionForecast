@@ -142,6 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include Port-3b_funnel and Port-3c_funnel_cal5 single-factor decomposition steps.",
     )
     parser.add_argument(
+        "--enable-lora-all-cals",
+        action="store_true",
+        help="Evaluate Val-2 detached-radius LoRA across Cal-0, Cal-3, Cal-4, Cal-5 for single-horizon (Port-0..3) and trajectory-funnel (Port-4/5) portfolios.",
+    )
+    parser.add_argument(
         "--run-id",
         type=str,
         default="stage2_socp",
@@ -194,6 +199,8 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["enable_port5_lora"] = True
     if bool(getattr(args, "include_port4_decomp", False)):
         cfg_dict["include_port4_decomp"] = True
+    if bool(getattr(args, "enable_lora_all_cals", False)):
+        cfg_dict["enable_lora_all_cals"] = True
     if bool(args.synthetic_smoke) and cfg_path == _DEFAULT_CONFIG_PATH:
         cfg_dict["lora_epochs"] = min(int(cfg_dict["lora_epochs"]), 2)
         cfg_dict["solver_max_iter"] = min(int(cfg_dict["solver_max_iter"]), 80)
@@ -605,6 +612,7 @@ def _build_flat_summary_metrics(
         "scale_ewma_lambda": float(cfg.scale_ewma_lambda),
         "enable_port5_lora": bool(cfg.enable_port5_lora),
         "include_port4_decomp": bool(cfg.include_port4_decomp),
+        "enable_lora_all_cals": bool(cfg.enable_lora_all_cals),
     }
 
     for cal_lvl, cal_rec in calibration_ladder.items():
@@ -643,6 +651,18 @@ def _build_flat_summary_metrics(
             flat["lora_n_factor_active_steps"] = int(lora_summary["n_factor_active_steps"])
         if "mean_b_std_fro_norm" in lora_summary:
             flat["lora_mean_b_std_fro_norm"] = float(lora_summary["mean_b_std_fro_norm"])
+        single_lora = lora_summary.get("single_horizon_lora_summary")
+        if isinstance(single_lora, Mapping):
+            flat["single_lora_grad_norm_step0"] = float(single_lora["grad_norm_step0"])
+            flat["single_lora_initial_loss"] = float(single_lora["initial_loss"])
+            flat["single_lora_final_loss"] = float(single_lora["final_loss"])
+            flat["single_lora_delta_w_fro_norm"] = float(single_lora["delta_w_fro_norm"])
+            if "n_steps" in single_lora:
+                flat["single_lora_n_steps"] = int(single_lora["n_steps"])
+            if "n_factor_active_steps" in single_lora:
+                flat["single_lora_n_factor_active_steps"] = int(single_lora["n_factor_active_steps"])
+            if "mean_b_std_fro_norm" in single_lora:
+                flat["single_lora_mean_b_std_fro_norm"] = float(single_lora["mean_b_std_fro_norm"])
 
     return flat
 
@@ -814,6 +834,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "lora_summary": agg_lora,
             "folds": fold_reports,
         }
+        if isinstance(agg_lora, Mapping) and "single_horizon_lora_summary" in agg_lora:
+            report_payload["single_horizon_lora_summary"] = agg_lora["single_horizon_lora_summary"]
 
         run_dir = runs_dir / run_id
         report_path = _write_json_atomic(run_dir / "stage2_report.json", report_payload)

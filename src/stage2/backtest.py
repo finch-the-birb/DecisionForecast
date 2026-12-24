@@ -2068,6 +2068,7 @@ def run_stage2_ablation_backtest(
 
     single_cal4_cache: tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]] | None = None
     lora_summary_dict: dict[str, Any] | None = None
+    single_horizon_lora_summary: dict[str, Any] | None = None
     decomp_added = False
 
     def _append_port4_decomp() -> None:
@@ -2232,7 +2233,7 @@ def run_stage2_ablation_backtest(
             )
             strategy_specs.append(("Port-4", "Cal-5", decs))
 
-        elif pl == "Port-5":
+        elif pl == "Port-5" and not cfg.enable_lora_all_cals:
             decs_p5, lora_summary_dict = _run_port5_val2_lora_pipeline(
                 stitched_out=stitched_out,
                 mu_traj=mu_traj,
@@ -2255,6 +2256,122 @@ def run_stage2_ablation_backtest(
     if cfg.include_port4_decomp and not decomp_added:
         _append_port4_decomp()
         decomp_added = True
+
+    if cfg.enable_lora_all_cals:
+        # 1) Single-horizon Val-2 detached-radius LoRA adapter across Port-0..Port-3 family.
+        mu_single_lora, sig_single_lora, warmup_single, single_summary = _fit_val2_lora_and_adapt_series(
+            stitched_out=stitched_out,
+            mu_series=mu_single,
+            sig_series=sig_single,
+            y_fun_series=y_fun_single,
+            valid_mask_all=valid_mask_all,
+            msg_vol_all=msg_vol_all,
+            h_repr_all=h_repr_all,
+            w_fun_series=w_fun_single,
+            quantiles=quantiles,
+            t_val2=t_val2,
+            horizon_lag=eff_h_single,
+            h_reb=h_reb,
+            cfg=cfg,
+        )
+        cfg_static_lora = dataclasses.replace(cfg, aci_gamma=0.0)
+        single_lora_cal_cache: dict[
+            tuple[CalibrationLevel, float],
+            tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]],
+        ] = {}
+        single_lora_specs: tuple[
+            tuple[str, CalibrationLevel, Stage2Config, SOCPMode, float, float, float | None],
+            ...,
+        ] = (
+            ("Port-0_lora", "Cal-0", cfg, "markowitz", 0.0, 0.0, None),
+            ("Port-1_lora", "Cal-3", cfg_static_lora, "socp", 0.0, 0.0, None),
+            ("Port-2_lora", "Cal-4", cfg, "socp", 0.0, 0.0, None),
+            ("Port-3_lora_cal3", "Cal-3", cfg, "socp", cfg.lambda_tc, cfg.lambda_div, None),
+            ("Port-3_lora_cal4", "Cal-4", cfg, "socp", cfg.lambda_tc, cfg.lambda_div, None),
+            ("Port-3_lora_cal5", "Cal-5", cfg, "socp", cfg.lambda_tc, cfg.lambda_div, None),
+        )
+        for s_name, s_cal, s_cfg, s_mode, s_ltc, s_ldiv, s_tau in single_lora_specs:
+            decs_single_lora = _evaluate_post_lora_portfolio_decisions(
+                mu_post=mu_single_lora,
+                sig_post=sig_single_lora,
+                y_fun_series=y_fun_single,
+                valid_mask_all=valid_mask_all,
+                daily_ret_all=daily_ret_all,
+                msg_vol_all=msg_vol_all,
+                t_val2=t_val2,
+                warmup_start=warmup_single,
+                horizon_lag=eff_h_single,
+                h_reb=h_reb,
+                cal_level=s_cal,
+                variant_cfg=s_cfg,
+                mode_override=s_mode,
+                lambda_tc=s_ltc,
+                lambda_div=s_ldiv,
+                tau_risk=s_tau,
+                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, s_name, n_assets),
+                cal_cache=single_lora_cal_cache,
+            )
+            strategy_specs.append((s_name, s_cal, decs_single_lora))
+
+        # 2) Trajectory-funnel Val-2 detached-radius LoRA adapter across Port-4/Port-5 family.
+        mu_traj_lora, sig_traj_lora, warmup_traj, traj_summary = _fit_val2_lora_and_adapt_series(
+            stitched_out=stitched_out,
+            mu_series=mu_traj,
+            sig_series=sig_traj,
+            y_fun_series=y_fun_traj,
+            valid_mask_all=valid_mask_all,
+            msg_vol_all=msg_vol_all,
+            h_repr_all=h_repr_all,
+            w_fun_series=w_fun_traj,
+            quantiles=quantiles,
+            t_val2=t_val2,
+            horizon_lag=h_len,
+            h_reb=h_reb,
+            cfg=cfg,
+        )
+        eff_tau_risk_lora = _resolve_effective_tau_risk(cfg)
+        traj_lora_cal_cache: dict[
+            tuple[CalibrationLevel, float],
+            tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]],
+        ] = {}
+        traj_lora_specs: tuple[tuple[str, CalibrationLevel], ...] = (
+            ("Port-4_lora_cal3", "Cal-3"),
+            ("Port-4_lora_cal4", "Cal-4"),
+            ("Port-5", "Cal-5"),
+        )
+        for t_name, t_cal in traj_lora_specs:
+            decs_traj_lora = _evaluate_post_lora_portfolio_decisions(
+                mu_post=mu_traj_lora,
+                sig_post=sig_traj_lora,
+                y_fun_series=y_fun_traj,
+                valid_mask_all=valid_mask_all,
+                daily_ret_all=daily_ret_all,
+                msg_vol_all=msg_vol_all,
+                t_val2=t_val2,
+                warmup_start=warmup_traj,
+                horizon_lag=h_len,
+                h_reb=h_reb,
+                cal_level=t_cal,
+                variant_cfg=cfg,
+                mode_override="socp",
+                lambda_tc=cfg.lambda_tc,
+                lambda_div=cfg.lambda_div,
+                tau_risk=eff_tau_risk_lora,
+                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, t_name, n_assets),
+                cal_cache=traj_lora_cal_cache,
+            )
+            strategy_specs.append((t_name, t_cal, decs_traj_lora))
+
+        single_horizon_lora_summary = {
+            **single_summary,
+            "factor_active_steps": int(single_summary["n_factor_active_steps"]),
+            "total_steps": int(single_summary["n_steps"]),
+            "delta_w_frobenius": float(single_summary["delta_w_fro_norm"]),
+        }
+        lora_summary_dict = {
+            **traj_summary,
+            "single_horizon_lora_summary": dict(single_horizon_lora_summary),
+        }
 
     # 6. Evaluate daily MTM paths and economic metrics across every cost_bps in cfg.cost_bps_grid.
     r_f_daily = float((1.0 + float(cfg.risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
@@ -2393,6 +2510,8 @@ def run_stage2_ablation_backtest(
         "portfolios": [s.to_dict() for s in summaries],
         "lora_summary": lora_summary_dict,
     }
+    if single_horizon_lora_summary is not None:
+        out_payload["single_horizon_lora_summary"] = dict(single_horizon_lora_summary)
     if return_daily_paths:
         out_payload["daily_paths"] = daily_paths
         out_payload["calibration_accum"] = calibration_accum
@@ -2404,25 +2523,23 @@ def run_stage2_ablation_backtest(
     return out_payload
 
 
-def _run_port5_val2_lora_pipeline(
+def _fit_val2_lora_and_adapt_series(
     *,
     stitched_out: Stage1Output,
-    mu_traj: np.ndarray,
-    sig_traj: np.ndarray,
-    y_fun_traj: np.ndarray,
+    mu_series: np.ndarray,
+    sig_series: np.ndarray,
+    y_fun_series: np.ndarray,
     valid_mask_all: np.ndarray,
-    daily_ret_all: np.ndarray,
     msg_vol_all: np.ndarray | None,
     h_repr_all: np.ndarray | None,
-    w_fun_traj: np.ndarray,
+    w_fun_series: np.ndarray,
     quantiles: Sequence[float],
     t_val2: int,
-    h_len: int,
+    horizon_lag: int,
     h_reb: int,
     cfg: Stage2Config,
-    initial_prev_simplex: np.ndarray | None = None,
-) -> tuple[list[_RebalanceDecision], dict[str, Any]]:
-    """Fit detached-radius Val-2 LoRA strictly on ``lora_idx``, recalibrate on ``Val-2_cal -> Test``, and solve Port-5."""
+) -> tuple[np.ndarray, np.ndarray, int, dict[str, Any]]:
+    """Fit detached-radius Val-2 LoRA strictly on ``lora_idx`` and adapt ``[warmup_start:]`` tail moments."""
     lora_idx, cal_warmup_idx = split_val2_lora_and_warmup(
         t_val2,
         lora_frac=cfg.lora_val2_frac,
@@ -2436,17 +2553,17 @@ def _run_port5_val2_lora_pipeline(
     if h_repr_all is None:
         resolved_h_repr = build_causal_forecast_h_repr(
             stitched_out,
-            sig_traj,
-            funnel_weights=w_fun_traj,
+            sig_series,
+            funnel_weights=w_fun_series,
             quantiles=quantiles,
             alpha=cfg.alpha,
             sigma_floor=cfg.sigma_floor,
         )
     else:
         resolved_h_repr = np.asarray(h_repr_all, dtype=np.float64)
-        if resolved_h_repr.ndim != 3 or resolved_h_repr.shape[:2] != mu_traj.shape:
+        if resolved_h_repr.ndim != 3 or resolved_h_repr.shape[:2] != mu_series.shape:
             raise ValueError(
-                f"Expected h_repr shape ({mu_traj.shape[0]}, {mu_traj.shape[1]}, d_in), got {resolved_h_repr.shape}"
+                f"Expected h_repr shape ({mu_series.shape[0]}, {mu_series.shape[1]}, d_in), got {resolved_h_repr.shape}"
             )
 
     # 1. Causal pre-LoRA calibration strictly within Val-2_lora [0..t_lora-1] to obtain detached radii r_fixed.
@@ -2454,8 +2571,8 @@ def _run_port5_val2_lora_pipeline(
     raw_lora_min_cov = min(int(cfg.min_cov_samples), max(12, 2 * int(cfg.n_factors)))
     eff_lora_min_cov = (
         raw_lora_min_cov
-        if t_lora >= h_len + raw_lora_min_cov
-        else max(2, min(raw_lora_min_cov, max(2, t_lora - h_len)))
+        if t_lora >= horizon_lag + raw_lora_min_cov
+        else max(2, min(raw_lora_min_cov, max(2, t_lora - horizon_lag)))
     )
     cfg_lora = dataclasses.replace(
         cfg,
@@ -2465,19 +2582,19 @@ def _run_port5_val2_lora_pipeline(
 
     msg_lora = msg_vol_all[lora_idx] if msg_vol_all is not None else None
     lora_steps, lora_covs = run_causal_calibration_ladder(
-        mu_traj[lora_idx],
-        sig_traj[lora_idx],
-        y_fun_traj[lora_idx],
+        mu_series[lora_idx],
+        sig_series[lora_idx],
+        y_fun_series[lora_idx],
         valid_mask=valid_mask_all[lora_idx],
         cal_level="Cal-5",
         cfg=cfg_lora,
         eval_start_idx=0,
-        horizon_lag=h_len,
+        horizon_lag=horizon_lag,
         msg_vol=msg_lora,
     )
 
     vm_lora = valid_mask_all[lora_idx]
-    start_lora_step = min(t_lora - 1, h_len + eff_lora_min_cov - 1) if t_lora > h_len else 0
+    start_lora_step = min(t_lora - 1, horizon_lag + eff_lora_min_cov - 1) if t_lora > horizon_lag else 0
     step_indices = [t for t in range(start_lora_step, t_lora, lora_stride) if bool(np.any(vm_lora[t]))]
     if not step_indices:
         step_indices = [t for t in range(0, t_lora, h_reb) if bool(np.any(vm_lora[t]))]
@@ -2493,12 +2610,12 @@ def _run_port5_val2_lora_pipeline(
         r_proj_lora, _ = calibrate_causal_projected_1d(
             lora_steps,
             lora_covs,
-            mu_traj[lora_idx],
-            y_fun_traj[lora_idx],
+            mu_series[lora_idx],
+            y_fun_series[lora_idx],
             valid_mask_slice=vm_lora,
             cfg=cfg_lora,
             eval_offset=0,
-            horizon_lag=h_len,
+            horizon_lag=horizon_lag,
             rebalance_every=h_reb,
             daily_ret_slice=None,
             mode_override="socp",
@@ -2514,9 +2631,9 @@ def _run_port5_val2_lora_pipeline(
     adapt_mu = bool(cfg.mean_mode == "shrunk_mu")
     adapter, fit_summary = fit_val2_detached_lora(
         h_repr_lora=resolved_h_repr[lora_idx],
-        mu_bar_lora=mu_traj[lora_idx],
-        sigma_bar_lora=sig_traj[lora_idx],
-        y_fun_lora=y_fun_traj[lora_idx],
+        mu_bar_lora=mu_series[lora_idx],
+        sigma_bar_lora=sig_series[lora_idx],
+        y_fun_lora=y_fun_series[lora_idx],
         b_std_steps=b_std_steps,
         psi_std_steps=psi_std_steps,
         r_fixed_steps=r_fixed_steps,
@@ -2540,58 +2657,15 @@ def _run_port5_val2_lora_pipeline(
     # 3. Freeze adapter and adapt [Val-2_cal, Test] starting strictly at min_idx = warmup_start.
     # Slicing from warmup_start enforces min_idx = int(cal_warmup_idx[0]) so post-adaptation conformal scores
     # on Val-2_cal -> Test are 100% exchangeable with adapted Test predictions.
-    mu_post = mu_traj.copy()
-    sig_post = sig_traj.copy()
+    mu_post = mu_series.copy()
+    sig_post = sig_series.copy()
     mu_adapted_tail, sig_adapted_tail = adapter.adapt_numpy(
         resolved_h_repr[warmup_start:],
-        mu_traj[warmup_start:],
-        sig_traj[warmup_start:],
+        mu_series[warmup_start:],
+        sig_series[warmup_start:],
     )
     mu_post[warmup_start:] = mu_adapted_tail
     sig_post[warmup_start:] = np.maximum(sig_adapted_tail, cfg.sigma_floor)
-
-    msg_tail = msg_vol_all[warmup_start:] if msg_vol_all is not None else None
-    steps_p5_all_raw, covs_p5_all = run_causal_calibration_ladder(
-        mu_post[warmup_start:],
-        sig_post[warmup_start:],
-        y_fun_traj[warmup_start:],
-        valid_mask=valid_mask_all[warmup_start:],
-        cal_level="Cal-5",
-        cfg=cfg,
-        eval_start_idx=0,
-        horizon_lag=h_len,
-        msg_vol=msg_tail,
-    )
-    # Shift step_idx from tail-relative indices back to global [Val-2, Test] indices.
-    steps_p5_all = [
-        dataclasses.replace(s, step_idx=int(s.step_idx) + warmup_start)
-        for s in steps_p5_all_raw
-    ]
-    eval_offset_p5 = t_val2 - warmup_start
-    steps_p5 = steps_p5_all[eval_offset_p5:]
-    covs_p5 = covs_p5_all[eval_offset_p5:]
-    eff_tau_risk = _resolve_effective_tau_risk(cfg)
-
-    decs_p5 = _build_stage2_rebalance_decisions(
-        steps_test=steps_p5,
-        covs_test=covs_p5,
-        mu_bar_all=mu_post,
-        y_fun_all=y_fun_traj,
-        valid_mask_all=valid_mask_all,
-        daily_ret_all=daily_ret_all,
-        test_start_idx=t_val2,
-        rebalance_every=h_reb,
-        cfg=cfg,
-        mode_override="socp",
-        lambda_tc=cfg.lambda_tc,
-        lambda_div=cfg.lambda_div,
-        tau_risk=eff_tau_risk,
-        initial_prev_simplex=initial_prev_simplex,
-        steps_all=steps_p5_all,
-        covs_all=covs_p5_all,
-        horizon_lag=h_len,
-        warmup_start_idx=warmup_start,
-    )
 
     b_fro_norms = [float(np.linalg.norm(b, ord="fro")) for b in b_std_steps]
     summary_out: dict[str, Any] = {
@@ -2604,7 +2678,185 @@ def _run_port5_val2_lora_pipeline(
         "mean_b_std_fro_norm": float(np.mean(b_fro_norms)) if b_fro_norms else 0.0,
         "lora_min_cov_samples": int(eff_lora_min_cov),
     }
+    return mu_post, sig_post, warmup_start, summary_out
+
+
+def _evaluate_post_lora_portfolio_decisions(
+    *,
+    mu_post: np.ndarray,
+    sig_post: np.ndarray,
+    y_fun_series: np.ndarray,
+    valid_mask_all: np.ndarray,
+    daily_ret_all: np.ndarray,
+    msg_vol_all: np.ndarray | None,
+    t_val2: int,
+    warmup_start: int,
+    horizon_lag: int,
+    h_reb: int,
+    cal_level: CalibrationLevel,
+    variant_cfg: Stage2Config,
+    mode_override: SOCPMode | None,
+    lambda_tc: float,
+    lambda_div: float,
+    tau_risk: float | None,
+    initial_prev_simplex: np.ndarray | None = None,
+    cal_cache: dict[
+        tuple[CalibrationLevel, float],
+        tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]],
+    ]
+    | None = None,
+) -> list[_RebalanceDecision]:
+    """Run causal post-adaptation recalibration on ``[warmup_start:]`` and solve Test portfolio decisions."""
+    eval_offset = int(t_val2) - int(warmup_start)
+    cache_key = (cal_level, float(variant_cfg.aci_gamma))
+    if cal_cache is not None and cache_key in cal_cache:
+        steps_all, covs_all = cal_cache[cache_key]
+    else:
+        msg_tail = msg_vol_all[warmup_start:] if msg_vol_all is not None else None
+        steps_all_raw, covs_all = run_causal_calibration_ladder(
+            mu_post[warmup_start:],
+            sig_post[warmup_start:],
+            y_fun_series[warmup_start:],
+            valid_mask=valid_mask_all[warmup_start:],
+            cal_level=cal_level,
+            cfg=variant_cfg,
+            eval_start_idx=(eval_offset if cal_level == "Cal-0" else 0),
+            horizon_lag=horizon_lag,
+            msg_vol=msg_tail,
+        )
+        # Shift step_idx from tail-relative indices back to global [Val-2, Test] indices.
+        steps_all = [
+            dataclasses.replace(s, step_idx=int(s.step_idx) + warmup_start)
+            for s in steps_all_raw
+        ]
+        if cal_cache is not None:
+            cal_cache[cache_key] = (steps_all, covs_all)
+
+    if cal_level == "Cal-0":
+        steps_test = steps_all
+        covs_test = covs_all
+        steps_all_arg: Sequence[ConformalSetStep] | None = None
+        covs_all_arg: Sequence[WoodburyFactorCovariance] | None = None
+    else:
+        steps_test = steps_all[eval_offset:]
+        covs_test = covs_all[eval_offset:]
+        steps_all_arg = steps_all
+        covs_all_arg = covs_all
+
+    return _build_stage2_rebalance_decisions(
+        steps_test=steps_test,
+        covs_test=covs_test,
+        mu_bar_all=mu_post,
+        y_fun_all=y_fun_series,
+        valid_mask_all=valid_mask_all,
+        daily_ret_all=daily_ret_all,
+        test_start_idx=t_val2,
+        rebalance_every=h_reb,
+        cfg=variant_cfg,
+        mode_override=mode_override,
+        lambda_tc=lambda_tc,
+        lambda_div=lambda_div,
+        tau_risk=tau_risk,
+        initial_prev_simplex=initial_prev_simplex,
+        steps_all=steps_all_arg,
+        covs_all=covs_all_arg,
+        horizon_lag=horizon_lag,
+        warmup_start_idx=warmup_start,
+    )
+
+
+def _run_port5_val2_lora_pipeline(
+    *,
+    stitched_out: Stage1Output,
+    mu_traj: np.ndarray,
+    sig_traj: np.ndarray,
+    y_fun_traj: np.ndarray,
+    valid_mask_all: np.ndarray,
+    daily_ret_all: np.ndarray,
+    msg_vol_all: np.ndarray | None,
+    h_repr_all: np.ndarray | None,
+    w_fun_traj: np.ndarray,
+    quantiles: Sequence[float],
+    t_val2: int,
+    h_len: int,
+    h_reb: int,
+    cfg: Stage2Config,
+    initial_prev_simplex: np.ndarray | None = None,
+) -> tuple[list[_RebalanceDecision], dict[str, Any]]:
+    """Fit detached-radius Val-2 LoRA strictly on ``lora_idx``, recalibrate on ``Val-2_cal -> Test``, and solve Port-5."""
+    mu_post, sig_post, warmup_start, summary_out = _fit_val2_lora_and_adapt_series(
+        stitched_out=stitched_out,
+        mu_series=mu_traj,
+        sig_series=sig_traj,
+        y_fun_series=y_fun_traj,
+        valid_mask_all=valid_mask_all,
+        msg_vol_all=msg_vol_all,
+        h_repr_all=h_repr_all,
+        w_fun_series=w_fun_traj,
+        quantiles=quantiles,
+        t_val2=t_val2,
+        horizon_lag=h_len,
+        h_reb=h_reb,
+        cfg=cfg,
+    )
+    decs_p5 = _evaluate_post_lora_portfolio_decisions(
+        mu_post=mu_post,
+        sig_post=sig_post,
+        y_fun_series=y_fun_traj,
+        valid_mask_all=valid_mask_all,
+        daily_ret_all=daily_ret_all,
+        msg_vol_all=msg_vol_all,
+        t_val2=t_val2,
+        warmup_start=warmup_start,
+        horizon_lag=h_len,
+        h_reb=h_reb,
+        cal_level="Cal-5",
+        variant_cfg=cfg,
+        mode_override="socp",
+        lambda_tc=cfg.lambda_tc,
+        lambda_div=cfg.lambda_div,
+        tau_risk=_resolve_effective_tau_risk(cfg),
+        initial_prev_simplex=initial_prev_simplex,
+    )
     return decs_p5, summary_out
+
+
+def _copy_lora_summary_dict(src: Mapping[str, Any]) -> dict[str, Any]:
+    """Deep-copy a (possibly nested) LoRA diagnostic summary mapping into plain ``dict`` containers."""
+    out: dict[str, Any] = {}
+    for k, v in src.items():
+        if isinstance(v, Mapping):
+            out[str(k)] = _copy_lora_summary_dict(v)
+        elif isinstance(v, list):
+            out[str(k)] = list(v)
+        else:
+            out[str(k)] = v
+    return out
+
+
+def _aggregate_lora_summary_dicts(lora_dicts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Recursively aggregate flat and nested LoRA diagnostic summary mappings across folds."""
+    agg: dict[str, Any] = {}
+    sum_int_keys = {"n_lora_bars", "n_cal_warmup_bars"}
+    for k, v0 in lora_dicts[0].items():
+        key = str(k)
+        if isinstance(v0, Mapping):
+            nested_list = [
+                cast(Mapping[str, Any], lr[k])
+                for lr in lora_dicts
+                if isinstance(lr.get(k), Mapping)
+            ]
+            if nested_list:
+                agg[key] = _aggregate_lora_summary_dicts(nested_list)
+        elif isinstance(v0, bool):
+            agg[key] = bool(v0)
+        elif key in sum_int_keys:
+            agg[key] = int(sum(int(lr[k]) for lr in lora_dicts if k in lr))
+        elif isinstance(v0, int):
+            agg[key] = round(float(np.mean([float(lr[k]) for lr in lora_dicts if k in lr])))
+        else:
+            agg[key] = float(np.mean([float(lr[k]) for lr in lora_dicts if k in lr]))
+    return agg
 
 
 def stitch_multifold_backtest_summaries(
@@ -2621,7 +2873,7 @@ def stitch_multifold_backtest_summaries(
         return (
             {str(k): dict(v) for k, v in single["calibration_ladder"].items()},
             [dict(p) for p in single["portfolios"]],
-            dict(single["lora_summary"]) if single.get("lora_summary") is not None else None,
+            _copy_lora_summary_dict(single["lora_summary"]) if single.get("lora_summary") is not None else None,
         )
 
     for idx, fr in enumerate(fold_results):
@@ -2786,19 +3038,9 @@ def stitch_multifold_backtest_summaries(
         for fr in fold_results
         if fr.get("lora_summary") is not None
     ]
-    agg_lora: dict[str, Any] | None = None
-    if lora_list:
-        agg_lora = {}
-        sum_int_keys = {"n_lora_bars", "n_cal_warmup_bars"}
-        for k, v0 in lora_list[0].items():
-            if isinstance(v0, bool):
-                agg_lora[k] = bool(v0)
-            elif k in sum_int_keys:
-                agg_lora[k] = int(sum(int(lr[k]) for lr in lora_list))
-            elif isinstance(v0, int):
-                agg_lora[k] = round(float(np.mean([float(lr[k]) for lr in lora_list])))
-            else:
-                agg_lora[k] = float(np.mean([float(lr[k]) for lr in lora_list]))
+    agg_lora: dict[str, Any] | None = (
+        _aggregate_lora_summary_dicts(lora_list) if lora_list else None
+    )
 
     return agg_cal, stitched_portfolios, agg_lora
 
