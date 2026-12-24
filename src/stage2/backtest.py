@@ -96,14 +96,14 @@ def ledoit_wolf_sharpe_bootstrap_pvalue(
     n_boot: int = 500,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """Circular block bootstrap test for annualized Sharpe difference (Ledoit & Wolf, 2008).
+    """Studentized circular block bootstrap test for annualized Sharpe difference (Ledoit & Wolf, 2008, Sec. 3.2).
 
     Parameters
     ----------
     ret_a, ret_b:
         Paired 1D daily excess return arrays ``[T]``.
     block_len:
-        Circular block length ``b >= 1`` (clamped to ``[1, T]``).
+        Circular block length ``b >= 1`` (clamped to ``[1, max(1, T // 2)]`` so ``K >= 2`` blocks).
     n_boot:
         Number of circular block bootstrap replications.
     seed:
@@ -142,30 +142,86 @@ def ledoit_wolf_sharpe_bootstrap_pvalue(
     if not math.isfinite(delta_obs) or abs(delta_obs) <= 1e-15:
         return 0.0, 1.0
 
-    b_len = min(max(1, int(block_len)), t_len)
+    v_mat = np.column_stack([a, b, a * a, b * b])  # [T, 4]
+    nu_hat = np.mean(v_mat, axis=0)
+    mu_a, mu_b, gam_a, gam_b = float(nu_hat[0]), float(nu_hat[1]), float(nu_hat[2]), float(nu_hat[3])
+    var_a = gam_a - mu_a * mu_a
+    var_b = gam_b - mu_b * mu_b
+    if var_a <= 1e-24 or var_b <= 1e-24:
+        return 0.0, 1.0
+
+    delta_raw = mu_a / math.sqrt(var_a) - mu_b / math.sqrt(var_b)
+    if not math.isfinite(delta_raw) or abs(delta_raw) <= 1e-15:
+        return 0.0, 1.0
+
+    va_15 = var_a**1.5
+    vb_15 = var_b**1.5
+    grad_f = np.array(
+        [
+            gam_a / va_15,
+            -gam_b / vb_15,
+            -0.5 * mu_a / va_15,
+            0.5 * mu_b / vb_15,
+        ],
+        dtype=np.float64,
+    )
+
+    b_len = min(max(1, int(block_len)), max(1, t_len // 2))
     n_reps = int(n_boot)
     n_blocks = math.ceil(t_len / b_len)
+    t_tilde = n_blocks * b_len
+
+    lag_l = min(b_len, t_len - 1)
+    g = (v_mat - nu_hat[None, :]) @ grad_f  # [T]
+    psi_obs = float(np.dot(g, g)) / float(t_len)
+    for j in range(1, lag_l + 1):
+        w_j = 1.0 - float(j) / float(lag_l + 1)
+        psi_obs += 2.0 * w_j * (float(np.dot(g[j:], g[:-j])) / float(t_len))
+    se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_len))
 
     rng = np.random.default_rng(int(seed))
     starts = rng.integers(0, t_len, size=(n_reps, n_blocks), dtype=np.int64)
-    offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
-    idx = ((starts[:, :, None] + offsets) % t_len).reshape(n_reps, n_blocks * b_len)[:, :t_len]
-    assert idx.shape == (n_reps, t_len)
+    idx_blk = (starts[:, :, None] + np.arange(b_len, dtype=np.int64)[None, None, :]) % t_len  # [M, K, b_len]
 
-    boot_a = a[idx]  # [n_reps, T]
-    boot_b = b[idx]  # [n_reps, T]
-    mean_ba = np.mean(boot_a, axis=1)
-    mean_bb = np.mean(boot_b, axis=1)
-    std_ba = np.std(boot_a, axis=1, ddof=1)
-    std_bb = np.std(boot_b, axis=1, ddof=1)
+    v_blk = v_mat[idx_blk]  # [M, K, b_len, 4]
+    nu_star = np.mean(v_blk, axis=(1, 2))  # [M, 4]
+    mu_a_s = nu_star[:, 0]
+    mu_b_s = nu_star[:, 1]
+    gam_a_s = nu_star[:, 2]
+    gam_b_s = nu_star[:, 3]
+    var_a_s = gam_a_s - mu_a_s * mu_a_s
+    var_b_s = gam_b_s - mu_b_s * mu_b_s
 
-    valid_draw = (std_ba > 1e-12) & (std_bb > 1e-12) & np.isfinite(std_ba) & np.isfinite(std_bb)
-    raw_delta_boot = _SQRT_252 * (
-        mean_ba / np.maximum(std_ba, 1e-12) - mean_bb / np.maximum(std_bb, 1e-12)
-    )
-    delta_boot = np.where(valid_draw, raw_delta_boot, delta_obs)
+    safe_va_s = np.maximum(var_a_s, 1e-24)
+    safe_vb_s = np.maximum(var_b_s, 1e-24)
+    delta_star = mu_a_s / np.sqrt(safe_va_s) - mu_b_s / np.sqrt(safe_vb_s)
 
-    exceed = int(np.sum(np.abs(delta_boot - delta_obs) >= abs(delta_obs)))
+    va_s_15 = safe_va_s**1.5
+    vb_s_15 = safe_vb_s**1.5
+    grad_star = np.column_stack(
+        [
+            gam_a_s / va_s_15,
+            -gam_b_s / vb_s_15,
+            -0.5 * mu_a_s / va_s_15,
+            0.5 * mu_b_s / vb_s_15,
+        ]
+    )  # [M, 4]
+
+    block_sums = np.sum(v_blk - nu_star[:, None, None, :], axis=2) / math.sqrt(float(b_len))  # [M, K, 4]
+    eta_mk = np.einsum("mkc,mc->mk", block_sums, grad_star)  # [M, K]
+    psi_star = np.mean(eta_mk * eta_mk, axis=1)  # [M]
+    se_star = np.sqrt(np.maximum(psi_star, 0.0) / float(t_tilde))  # [M]
+
+    if not math.isfinite(se_obs) or se_obs <= 1e-15:
+        valid_unstud = (var_a_s > 1e-24) & (var_b_s > 1e-24) & np.isfinite(delta_star)
+        diff_unstud = np.where(valid_unstud, np.abs(delta_star - delta_raw), abs(delta_raw))
+        exceed = int(np.sum(diff_unstud >= abs(delta_raw) - 1e-12))
+    else:
+        d_obs = abs(delta_raw) / se_obs
+        valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
+        d_star = np.where(valid_m, np.abs(delta_star - delta_raw) / np.maximum(se_star, 1e-15), d_obs)
+        exceed = int(np.sum(d_star >= d_obs - 1e-12))
+
     pval = float((1 + exceed) / (n_reps + 1))
     return delta_obs, float(np.clip(pval, 0.0, 1.0))
 
@@ -507,6 +563,7 @@ def _summarize_backtest_path(
     bootstrap_block_len: int,
     bootstrap_reps: int,
     seed: int,
+    lw_minvar_capped_excess_ret: np.ndarray | None = None,
 ) -> Stage2BacktestSummary:
     """Compute all mandatory ``Stage2BacktestSummary`` economic, risk, coverage, and p-value metrics."""
     r_net = np.asarray(net_returns, dtype=np.float64)
@@ -594,6 +651,16 @@ def _summarize_backtest_path(
         n_boot=bootstrap_reps,
         seed=seed + 17,
     )
+    if lw_minvar_capped_excess_ret is not None:
+        _, pval_lw_capped = ledoit_wolf_sharpe_bootstrap_pvalue(
+            excess,
+            lw_minvar_capped_excess_ret,
+            block_len=bootstrap_block_len,
+            n_boot=bootstrap_reps,
+            seed=seed + 31,
+        )
+    else:
+        pval_lw_capped = 1.0
 
     return Stage2BacktestSummary(
         strategy_name=strategy_name,
@@ -620,6 +687,7 @@ def _summarize_backtest_path(
         lw_pval_vs_lw_minvar=pval_lw,
         n_days=n_days,
         n_rebalances=n_reb,
+        lw_pval_vs_lw_minvar_capped=pval_lw_capped,
     )
 
 
@@ -1217,20 +1285,193 @@ def _build_stage2_rebalance_decisions(
     return decisions
 
 
+def _compute_causal_gjr_garch_vol(
+    daily_ret_all: np.ndarray,
+    valid_mask_all: np.ndarray,
+    test_start_idx: int,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Compute bundle-invariant causal GJR-GARCH(1,1) daily volatility ``[T_total, N]`` strictly from returns.
+
+    Fits per-asset stationary GJR-GARCH(1,1) parameters ``(alpha_i, gamma_i, beta_i)`` with variance targeting
+    ``omega_i = (1 - alpha_i - 0.5 * gamma_i - beta_i) * var_val2[i]`` strictly on ``Val-2``
+    (``daily_ret_all[:test_start_idx]``) via vectorized Gaussian QMLE grid search, then filters strictly
+    causally over ``t = 0 .. T_total - 1`` observing only ``r_{t-1} = daily_ret_all[t - 1]`` at step ``t >= 1``.
+    """
+    ret = np.asarray(daily_ret_all, dtype=np.float64)
+    vm = np.asarray(valid_mask_all, dtype=bool)
+    if ret.ndim != 2:
+        raise ValueError(f"Expected 2D daily_ret_all [T, N], got shape={ret.shape}")
+    t_total, n_assets = ret.shape
+    if vm.shape != (t_total, n_assets):
+        raise ValueError(f"Expected valid_mask_all shape {(t_total, n_assets)}, got {vm.shape}")
+    t_split = int(test_start_idx)
+    if not (0 <= t_split <= t_total):
+        raise ValueError(f"test_start_idx={test_start_idx} out of bounds [0, {t_total}]")
+    floor = float(sigma_floor)
+    if not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
+    floor_sq = floor * floor
+
+    if t_total == 0 or n_assets == 0:
+        return np.empty((t_total, n_assets), dtype=np.float64)
+
+    r_val2 = ret[:t_split]
+    vm_val2 = vm[:t_split]
+    valid_v2 = vm_val2 & np.isfinite(r_val2)
+    counts = np.sum(valid_v2, axis=0)  # [N]
+    safe_cnt = np.maximum(counts, 1)
+    r_v2_clean = np.where(valid_v2, r_val2, 0.0)
+    mean_v2 = np.sum(r_v2_clean, axis=0) / safe_cnt
+    centered_v2 = np.where(valid_v2, r_val2 - mean_v2[None, :], 0.0)
+    ss_centered = np.sum(centered_v2 * centered_v2, axis=0)
+    sum_sq_v2 = np.sum(r_v2_clean * r_v2_clean, axis=0)
+
+    var_raw = np.where(
+        counts >= 5,
+        ss_centered / np.maximum(counts - 1, 1),
+        np.where(counts >= 1, sum_sq_v2 / safe_cnt, floor_sq),
+    )
+    var_val2 = np.maximum(var_raw, floor_sq)  # [N]
+
+    grid_params: list[tuple[float, float, float]] = [
+        (a, g, b)
+        for a in (0.03, 0.06, 0.10)
+        for g in (0.0, 0.04, 0.08, 0.12)
+        for b in (0.80, 0.85, 0.90)
+        if (a + 0.5 * g + b) <= 0.985
+    ]
+    g_cnt = len(grid_params)
+    alpha_g = np.array([p[0] for p in grid_params], dtype=np.float64)  # [G]
+    gamma_g = np.array([p[1] for p in grid_params], dtype=np.float64)  # [G]
+    beta_g = np.array([p[2] for p in grid_params], dtype=np.float64)  # [G]
+    persist_g = alpha_g + 0.5 * gamma_g + beta_g
+    omega_g = (1.0 - persist_g)[:, None] * var_val2[None, :]  # [G, N]
+
+    h_g = np.broadcast_to(var_val2[None, :], (g_cnt, n_assets)).copy()  # [G, N]
+    ll = np.zeros((g_cnt, n_assets), dtype=np.float64)
+
+    for t in range(t_split):
+        if t >= 1:
+            v_prev = valid_v2[t - 1]
+            if np.any(v_prev):
+                r_prev = r_val2[t - 1, v_prev]
+                neg_prev = (r_prev < 0.0).astype(np.float64)
+                r_prev_sq = r_prev * r_prev
+                h_upd = (
+                    omega_g[:, v_prev]
+                    + (alpha_g[:, None] + gamma_g[:, None] * neg_prev[None, :]) * r_prev_sq[None, :]
+                    + beta_g[:, None] * h_g[:, v_prev]
+                )
+                h_g[:, v_prev] = np.maximum(h_upd, floor_sq)
+        v_curr = valid_v2[t]
+        if np.any(v_curr):
+            r_curr_sq = r_val2[t, v_curr] * r_val2[t, v_curr]
+            h_curr = h_g[:, v_curr]
+            ll[:, v_curr] += -0.5 * (np.log(h_curr) + r_curr_sq[None, :] / h_curr)
+
+    best_g = np.argmax(ll, axis=0)
+    enough_obs = counts >= 15
+    alpha_vec = np.where(enough_obs, alpha_g[best_g], 0.05)
+    gamma_vec = np.where(enough_obs, gamma_g[best_g], 0.08)
+    beta_vec = np.where(enough_obs, beta_g[best_g], 0.85)
+    omega_vec = (1.0 - alpha_vec - 0.5 * gamma_vec - beta_vec) * var_val2
+
+    h = np.empty((t_total, n_assets), dtype=np.float64)
+    h_cur = var_val2.copy()
+    h[0] = h_cur
+    valid_all = vm & np.isfinite(ret)
+    for t in range(1, t_total):
+        v_prev_all = valid_all[t - 1]
+        if np.any(v_prev_all):
+            rp = ret[t - 1, v_prev_all]
+            neg_p = (rp < 0.0).astype(np.float64)
+            h_next = (
+                omega_vec[v_prev_all]
+                + (alpha_vec[v_prev_all] + gamma_vec[v_prev_all] * neg_p) * (rp * rp)
+                + beta_vec[v_prev_all] * h_cur[v_prev_all]
+            )
+            h_cur[v_prev_all] = np.maximum(h_next, floor_sq)
+        h[t] = h_cur
+
+    return np.ascontiguousarray(np.maximum(np.sqrt(h), floor), dtype=np.float64)
+
+
+def _compute_causal_ewma20_vol(
+    daily_ret_all: np.ndarray,
+    valid_mask_all: np.ndarray,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Compute strictly causal 20-day EWMA daily volatility ``[T_total, N]`` (``span=20``, ``lam=19/21``)."""
+    ret = np.asarray(daily_ret_all, dtype=np.float64)
+    vm = np.asarray(valid_mask_all, dtype=bool)
+    if ret.ndim != 2:
+        raise ValueError(f"Expected 2D daily_ret_all [T, N], got shape={ret.shape}")
+    t_total, n_assets = ret.shape
+    if vm.shape != (t_total, n_assets):
+        raise ValueError(f"Expected valid_mask_all shape {(t_total, n_assets)}, got {vm.shape}")
+    floor = float(sigma_floor)
+    if not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
+    floor_sq = floor * floor
+
+    if t_total == 0 or n_assets == 0:
+        return np.empty((t_total, n_assets), dtype=np.float64)
+
+    lam = 19.0 / 21.0
+    one_minus_lam = 2.0 / 21.0
+    out = np.empty((t_total, n_assets), dtype=np.float64)
+    var_state = np.full(n_assets, floor_sq, dtype=np.float64)
+    initialized = np.zeros(n_assets, dtype=bool)
+    out[0] = floor
+
+    valid_all = vm & np.isfinite(ret)
+    for t in range(1, t_total):
+        v_prev = valid_all[t - 1]
+        if np.any(v_prev):
+            r_prev = ret[t - 1]
+            r_prev_sq = r_prev * r_prev
+            first = v_prev & (~initialized)
+            upd = v_prev & initialized
+            if np.any(first):
+                var_state[first] = np.maximum(r_prev_sq[first], floor_sq)
+                initialized[first] = True
+            if np.any(upd):
+                var_state[upd] = lam * var_state[upd] + one_minus_lam * r_prev_sq[upd]
+        out[t] = np.maximum(np.sqrt(np.maximum(var_state, 0.0)), floor)
+
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
 def _build_classical_baseline_decisions(
     baseline_name: ClassicalBaselineName,
     *,
     daily_ret_all: np.ndarray,
     valid_mask_all: np.ndarray,
-    step1_sigma_all: np.ndarray,
     test_start_idx: int,
     t_test: int,
     rebalance_every: int,
     cfg: Stage2Config,
+    gjr_sigma_all: np.ndarray | None = None,
+    ewma20_sigma_all: np.ndarray | None = None,
 ) -> list[_RebalanceDecision]:
     """Solve causal classical portfolio baselines using ``causal_calibration_indices(t, 1, cfg.cal_window)``."""
     n_assets = daily_ret_all.shape[1]
     decisions: list[_RebalanceDecision] = []
+
+    rp_sigma_panel: np.ndarray | None = None
+    if baseline_name == "gjr_garch_risk_parity":
+        rp_sigma_panel = (
+            gjr_sigma_all
+            if gjr_sigma_all is not None
+            else _compute_causal_gjr_garch_vol(daily_ret_all, valid_mask_all, test_start_idx, cfg.sigma_floor)
+        )
+    elif baseline_name == "ewma20_risk_parity":
+        rp_sigma_panel = (
+            ewma20_sigma_all
+            if ewma20_sigma_all is not None
+            else _compute_causal_ewma20_vol(daily_ret_all, valid_mask_all, cfg.sigma_floor)
+        )
 
     for local_t in range(0, t_test, rebalance_every):
         global_t = test_start_idx + local_t
@@ -1262,7 +1503,8 @@ def _build_classical_baseline_decisions(
         if baseline_name == "equal_weight_1_n" or m_act == 1:
             w_full = np.zeros(n_assets, dtype=np.float64)
             w_full[act_idx] = 1.0 / float(m_act)
-        elif baseline_name == "ledoit_wolf_min_var":
+        elif baseline_name in ("ledoit_wolf_min_var", "ledoit_wolf_min_var_capped"):
+            cap_w = 1.0 if baseline_name == "ledoit_wolf_min_var" else float(cfg.w_max)
             r_win = daily_ret_all[np.ix_(cal_idx, act_idx)]
             if r_win.shape[0] < 3 or float(np.var(r_win)) <= 1e-16:
                 w_full = np.zeros(n_assets, dtype=np.float64)
@@ -1271,8 +1513,9 @@ def _build_classical_baseline_decisions(
                 lw = LedoitWolf(store_precision=False).fit(r_win)
                 cov_full = np.eye(n_assets, dtype=np.float64) * (cfg.sigma_floor * cfg.sigma_floor)
                 cov_full[np.ix_(act_idx, act_idx)] = np.asarray(lw.covariance_, dtype=np.float64)
-                w_full = solve_min_variance_simplex(cov_full, active_mask=active_t, tol=cfg.solver_tol)
-        elif baseline_name == "gjr_garch_risk_parity":
+                w_full = solve_min_variance_simplex(cov_full, active_mask=active_t, tol=cfg.solver_tol, w_max=cap_w)
+        elif baseline_name in ("gjr_garch_risk_parity", "ewma20_risk_parity"):
+            assert rp_sigma_panel is not None
             r_win = daily_ret_all[np.ix_(cal_idx, act_idx)]
             corr_act = np.eye(m_act, dtype=np.float64)
             if r_win.shape[0] >= 3:
@@ -1287,18 +1530,20 @@ def _build_classical_baseline_decisions(
                     good_idx = np.flatnonzero(good)
                     corr_act[np.ix_(good_idx, good_idx)] = c_sub
             corr_shrunk = 0.90 * corr_act + 0.10 * np.eye(m_act, dtype=np.float64)
-            sig_act = np.maximum(step1_sigma_all[global_t, act_idx], cfg.sigma_floor)
+            sig_act = np.maximum(rp_sigma_panel[global_t, act_idx], cfg.sigma_floor)
             cov_act = (sig_act[:, None] * corr_shrunk) * sig_act[None, :]
             cov_full = np.eye(n_assets, dtype=np.float64) * (cfg.sigma_floor * cfg.sigma_floor)
             cov_full[np.ix_(act_idx, act_idx)] = cov_act
             w_full = solve_risk_parity_simplex(cov_full, active_mask=active_t, tol=cfg.solver_tol)
-        elif baseline_name == "hist_min_cvar":
+        elif baseline_name in ("hist_min_cvar", "hist_min_cvar_capped"):
+            cap_w = 1.0 if baseline_name == "hist_min_cvar" else float(cfg.w_max)
             r_win_full = daily_ret_all[cal_idx]
             w_full = solve_historical_min_cvar_simplex(
                 r_win_full,
                 active_mask=active_t,
                 alpha=0.05,
                 l2_reg=1e-5,
+                w_max=cap_w,
             )
         else:
             raise ValueError(f"Unknown classical baseline {baseline_name!r}")
@@ -1614,7 +1859,6 @@ def run_stage2_ablation_backtest(
     )
     targets_all = np.ascontiguousarray(np.concatenate([v2_y, te_y], axis=0), dtype=np.float64)
     valid_mask_all = np.ascontiguousarray(np.concatenate([v2_vm, te_vm], axis=0), dtype=bool)
-    sigma_h_all = np.ascontiguousarray(np.concatenate([v2_sig_h, te_sig_h], axis=0), dtype=np.float64)
     assert targets_all.shape == (t_total, n_assets, h_len)
     assert valid_mask_all.shape == (t_total, n_assets)
 
@@ -1691,6 +1935,11 @@ def run_stage2_ablation_backtest(
             needed_traj_cals.append(cl)
     if "Port-4" in resolved_port_levels and "Cal-5" not in needed_traj_cals:
         needed_traj_cals.append("Cal-5")
+    if cfg.include_port4_decomp:
+        for decomp_cl in ("Cal-4", "Cal-5"):
+            typed_decomp_cl = cast(CalibrationLevel, decomp_cl)
+            if typed_decomp_cl not in needed_traj_cals:
+                needed_traj_cals.append(typed_decomp_cl)
     if include_box_portfolios:
         for box_cl in ("Cal-1", "Cal-2"):
             typed_box = cast(CalibrationLevel, box_cl)
@@ -1755,22 +2004,37 @@ def run_stage2_ablation_backtest(
             if isinstance(raw_hold, Mapping):
                 holdings_in = raw_hold
 
-    # 4. Build rebalance decision streams for classical baselines (EW & LW-MinVar always built for LW p-values).
-    step1_sigma_all = _extract_step1_sigma(sigma_h_all, sigma_panel_all, sigma_floor=cfg.sigma_floor)
-    baseline_decisions: dict[ClassicalBaselineName, list[_RebalanceDecision]] = {}
-    baselines_to_solve: tuple[ClassicalBaselineName, ...] = (
-        CLASSICAL_BASELINES if include_baselines else ("equal_weight_1_n", "ledoit_wolf_min_var")
+    # 4. Build rebalance decision streams for classical baselines (EW & LW-MinVar uncapped/capped always built for LW p-values).
+    ref_baselines: tuple[ClassicalBaselineName, ...] = (
+        "equal_weight_1_n",
+        "ledoit_wolf_min_var",
+        "ledoit_wolf_min_var_capped",
     )
+    baselines_to_solve: tuple[ClassicalBaselineName, ...] = (
+        CLASSICAL_BASELINES if include_baselines else ref_baselines
+    )
+    gjr_sigma_all = (
+        _compute_causal_gjr_garch_vol(daily_ret_all, valid_mask_all, test_start_idx, cfg.sigma_floor)
+        if "gjr_garch_risk_parity" in baselines_to_solve
+        else None
+    )
+    ewma20_sigma_all = (
+        _compute_causal_ewma20_vol(daily_ret_all, valid_mask_all, cfg.sigma_floor)
+        if "ewma20_risk_parity" in baselines_to_solve
+        else None
+    )
+    baseline_decisions: dict[ClassicalBaselineName, list[_RebalanceDecision]] = {}
     for b_name in baselines_to_solve:
         baseline_decisions[b_name] = _build_classical_baseline_decisions(
             b_name,
             daily_ret_all=daily_ret_all,
             valid_mask_all=valid_mask_all,
-            step1_sigma_all=step1_sigma_all,
             test_start_idx=test_start_idx,
             t_test=t_test,
             rebalance_every=h_reb,
             cfg=cfg,
+            gjr_sigma_all=gjr_sigma_all,
+            ewma20_sigma_all=ewma20_sigma_all,
         )
 
     # 5. Build rebalance decision streams for Port-0..Port-5 (+ optional Cal-1/Cal-2 box portfolios).
@@ -1804,8 +2068,40 @@ def run_stage2_ablation_backtest(
 
     single_cal4_cache: tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]] | None = None
     lora_summary_dict: dict[str, Any] | None = None
+    decomp_added = False
+
+    def _append_port4_decomp() -> None:
+        for decomp_name, decomp_cal in (
+            ("Port-3b_funnel", cast(CalibrationLevel, "Cal-4")),
+            ("Port-3c_funnel_cal5", cast(CalibrationLevel, "Cal-5")),
+        ):
+            s_dec, c_dec = traj_cal_cache[decomp_cal]
+            s_dec_all, c_dec_all = traj_cal_all_cache[decomp_cal]
+            decs_decomp = _build_stage2_rebalance_decisions(
+                steps_test=s_dec,
+                covs_test=c_dec,
+                mu_bar_all=mu_traj,
+                y_fun_all=y_fun_traj,
+                valid_mask_all=valid_mask_all,
+                daily_ret_all=daily_ret_all,
+                test_start_idx=test_start_idx,
+                rebalance_every=h_reb,
+                cfg=cfg,
+                mode_override="socp",
+                lambda_tc=cfg.lambda_tc,
+                lambda_div=cfg.lambda_div,
+                tau_risk=None,
+                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, decomp_name, n_assets),
+                steps_all=s_dec_all,
+                covs_all=c_dec_all,
+                horizon_lag=h_len,
+            )
+            strategy_specs.append((decomp_name, decomp_cal, decs_decomp))
 
     for pl in resolved_port_levels:
+        if pl in ("Port-4", "Port-5") and cfg.include_port4_decomp and not decomp_added:
+            _append_port4_decomp()
+            decomp_added = True
         init_prev_pl = _extract_initial_prev_simplex(prev_simplex_in, pl, n_assets)
         if pl == "Port-0":
             s_p0, c_p0 = run_causal_calibration_ladder(
@@ -1907,6 +2203,9 @@ def run_stage2_ablation_backtest(
                 horizon_lag=eff_h_single,
             )
             strategy_specs.append((pl, "Cal-4", decs))
+            if pl == "Port-3" and cfg.include_port4_decomp and not decomp_added:
+                _append_port4_decomp()
+                decomp_added = True
 
         elif pl == "Port-4":
             s_c5, c_c5 = traj_cal_cache["Cal-5"]
@@ -1953,18 +2252,22 @@ def run_stage2_ablation_backtest(
             )
             strategy_specs.append(("Port-5", "Cal-5", decs_p5))
 
+    if cfg.include_port4_decomp and not decomp_added:
+        _append_port4_decomp()
+        decomp_added = True
+
     # 6. Evaluate daily MTM paths and economic metrics across every cost_bps in cfg.cost_bps_grid.
     r_f_daily = float((1.0 + float(cfg.risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
     ew_excess_by_cost: dict[float, np.ndarray] = {}
     lw_excess_by_cost: dict[float, np.ndarray] = {}
+    lw_capped_excess_by_cost: dict[float, np.ndarray] = {}
     ref_mtm_cache: dict[tuple[str, float], tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]] = {}
     terminal_holdings: dict[tuple[str, float], tuple[np.ndarray, float]] = {}
     terminal_prev_simplex: dict[str, np.ndarray] = {}
 
-    for ref_b in ("equal_weight_1_n", "ledoit_wolf_min_var"):
-        typed_ref = cast(ClassicalBaselineName, ref_b)
+    for ref_b in ref_baselines:
         term_simp_ref = _compute_terminal_simplex(
-            baseline_decisions[typed_ref],
+            baseline_decisions[ref_b],
             daily_ret_all,
             t_total,
             fallback_prev=_extract_initial_prev_simplex(prev_simplex_in, ref_b, n_assets),
@@ -2002,8 +2305,25 @@ def run_stage2_ablation_backtest(
         ref_mtm_cache[("ledoit_wolf_min_var", c_bps)] = (lw_ret, lw_steps, lw_term_r, lw_term_c)
         terminal_holdings[("ledoit_wolf_min_var", c_bps)] = (lw_term_r, lw_term_c)
 
+        lwc_init_r, lwc_init_c = _extract_initial_holdings(
+            holdings_in, "ledoit_wolf_min_var_capped", c_bps, n_assets
+        )
+        lwc_ret, lwc_steps, lwc_term_r, lwc_term_c = _simulate_daily_mtm_with_terminal(
+            baseline_decisions["ledoit_wolf_min_var_capped"],
+            daily_ret_test,
+            test_start_idx=test_start_idx,
+            rebalance_every=h_reb,
+            cost_bps=c_bps,
+            risk_free_annual=cfg.risk_free_annual,
+            initial_weights_risky=lwc_init_r,
+            initial_cash_weight=lwc_init_c,
+        )
+        ref_mtm_cache[("ledoit_wolf_min_var_capped", c_bps)] = (lwc_ret, lwc_steps, lwc_term_r, lwc_term_c)
+        terminal_holdings[("ledoit_wolf_min_var_capped", c_bps)] = (lwc_term_r, lwc_term_c)
+
         ew_excess_by_cost[c_bps] = ew_ret - r_f_daily
         lw_excess_by_cost[c_bps] = lw_ret - r_f_daily
+        lw_capped_excess_by_cost[c_bps] = lwc_ret - r_f_daily
 
     summaries: list[Stage2BacktestSummary] = []
     daily_paths: dict[tuple[str, float], dict[str, Any]] = {}
@@ -2046,6 +2366,7 @@ def run_stage2_ablation_backtest(
                     "step_outputs": step_outs,
                     "ew_excess_ret": ew_excess_by_cost[c_bps],
                     "lw_minvar_excess_ret": lw_excess_by_cost[c_bps],
+                    "lw_minvar_capped_excess_ret": lw_capped_excess_by_cost[c_bps],
                 }
             summaries.append(
                 _summarize_backtest_path(
@@ -2059,6 +2380,7 @@ def run_stage2_ablation_backtest(
                     risk_free_annual=cfg.risk_free_annual,
                     ew_excess_ret=ew_excess_by_cost[c_bps],
                     lw_minvar_excess_ret=lw_excess_by_cost[c_bps],
+                    lw_minvar_capped_excess_ret=lw_capped_excess_by_cost[c_bps],
                     bootstrap_block_len=cfg.bootstrap_block_len,
                     bootstrap_reps=cfg.bootstrap_reps,
                     seed=cfg.seed,
@@ -2128,6 +2450,19 @@ def _run_port5_val2_lora_pipeline(
             )
 
     # 1. Causal pre-LoRA calibration strictly within Val-2_lora [0..t_lora-1] to obtain detached radii r_fixed.
+    lora_stride = max(1, min(int(h_reb), 2))
+    raw_lora_min_cov = min(int(cfg.min_cov_samples), max(12, 2 * int(cfg.n_factors)))
+    eff_lora_min_cov = (
+        raw_lora_min_cov
+        if t_lora >= h_len + raw_lora_min_cov
+        else max(2, min(raw_lora_min_cov, max(2, t_lora - h_len)))
+    )
+    cfg_lora = dataclasses.replace(
+        cfg,
+        min_cov_samples=eff_lora_min_cov,
+        min_score_burnin=max(1, min(int(cfg.min_score_burnin), eff_lora_min_cov)),
+    )
+
     msg_lora = msg_vol_all[lora_idx] if msg_vol_all is not None else None
     lora_steps, lora_covs = run_causal_calibration_ladder(
         mu_traj[lora_idx],
@@ -2135,15 +2470,14 @@ def _run_port5_val2_lora_pipeline(
         y_fun_traj[lora_idx],
         valid_mask=valid_mask_all[lora_idx],
         cal_level="Cal-5",
-        cfg=cfg,
+        cfg=cfg_lora,
         eval_start_idx=0,
         horizon_lag=h_len,
         msg_vol=msg_lora,
     )
 
     vm_lora = valid_mask_all[lora_idx]
-    lora_stride = max(h_reb, h_len)
-    start_lora_step = h_len if t_lora > h_len else 0
+    start_lora_step = min(t_lora - 1, h_len + eff_lora_min_cov - 1) if t_lora > h_len else 0
     step_indices = [t for t in range(start_lora_step, t_lora, lora_stride) if bool(np.any(vm_lora[t]))]
     if not step_indices:
         step_indices = [t for t in range(0, t_lora, h_reb) if bool(np.any(vm_lora[t]))]
@@ -2162,7 +2496,7 @@ def _run_port5_val2_lora_pipeline(
             mu_traj[lora_idx],
             y_fun_traj[lora_idx],
             valid_mask_slice=vm_lora,
-            cfg=cfg,
+            cfg=cfg_lora,
             eval_offset=0,
             horizon_lag=h_len,
             rebalance_every=h_reb,
@@ -2259,12 +2593,16 @@ def _run_port5_val2_lora_pipeline(
         warmup_start_idx=warmup_start,
     )
 
+    b_fro_norms = [float(np.linalg.norm(b, ord="fro")) for b in b_std_steps]
     summary_out: dict[str, Any] = {
         **fit_summary.to_dict(),
         "adapt_mu": adapt_mu,
         "n_lora_bars": t_lora,
         "n_cal_warmup_bars": int(cal_warmup_idx.size),
         "cal_warmup_start_idx": warmup_start,
+        "n_factor_active_steps": int(sum(1 for fn in b_fro_norms if fn > 1e-8)),
+        "mean_b_std_fro_norm": float(np.mean(b_fro_norms)) if b_fro_norms else 0.0,
+        "lora_min_cov_samples": int(eff_lora_min_cov),
     }
     return decs_p5, summary_out
 
@@ -2349,6 +2687,26 @@ def stitch_multifold_backtest_summaries(
                 dtype=np.float64,
             )
 
+        stitched_lw_capped_excess: np.ndarray | None = None
+        if all("lw_minvar_capped_excess_ret" in fp for fp in matched):
+            stitched_lw_capped_excess = np.ascontiguousarray(
+                np.concatenate(
+                    [np.asarray(fp["lw_minvar_capped_excess_ret"], dtype=np.float64) for fp in matched],
+                    axis=0,
+                ),
+                dtype=np.float64,
+            )
+        else:
+            lw_cap_key = ("ledoit_wolf_min_var_capped", cost_bps)
+            if all(lw_cap_key in pm for pm in all_paths):
+                stitched_lw_capped_excess = np.ascontiguousarray(
+                    np.concatenate(
+                        [np.asarray(pm[lw_cap_key]["net_returns"], dtype=np.float64) - r_f_daily for pm in all_paths],
+                        axis=0,
+                    ),
+                    dtype=np.float64,
+                )
+
         summary = _summarize_backtest_path(
             strategy_name=strat_name,
             cal_level=str(p0["cal_level"]),
@@ -2360,6 +2718,7 @@ def stitch_multifold_backtest_summaries(
             risk_free_annual=cfg.risk_free_annual,
             ew_excess_ret=stitched_ew_excess,
             lw_minvar_excess_ret=stitched_lw_excess,
+            lw_minvar_capped_excess_ret=stitched_lw_capped_excess,
             bootstrap_block_len=cfg.bootstrap_block_len,
             bootstrap_reps=cfg.bootstrap_reps,
             seed=cfg.seed,
@@ -2444,9 +2803,16 @@ def stitch_multifold_backtest_summaries(
     return agg_cal, stitched_portfolios, agg_lora
 
 
+compute_causal_ewma20_vol = _compute_causal_ewma20_vol
+compute_causal_gjr_garch_vol = _compute_causal_gjr_garch_vol
+
 __all__ = [
+    "_compute_causal_ewma20_vol",
+    "_compute_causal_gjr_garch_vol",
     "build_causal_forecast_h_repr",
     "calibrate_causal_projected_1d",
+    "compute_causal_ewma20_vol",
+    "compute_causal_gjr_garch_vol",
     "extract_daily_simple_returns",
     "ledoit_wolf_sharpe_bootstrap_pvalue",
     "run_stage2_ablation_backtest",

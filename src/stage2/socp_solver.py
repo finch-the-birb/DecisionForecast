@@ -1035,8 +1035,11 @@ def solve_min_variance_simplex(
     *,
     active_mask: np.ndarray | None = None,
     tol: float = 1e-9,
+    w_max: float = 1.0,
 ) -> np.ndarray:
-    """Solve long-only global minimum-variance portfolio ``min_{w in Delta_N} 0.5 w^T Sigma w``."""
+    """Solve long-only capped minimum-variance portfolio ``min_{0 <= w <= w_max, sum(w)=1} 0.5 w^T Sigma w``."""
+    if isinstance(w_max, (bool, np.bool_)) or not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
+        raise ValueError(f"w_max must lie in (0, 1], got {w_max!r}")
     cov = np.asarray(cov_matrix, dtype=np.float64)
     if cov.ndim != 2 or cov.shape[0] != cov.shape[1] or cov.shape[0] == 0:
         raise ValueError(f"cov_matrix must be non-empty square [N, N], got shape={cov.shape}")
@@ -1048,6 +1051,12 @@ def solve_min_variance_simplex(
         out1 = np.zeros(n_assets, dtype=np.float64)
         out1[act_idx[0]] = 1.0
         return out1
+
+    eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(m))
+    if eff_w_max * float(m) <= 1.0 + 1e-15:
+        w_full = np.zeros(n_assets, dtype=np.float64)
+        w_full[act_idx] = 1.0 / float(m)
+        return w_full
 
     cov_sub = cov[np.ix_(act_idx, act_idx)]
     cov_sub = np.where(np.isfinite(cov_sub), cov_sub, 0.0)
@@ -1061,15 +1070,105 @@ def solve_min_variance_simplex(
     t_fista = 1.0
     lip = max(float(np.max(np.diag(sym_cov))), 1e-4)
 
+    if eff_w_max >= 1.0 - 1e-15:
+        for _ in range(30):
+            gy = sym_cov @ y
+            fy = 0.5 * float(np.dot(y, gy))
+            if float(np.dot(y, gy) - np.min(gy)) <= target_tol and np.all(y >= -1e-14):
+                w = project_simplex(y)
+                break
+            w_cand = w
+            for _ in range(25):
+                w_cand = project_simplex(y - gy / lip)
+                diff = w_cand - y
+                fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
+                if fc <= fy + float(np.dot(gy, diff)) + 0.5 * lip * float(np.dot(diff, diff)) + 1e-15:
+                    break
+                lip *= 2.0
+            if float(np.dot(y - w_cand, w_cand - w)) > 0.0:
+                t_next = 1.0
+                y = w_cand.copy()
+            else:
+                t_next = 0.5 * (1.0 + float(np.sqrt(1.0 + 4.0 * t_fista * t_fista)))
+                y = w_cand + ((t_fista - 1.0) / t_next) * (w_cand - w)
+            w = w_cand
+            t_fista = t_next
+            lip = max(lip * 0.85, 1e-6)
+
+        for _ in range(60):
+            gw = sym_cov @ w
+            fw = 0.5 * float(np.dot(w, gw))
+            dual_nu = float(np.dot(w, gw))
+            if dual_nu - float(np.min(gw)) <= target_tol:
+                break
+            pos = w > 1e-13
+            free = np.flatnonzero(pos | (gw < dual_nu - 0.1 * target_tol))
+            accepted = False
+            if free.size >= 2:
+                h_ff = sym_cov[np.ix_(free, free)].copy()
+                h_ff[np.diag_indices(free.size)] += 1e-12 * mean_diag
+                ones = np.ones(free.size, dtype=np.float64)
+                rhs = np.column_stack([gw[free], ones])
+                try:
+                    sol = np.linalg.solve(h_ff, rhs)
+                    v1, v2 = sol[:, 0], sol[:, 1]
+                    nu = -float(np.dot(ones, v1)) / max(float(np.dot(ones, v2)), 1e-18)
+                    d_free = -(v1 + nu * v2)
+                    alpha = 1.0
+                    for _ in range(25):
+                        w_sub = project_simplex(w[free] + alpha * d_free)
+                        w_cand = np.zeros_like(w)
+                        w_cand[free] = w_sub
+                        diff = w_cand - w
+                        directional = float(np.dot(gw, diff))
+                        if directional < 0.0:
+                            fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
+                            if fc <= fw + 1e-4 * directional + 1e-15:
+                                w = w_cand
+                                accepted = True
+                                break
+                        alpha *= 0.5
+                except np.linalg.LinAlgError:
+                    accepted = False
+            if not accepted:
+                step_lip = max(lip, 1e-4)
+                for _ in range(30):
+                    w_cand = project_simplex(w - gw / step_lip)
+                    diff = w_cand - w
+                    fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
+                    if fc <= fw + float(np.dot(gw, diff)) + 0.5 * step_lip * float(np.dot(diff, diff)) + 1e-15:
+                        w = w_cand
+                        lip = step_lip
+                        break
+                    step_lip *= 2.0
+
+        w_full = np.zeros(n_assets, dtype=np.float64)
+        w_full[act_idx] = project_simplex(w)
+        return w_full
+
+    def _solve_capped_sub_newton(idx: np.ndarray, grad_w: np.ndarray) -> np.ndarray:
+        h_ff = sym_cov[np.ix_(idx, idx)].copy()
+        h_ff[np.diag_indices(idx.size)] += 1e-12 * mean_diag
+        ones = np.ones(idx.size, dtype=np.float64)
+        rhs = np.column_stack([grad_w[idx], ones])
+        sol = np.linalg.solve(h_ff, rhs)
+        v1, v2 = sol[:, 0], sol[:, 1]
+        nu = -float(np.dot(ones, v1)) / max(float(np.dot(ones, v2)), 1e-18)
+        return -(v1 + nu * v2)
+
     for _ in range(30):
         gy = sym_cov @ y
         fy = 0.5 * float(np.dot(y, gy))
-        if float(np.dot(y, gy) - np.min(gy)) <= target_tol and np.all(y >= -1e-14):
-            w = project_simplex(y)
+        if (
+            _capped_simplex_fw_gap(y, gy, eff_w_max) <= target_tol
+            and np.all(y >= -1e-14)
+            and np.all(y <= eff_w_max + 1e-14)
+        ):
+            w = project_capped_simplex(y, eff_w_max)
             break
         w_cand = w
         for _ in range(25):
-            w_cand = project_simplex(y - gy / lip)
+            w_cand = project_capped_simplex(y - gy / lip, eff_w_max)
             diff = w_cand - y
             fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
             if fc <= fy + float(np.dot(gy, diff)) + 0.5 * lip * float(np.dot(diff, diff)) + 1e-15:
@@ -1085,55 +1184,83 @@ def solve_min_variance_simplex(
         t_fista = t_next
         lip = max(lip * 0.85, 1e-6)
 
+    all_idx = np.arange(m)
     for _ in range(60):
         gw = sym_cov @ w
         fw = 0.5 * float(np.dot(w, gw))
-        dual_nu = float(np.dot(w, gw))
-        if dual_nu - float(np.min(gw)) <= target_tol:
+        if _capped_simplex_fw_gap(w, gw, eff_w_max) <= target_tol:
             break
-        pos = w > 1e-13
-        free = np.flatnonzero(pos | (gw < dual_nu - 0.1 * target_tol))
+        at_lower = w <= 1e-13
+        at_upper = (w >= eff_w_max - 1e-13) & (~at_lower)
+        interior = (~at_lower) & (~at_upper)
+        if np.any(interior):
+            weights_int = w[interior] * (eff_w_max - w[interior])
+            sum_w_int = float(np.sum(weights_int))
+            dual_nu = (
+                float(np.average(gw[interior], weights=weights_int))
+                if sum_w_int > 0.0
+                else float(np.mean(gw[interior]))
+            )
+        else:
+            hi_u = float(np.max(gw[at_upper])) if np.any(at_upper) else float(np.min(gw))
+            lo_l = float(np.min(gw[at_lower])) if np.any(at_lower) else float(np.max(gw))
+            dual_nu = 0.5 * (hi_u + lo_l)
+
+        frozen_lower = at_lower & (gw >= dual_nu - 0.1 * target_tol)
+        frozen_upper = at_upper & (gw <= dual_nu + 0.1 * target_tol)
+        free = np.flatnonzero(~(frozen_lower | frozen_upper))
         accepted = False
         if free.size >= 2:
-            h_ff = sym_cov[np.ix_(free, free)].copy()
-            h_ff[np.diag_indices(free.size)] += 1e-12 * mean_diag
-            ones = np.ones(free.size, dtype=np.float64)
-            rhs = np.column_stack([gw[free], ones])
             try:
-                sol = np.linalg.solve(h_ff, rhs)
-                v1, v2 = sol[:, 0], sol[:, 1]
-                nu = -float(np.dot(ones, v1)) / max(float(np.dot(ones, v2)), 1e-18)
-                d_free = -(v1 + nu * v2)
-                alpha = 1.0
-                for _ in range(25):
-                    w_sub = project_simplex(w[free] + alpha * d_free)
-                    w_cand = np.zeros_like(w)
-                    w_cand[free] = w_sub
-                    diff = w_cand - w
-                    directional = float(np.dot(gw, diff))
-                    if directional < 0.0:
-                        fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
-                        if fc <= fw + 1e-4 * directional + 1e-15:
-                            w = w_cand
-                            accepted = True
-                            break
-                    alpha *= 0.5
+                d_free = _solve_capped_sub_newton(free, gw)
+                bad_out = (at_lower[free] & (d_free <= 0.0)) | (at_upper[free] & (d_free >= 0.0))
+                if np.any(bad_out):
+                    free = free[~bad_out]
+                    if free.size >= 2:
+                        d_free = _solve_capped_sub_newton(free, gw)
+                fixed_upper_idx = np.flatnonzero((~np.isin(all_idx, free)) & at_upper)
+                rem_mass = 1.0 - float(fixed_upper_idx.size) * eff_w_max
+                if free.size >= 2 and 1e-14 < rem_mass < float(free.size) * eff_w_max - 1e-14:
+                    alpha = 1.0
+                    cap_ratio = eff_w_max / rem_mass
+                    for _ in range(25):
+                        trial = w[free] + alpha * d_free
+                        w_sub = np.minimum(
+                            rem_mass * project_capped_simplex(trial / rem_mass, cap_ratio),
+                            eff_w_max,
+                        )
+                        w_cand = np.zeros_like(w)
+                        w_cand[fixed_upper_idx] = eff_w_max
+                        w_cand[free] = w_sub
+                        diff = w_cand - w
+                        directional = float(np.dot(gw, diff))
+                        if directional < 0.0:
+                            fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
+                            if fc <= fw + 1e-4 * directional + 1e-15:
+                                w = w_cand
+                                accepted = True
+                                break
+                        alpha *= 0.5
             except np.linalg.LinAlgError:
                 accepted = False
         if not accepted:
             step_lip = max(lip, 1e-4)
+            moved = False
             for _ in range(30):
-                w_cand = project_simplex(w - gw / step_lip)
+                w_cand = project_capped_simplex(w - gw / step_lip, eff_w_max)
                 diff = w_cand - w
                 fc = 0.5 * float(np.dot(w_cand, sym_cov @ w_cand))
                 if fc <= fw + float(np.dot(gw, diff)) + 0.5 * step_lip * float(np.dot(diff, diff)) + 1e-15:
+                    moved = float(np.max(np.abs(diff))) > 1e-16
                     w = w_cand
                     lip = step_lip
                     break
                 step_lip *= 2.0
+            if not moved:
+                break
 
     w_full = np.zeros(n_assets, dtype=np.float64)
-    w_full[act_idx] = project_simplex(w)
+    w_full[act_idx] = project_capped_simplex(w, eff_w_max)
     return w_full
 
 
@@ -1219,8 +1346,11 @@ def solve_historical_min_cvar_simplex(
     active_mask: np.ndarray | None = None,
     alpha: float = 0.05,
     l2_reg: float = 1e-5,
+    w_max: float = 1.0,
 ) -> np.ndarray:
-    """Solve Rockafellar & Uryasev (2000) historical sample Min-CVaR on ``Delta_N`` via smooth envelope FISTA."""
+    """Solve Rockafellar & Uryasev (2000) historical sample Min-CVaR on capped simplex via smooth envelope FISTA."""
+    if isinstance(w_max, (bool, np.bool_)) or not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
+        raise ValueError(f"w_max must lie in (0, 1], got {w_max!r}")
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
     if l2_reg < 0.0:
@@ -1242,6 +1372,12 @@ def solve_historical_min_cvar_simplex(
         out_ew = np.zeros(n_assets, dtype=np.float64)
         out_ew[act_idx] = 1.0 / float(m)
         return out_ew
+
+    eff_w_max = max(min(float(w_max), 1.0), 1.0 / float(m))
+    if eff_w_max * float(m) <= 1.0 + 1e-15:
+        w_full = np.zeros(n_assets, dtype=np.float64)
+        w_full[act_idx] = 1.0 / float(m)
+        return w_full
 
     rets_act = np.where(np.isfinite(rets[:, act_idx]), rets[:, act_idx], 0.0)  # [M, m]
     eps_hinge = 1e-4
@@ -1289,14 +1425,46 @@ def solve_historical_min_cvar_simplex(
     y = w.copy()
     t_fista = 1.0
     lip = max(eff_l2 + float(np.mean(rets_act * rets_act)) * float(m) / max(eps_hinge, 1e-4) * 1e-2, 1e-1)
-    for _ in range(150):
+    if eff_w_max >= 1.0 - 1e-15:
+        for _ in range(150):
+            fy, gy = eval_cvar_fg(y)
+            if float(np.dot(y, gy) - np.min(gy)) <= 1e-7 and np.all(y >= -1e-14):
+                w = project_simplex(y)
+                break
+            w_cand = w
+            for _ in range(25):
+                w_cand = project_simplex(y - gy / lip)
+                diff = w_cand - y
+                fc, _ = eval_cvar_fg(w_cand)
+                if fc <= fy + float(np.dot(gy, diff)) + 0.5 * lip * float(np.dot(diff, diff)) + 1e-14:
+                    break
+                lip *= 2.0
+            if float(np.dot(y - w_cand, w_cand - w)) > 0.0:
+                t_next = 1.0
+                y = w_cand.copy()
+            else:
+                t_next = 0.5 * (1.0 + float(np.sqrt(1.0 + 4.0 * t_fista * t_fista)))
+                y = w_cand + ((t_fista - 1.0) / t_next) * (w_cand - w)
+            w = w_cand
+            t_fista = t_next
+            lip = max(lip * 0.85, 1e-4)
+
+        w_full = np.zeros(n_assets, dtype=np.float64)
+        w_full[act_idx] = project_simplex(w)
+        return w_full
+
+    for _ in range(250):
         fy, gy = eval_cvar_fg(y)
-        if float(np.dot(y, gy) - np.min(gy)) <= 1e-7 and np.all(y >= -1e-14):
-            w = project_simplex(y)
+        if (
+            _capped_simplex_fw_gap(y, gy, eff_w_max) <= 1e-7
+            and np.all(y >= -1e-14)
+            and np.all(y <= eff_w_max + 1e-14)
+        ):
+            w = project_capped_simplex(y, eff_w_max)
             break
         w_cand = w
         for _ in range(25):
-            w_cand = project_simplex(y - gy / lip)
+            w_cand = project_capped_simplex(y - gy / lip, eff_w_max)
             diff = w_cand - y
             fc, _ = eval_cvar_fg(w_cand)
             if fc <= fy + float(np.dot(gy, diff)) + 0.5 * lip * float(np.dot(diff, diff)) + 1e-14:
@@ -1312,8 +1480,109 @@ def solve_historical_min_cvar_simplex(
         t_fista = t_next
         lip = max(lip * 0.85, 1e-4)
 
+    def eval_cvar_fgh(wv: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        losses = -(rets_act @ wv)
+        z, u, s = solve_zeta_1d(losses, zeta_cache[0])
+        zeta_cache[0] = z
+        val = z + scale * float(np.sum(0.5 * (s + u))) + 0.5 * eff_l2 * float(np.dot(wv, wv))
+        dh = 0.5 * (1.0 + u / s)
+        grad = -scale * (rets_act.T @ dh) + eff_l2 * wv
+        d2h = 0.5 * (eps_hinge * eps_hinge) / (s * s * s)
+        return val, grad, d2h
+
+    cvar_polish_tol = 1e-10
+    all_idx = np.arange(m)
+    for _ in range(40):
+        fw, gw, d2h = eval_cvar_fgh(w)
+        if _capped_simplex_fw_gap(w, gw, eff_w_max) <= cvar_polish_tol:
+            break
+        at_lower = w <= 1e-13
+        at_upper = (w >= eff_w_max - 1e-13) & (~at_lower)
+        interior = (~at_lower) & (~at_upper)
+        if np.any(interior):
+            weights_int = w[interior] * (eff_w_max - w[interior])
+            sum_w_int = float(np.sum(weights_int))
+            dual_nu = (
+                float(np.average(gw[interior], weights=weights_int))
+                if sum_w_int > 0.0
+                else float(np.mean(gw[interior]))
+            )
+        else:
+            hi_u = float(np.max(gw[at_upper])) if np.any(at_upper) else float(np.min(gw))
+            lo_l = float(np.min(gw[at_lower])) if np.any(at_lower) else float(np.max(gw))
+            dual_nu = 0.5 * (hi_u + lo_l)
+
+        frozen_lower = at_lower & (gw >= dual_nu - 0.1 * cvar_polish_tol)
+        frozen_upper = at_upper & (gw <= dual_nu + 0.1 * cvar_polish_tol)
+        free = np.flatnonzero(~(frozen_lower | frozen_upper))
+        accepted = False
+        if free.size >= 2:
+            sd2 = scale * d2h
+            fzz = float(np.sum(sd2))
+
+            def _solve_cvar_sub(idx: np.ndarray, grad_w: np.ndarray, sd2_vec: np.ndarray, fzz_val: float) -> np.ndarray:
+                r_sub = rets_act[:, idx]
+                h_ff = r_sub.T @ (sd2_vec[:, None] * r_sub)
+                if fzz_val > 1e-16:
+                    gwz = r_sub.T @ sd2_vec
+                    h_ff = h_ff - np.outer(gwz, gwz) / fzz_val
+                h_ff[np.diag_indices(idx.size)] += eff_l2 + 1e-12
+                ones = np.ones(idx.size, dtype=np.float64)
+                sol = np.linalg.solve(h_ff, np.column_stack([grad_w[idx], ones]))
+                v1, v2 = sol[:, 0], sol[:, 1]
+                nu = -float(np.dot(ones, v1)) / max(float(np.dot(ones, v2)), 1e-18)
+                return -(v1 + nu * v2)
+
+            try:
+                d_free = _solve_cvar_sub(free, gw, sd2, fzz)
+                bad_out = (at_lower[free] & (d_free <= 0.0)) | (at_upper[free] & (d_free >= 0.0))
+                if np.any(bad_out):
+                    free = free[~bad_out]
+                    if free.size >= 2:
+                        d_free = _solve_cvar_sub(free, gw, sd2, fzz)
+                fixed_upper_idx = np.flatnonzero((~np.isin(all_idx, free)) & at_upper)
+                rem_mass = 1.0 - float(fixed_upper_idx.size) * eff_w_max
+                if free.size >= 2 and 1e-14 < rem_mass < float(free.size) * eff_w_max - 1e-14:
+                    step_a = 1.0
+                    cap_ratio = eff_w_max / rem_mass
+                    for _ in range(25):
+                        trial = w[free] + step_a * d_free
+                        w_sub = np.minimum(
+                            rem_mass * project_capped_simplex(trial / rem_mass, cap_ratio),
+                            eff_w_max,
+                        )
+                        w_cand = np.zeros_like(w)
+                        w_cand[fixed_upper_idx] = eff_w_max
+                        w_cand[free] = w_sub
+                        diff = w_cand - w
+                        directional = float(np.dot(gw, diff))
+                        if directional < 0.0:
+                            fc, _ = eval_cvar_fg(w_cand)
+                            if fc <= fw + 1e-4 * directional + 1e-14:
+                                w = w_cand
+                                accepted = True
+                                break
+                        step_a *= 0.5
+            except np.linalg.LinAlgError:
+                accepted = False
+        if not accepted:
+            step_lip = max(lip, 1e-4)
+            moved = False
+            for _ in range(25):
+                w_cand = project_capped_simplex(w - gw / step_lip, eff_w_max)
+                diff = w_cand - w
+                fc, _ = eval_cvar_fg(w_cand)
+                if fc <= fw + float(np.dot(gw, diff)) + 0.5 * step_lip * float(np.dot(diff, diff)) + 1e-14:
+                    moved = float(np.max(np.abs(diff))) > 1e-16
+                    w = w_cand
+                    lip = step_lip
+                    break
+                step_lip *= 2.0
+            if not moved:
+                break
+
     w_full = np.zeros(n_assets, dtype=np.float64)
-    w_full[act_idx] = project_simplex(w)
+    w_full[act_idx] = project_capped_simplex(w, eff_w_max)
     return w_full
 
 

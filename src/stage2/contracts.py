@@ -32,8 +32,11 @@ PortfolioLevel = Literal["Port-0", "Port-1", "Port-2", "Port-3", "Port-4", "Port
 ClassicalBaselineName = Literal[
     "equal_weight_1_n",
     "ledoit_wolf_min_var",
+    "ledoit_wolf_min_var_capped",
     "gjr_garch_risk_parity",
+    "ewma20_risk_parity",
     "hist_min_cvar",
+    "hist_min_cvar_capped",
 ]
 MeanMode = Literal["risk_only", "shrunk_mu"]
 RadiusMode = Literal["projected_1d", "joint"]
@@ -58,8 +61,11 @@ PORTFOLIO_LEVELS: tuple[PortfolioLevel, ...] = (
 CLASSICAL_BASELINES: tuple[ClassicalBaselineName, ...] = (
     "equal_weight_1_n",
     "ledoit_wolf_min_var",
+    "ledoit_wolf_min_var_capped",
     "gjr_garch_risk_parity",
+    "ewma20_risk_parity",
     "hist_min_cvar",
+    "hist_min_cvar_capped",
 )
 MEAN_MODES: tuple[MeanMode, ...] = ("risk_only", "shrunk_mu")
 RADIUS_MODES: tuple[RadiusMode, ...] = ("projected_1d", "joint")
@@ -126,7 +132,8 @@ class Stage2Config:
     lora_trust_rho: float = 0.25
     lora_lr: float = 5e-3
     lora_epochs: int = 15
-    lora_val2_frac: float = 0.5
+    lora_val2_frac: float = 0.65
+    include_port4_decomp: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.cost_bps_grid, (str, bytes)) or not isinstance(self.cost_bps_grid, Sequence):
@@ -235,6 +242,8 @@ class Stage2Config:
             raise ValueError(
                 f"Require lora_epochs >= 1 and 0 < lora_val2_frac < 1, got ({self.lora_epochs}, {self.lora_val2_frac})"
             )
+        if not isinstance(self.include_port4_decomp, bool):
+            raise TypeError(f"include_port4_decomp must be a bool, got {self.include_port4_decomp!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration into a JSON/YAML-friendly dictionary."""
@@ -271,7 +280,12 @@ class Stage2Config:
             "lora_rank",
             "lora_epochs",
         }
-        bool_fields = {"hln_adjust", "adaptive_cov_shrinkage", "enable_port5_lora"}
+        bool_fields = {
+            "hln_adjust",
+            "adaptive_cov_shrinkage",
+            "enable_port5_lora",
+            "include_port4_decomp",
+        }
         str_fields = {
             "unified_cal_scale",
             "tail_mode",
@@ -372,6 +386,7 @@ class Stage2BacktestSummary:
     lw_pval_vs_lw_minvar: float
     n_days: int
     n_rebalances: int
+    lw_pval_vs_lw_minvar_capped: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize summary metrics into plain JSON-compatible primitives."""
@@ -398,6 +413,7 @@ class Stage2BacktestSummary:
             "avg_solver_ms": float(self.avg_solver_ms),
             "lw_pval_vs_ew": float(self.lw_pval_vs_ew),
             "lw_pval_vs_lw_minvar": float(self.lw_pval_vs_lw_minvar),
+            "lw_pval_vs_lw_minvar_capped": float(self.lw_pval_vs_lw_minvar_capped),
             "n_days": int(self.n_days),
             "n_rebalances": int(self.n_rebalances),
         }

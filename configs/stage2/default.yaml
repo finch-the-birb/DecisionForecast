@@ -56,4 +56,5 @@ lora_alpha: 4.0
 lora_trust_rho: 0.25
 lora_lr: 0.005
 lora_epochs: 15
-lora_val2_frac: 0.5
+lora_val2_frac: 0.65
+include_port4_decomp: false

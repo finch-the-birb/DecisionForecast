@@ -137,6 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable Port-5 detached-radius Val-2 LoRA adaptation and post-adaptation recalibration.",
     )
     parser.add_argument(
+        "--include-port4-decomp",
+        action="store_true",
+        help="Include Port-3b_funnel and Port-3c_funnel_cal5 single-factor decomposition steps.",
+    )
+    parser.add_argument(
         "--run-id",
         type=str,
         default="stage2_socp",
@@ -187,6 +192,8 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["radius_mode"] = str(args.radius_mode)
     if bool(args.enable_port5_lora):
         cfg_dict["enable_port5_lora"] = True
+    if bool(getattr(args, "include_port4_decomp", False)):
+        cfg_dict["include_port4_decomp"] = True
     if bool(args.synthetic_smoke) and cfg_path == _DEFAULT_CONFIG_PATH:
         cfg_dict["lora_epochs"] = min(int(cfg_dict["lora_epochs"]), 2)
         cfg_dict["solver_max_iter"] = min(int(cfg_dict["solver_max_iter"]), 80)
@@ -597,6 +604,7 @@ def _build_flat_summary_metrics(
         "n_factors": int(cfg.n_factors),
         "scale_ewma_lambda": float(cfg.scale_ewma_lambda),
         "enable_port5_lora": bool(cfg.enable_port5_lora),
+        "include_port4_decomp": bool(cfg.include_port4_decomp),
     }
 
     for cal_lvl, cal_rec in calibration_ladder.items():
@@ -616,14 +624,25 @@ def _build_flat_summary_metrics(
         flat[f"{prefix}_max_drawdown"] = float(rec["max_drawdown"])
         flat[f"{prefix}_cvar_5pct"] = float(rec["cvar_5pct"])
         flat[f"{prefix}_avg_turnover"] = float(rec["avg_one_way_turnover"])
+        flat[f"{prefix}_avg_n_eff"] = float(rec["avg_n_eff"])
+        flat[f"{prefix}_avg_leverage_c"] = float(rec["avg_leverage_c"])
         flat[f"{prefix}_joint_coverage"] = float(rec["joint_coverage"])
+        flat[f"{prefix}_portfolio_bound_coverage"] = float(rec["portfolio_bound_coverage"])
         flat[f"{prefix}_lw_pval_vs_ew"] = float(rec["lw_pval_vs_ew"])
+        flat[f"{prefix}_lw_pval_vs_lw_minvar"] = float(rec["lw_pval_vs_lw_minvar"])
+        flat[f"{prefix}_lw_pval_vs_lw_minvar_capped"] = float(rec.get("lw_pval_vs_lw_minvar_capped", 1.0))
 
     if lora_summary is not None:
         flat["lora_grad_norm_step0"] = float(lora_summary["grad_norm_step0"])
         flat["lora_initial_loss"] = float(lora_summary["initial_loss"])
         flat["lora_final_loss"] = float(lora_summary["final_loss"])
         flat["lora_delta_w_fro_norm"] = float(lora_summary["delta_w_fro_norm"])
+        if "n_steps" in lora_summary:
+            flat["lora_n_steps"] = int(lora_summary["n_steps"])
+        if "n_factor_active_steps" in lora_summary:
+            flat["lora_n_factor_active_steps"] = int(lora_summary["n_factor_active_steps"])
+        if "mean_b_std_fro_norm" in lora_summary:
+            flat["lora_mean_b_std_fro_norm"] = float(lora_summary["mean_b_std_fro_norm"])
 
     return flat
 

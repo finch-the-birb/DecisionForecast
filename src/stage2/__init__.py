@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from src.stage2.backtest import (
+    _compute_causal_ewma20_vol,
+    _compute_causal_gjr_garch_vol,
     build_causal_forecast_h_repr,
     calibrate_causal_projected_1d,
+    compute_causal_ewma20_vol,
+    compute_causal_gjr_garch_vol,
     extract_daily_simple_returns,
     ledoit_wolf_sharpe_bootstrap_pvalue,
     run_stage2_ablation_backtest,
@@ -91,11 +95,15 @@ __all__ = [
     "Stage2BacktestSummary",
     "Stage2Config",
     "WoodburyFactorCovariance",
+    "_compute_causal_ewma20_vol",
+    "_compute_causal_gjr_garch_vol",
     "aggregate_targets_funnel",
     "apply_causal_ewma_scale",
     "build_causal_forecast_h_repr",
     "calibrate_causal_projected_1d",
     "causal_calibration_indices",
+    "compute_causal_ewma20_vol",
+    "compute_causal_gjr_garch_vol",
     "compute_leverage_dial",
     "compute_quantile_spread_scale",
     "compute_trajectory_funnel_weights",

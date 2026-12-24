@@ -12,6 +12,7 @@ EXPERIMENT_ORCHESTRATOR_SPEC.md
 
 # Local research notes and paper drafts
 Articles/
+paper/
 
 # Data (FNSPID and caches) — root only. Do not use a bare `data/` pattern:
 # that also ignores src/data/ and configs/data/.
