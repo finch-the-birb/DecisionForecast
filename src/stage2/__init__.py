@@ -40,6 +40,7 @@ from src.stage2.contracts import (
 from src.stage2.covariance import (
     WoodburyFactorCovariance,
     aggregate_targets_funnel,
+    apply_causal_ewma_scale,
     causal_calibration_indices,
     compute_quantile_spread_scale,
     compute_trajectory_funnel_weights,
@@ -91,6 +92,7 @@ __all__ = [
     "Stage2Config",
     "WoodburyFactorCovariance",
     "aggregate_targets_funnel",
+    "apply_causal_ewma_scale",
     "build_causal_forecast_h_repr",
     "calibrate_causal_projected_1d",
     "causal_calibration_indices",

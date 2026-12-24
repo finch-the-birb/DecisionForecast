@@ -122,6 +122,58 @@ def compute_quantile_spread_scale(
     return out
 
 
+def apply_causal_ewma_scale(
+    sigma: np.ndarray,
+    *,
+    ewma_lambda: float,
+    valid_mask: np.ndarray | None = None,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Apply strictly causal per-asset EWMA temporal smoothing to conditional scales ``[T, N]`` float64."""
+    if isinstance(ewma_lambda, bool) or not math.isfinite(float(ewma_lambda)) or not (0.0 <= float(ewma_lambda) < 1.0):
+        raise ValueError(f"ewma_lambda must be finite and lie in [0, 1), got {ewma_lambda!r}")
+    if isinstance(sigma_floor, bool) or not math.isfinite(float(sigma_floor)) or float(sigma_floor) <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor!r}")
+    lam = float(ewma_lambda)
+    floor = float(sigma_floor)
+
+    arr = np.ascontiguousarray(sigma, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D sigma [T, N], got shape {arr.shape}")
+    t_len, n_assets = arr.shape
+    vm: np.ndarray | None = None
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool)
+        if vm.shape != (t_len, n_assets):
+            raise ValueError(f"Expected valid_mask shape {(t_len, n_assets)}, got {vm.shape}")
+
+    if lam == 0.0 or t_len == 0 or n_assets == 0:
+        return arr
+
+    obs_valid = np.isfinite(arr) if vm is None else (vm & np.isfinite(arr))
+    out = np.empty((t_len, n_assets), dtype=np.float64)
+    state = np.full(n_assets, floor, dtype=np.float64)
+    initialized = np.zeros(n_assets, dtype=bool)
+    one_minus_lam = 1.0 - lam
+
+    for t in range(t_len):
+        valid_t = obs_valid[t]
+        if np.any(valid_t):
+            s_t = np.maximum(np.where(valid_t, arr[t], floor), floor)
+            first_t = valid_t & (~initialized)
+            upd_t = valid_t & initialized
+            if np.any(first_t):
+                state[first_t] = s_t[first_t]
+                initialized[first_t] = True
+            if np.any(upd_t):
+                state[upd_t] = lam * state[upd_t] + one_minus_lam * s_t[upd_t]
+        out[t] = state
+
+    out = np.ascontiguousarray(np.maximum(out, floor), dtype=np.float64)
+    assert bool(np.all(np.isfinite(out)))
+    return out
+
+
 def extract_stage1_funnel_inputs(
     stage1_out: Stage1Output,
     *,
@@ -134,12 +186,20 @@ def extract_stage1_funnel_inputs(
     sigma_panel: np.ndarray | torch.Tensor | None = None,
     unified_cal_scale: str = "ewma_shared",
     sigma_floor: float = 1e-4,
+    scale_ewma_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract funnel-aggregated ``(mu_bar, sigma_bar, q_med_fun)`` in ``float64 [T, N]`` from ``Stage1Output``."""
     del unified_cal_scale  # Preserved in signature for backward compatibility; scale routing uses risk_scale_source.
     floor = float(sigma_floor)
     if not math.isfinite(floor) or floor <= 0.0:
         raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
+    if (
+        isinstance(scale_ewma_lambda, bool)
+        or not math.isfinite(float(scale_ewma_lambda))
+        or not (0.0 <= float(scale_ewma_lambda) < 1.0)
+    ):
+        raise ValueError(f"scale_ewma_lambda must be finite and lie in [0, 1), got {scale_ewma_lambda!r}")
+    ewma_lam = float(scale_ewma_lambda)
     if mean_mode not in MEAN_MODES:
         raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {mean_mode!r}")
     if not math.isfinite(mu_shrink_c) or float(mu_shrink_c) < 0.0:
@@ -174,7 +234,9 @@ def extract_stage1_funnel_inputs(
     else:
         mu_bar = np.ascontiguousarray(float(mu_shrink_c) * q_med_fun, dtype=np.float64)
 
+    used_quantile_spread = False
     if risk_scale_source == "quantile_spread":
+        used_quantile_spread = True
         raw_scale = compute_quantile_spread_scale(
             q_hat,
             quantiles=taus,
@@ -190,6 +252,7 @@ def extract_stage1_funnel_inputs(
                     f"Expected stage1_out.sigma_h shape {(t_len, n_assets, h_len)}, got {raw_scale.shape}"
                 )
         else:
+            used_quantile_spread = True
             raw_scale = compute_quantile_spread_scale(
                 q_hat,
                 quantiles=taus,
@@ -213,6 +276,33 @@ def extract_stage1_funnel_inputs(
     scale_clamped = np.where(np.isfinite(raw_scale), np.maximum(raw_scale, floor), floor)
     sigma_agg = np.tensordot(scale_clamped[:, :, nz], w[nz], axes=([2], [0]))
     sigma_bar = np.ascontiguousarray(np.maximum(sigma_agg, floor), dtype=np.float64)
+
+    if ewma_lam > 0.0:
+        raw_finite_2d = np.all(np.isfinite(raw_scale[:, :, nz]), axis=2)
+        if used_quantile_spread:
+            raw_finite_2d = raw_finite_2d & np.all(np.isfinite(q_hat[:, :, nz, :]), axis=(2, 3))
+        if stage1_out.valid_mask is not None:
+            vm_raw = (
+                stage1_out.valid_mask.detach().cpu().numpy()
+                if isinstance(stage1_out.valid_mask, torch.Tensor)
+                else np.asarray(stage1_out.valid_mask)
+            )
+            vm_arr = np.asarray(vm_raw, dtype=bool)
+            if vm_arr.ndim == 2 and vm_arr.shape == (t_len, n_assets):
+                vm_stage1 = vm_arr
+            elif vm_arr.ndim == 3 and vm_arr.shape == (t_len, n_assets, h_len):
+                vm_stage1 = np.all(vm_arr, axis=2)
+            else:
+                raise ValueError(
+                    f"Expected stage1_out.valid_mask shape {(t_len, n_assets)} or {(t_len, n_assets, h_len)}, "
+                    f"got {vm_arr.shape}"
+                )
+            vm_2d = vm_stage1 & raw_finite_2d
+        else:
+            vm_2d = raw_finite_2d
+        sigma_bar = apply_causal_ewma_scale(sigma_bar, ewma_lambda=ewma_lam, valid_mask=vm_2d, sigma_floor=floor)
+    else:
+        sigma_bar = apply_causal_ewma_scale(sigma_bar, ewma_lambda=0.0, sigma_floor=floor)
 
     assert mu_bar.shape == (t_len, n_assets)
     assert sigma_bar.shape == (t_len, n_assets)
@@ -629,6 +719,7 @@ def fit_causal_woodbury_covariance(
 __all__ = [
     "WoodburyFactorCovariance",
     "aggregate_targets_funnel",
+    "apply_causal_ewma_scale",
     "causal_calibration_indices",
     "compute_quantile_spread_scale",
     "compute_trajectory_funnel_weights",

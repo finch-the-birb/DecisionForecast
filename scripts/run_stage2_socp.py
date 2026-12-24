@@ -77,6 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override conditional risk scale source ('quantile_spread', 'sigma_h', or 'sigma_panel').",
     )
     parser.add_argument(
+        "--scale-ewma-lambda",
+        type=float,
+        default=None,
+        help="Override causal EWMA smoothing factor lambda in [0, 1) for Stage 2 conditional risk scale.",
+    )
+    parser.add_argument(
         "--mu-shrink-c",
         type=float,
         default=None,
@@ -164,6 +170,8 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["mean_mode"] = str(args.mean_mode)
     if args.risk_scale_source is not None:
         cfg_dict["risk_scale_source"] = str(args.risk_scale_source)
+    if getattr(args, "scale_ewma_lambda", None) is not None:
+        cfg_dict["scale_ewma_lambda"] = float(args.scale_ewma_lambda)
     if args.mu_shrink_c is not None:
         cfg_dict["mu_shrink_c"] = float(args.mu_shrink_c)
     if args.n_factors is not None:
@@ -587,6 +595,7 @@ def _build_flat_summary_metrics(
         "n_folds": int(n_folds),
         "rebalance_every": int(cfg.rebalance_every),
         "n_factors": int(cfg.n_factors),
+        "scale_ewma_lambda": float(cfg.scale_ewma_lambda),
         "enable_port5_lora": bool(cfg.enable_port5_lora),
     }
 

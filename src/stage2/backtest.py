@@ -1648,6 +1648,7 @@ def run_stage2_ablation_backtest(
         sigma_panel=sigma_panel_all,
         unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
+        scale_ewma_lambda=cfg.scale_ewma_lambda,
     )
     y_fun_traj = aggregate_targets_funnel(targets_all, w_fun_traj)
 
@@ -1664,6 +1665,7 @@ def run_stage2_ablation_backtest(
         sigma_panel=sigma_panel_all,
         unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
+        scale_ewma_lambda=cfg.scale_ewma_lambda,
     )
     y_fun_single = aggregate_targets_funnel(targets_all, w_fun_single)
 

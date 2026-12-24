@@ -95,6 +95,7 @@ class Stage2Config:
     funnel_beta: float = 0.85
     mean_mode: MeanMode = "risk_only"
     risk_scale_source: RiskScaleSource = "quantile_spread"
+    scale_ewma_lambda: float = 0.0
     mu_shrink_c: float = 0.25
     n_factors: int = 10
     psi_floor: float = 1e-4
@@ -175,6 +176,14 @@ class Stage2Config:
         if self.risk_scale_source not in RISK_SCALE_SOURCES:
             raise ValueError(
                 f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {self.risk_scale_source!r}"
+            )
+        if (
+            isinstance(self.scale_ewma_lambda, bool)
+            or not math.isfinite(self.scale_ewma_lambda)
+            or not (0.0 <= self.scale_ewma_lambda < 1.0)
+        ):
+            raise ValueError(
+                f"scale_ewma_lambda must be finite and lie in [0, 1), got {self.scale_ewma_lambda!r}"
             )
         if not math.isfinite(self.mu_shrink_c) or self.mu_shrink_c < 0.0:
             raise ValueError(f"mu_shrink_c must be finite and >= 0, got {self.mu_shrink_c}")
