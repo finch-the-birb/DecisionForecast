@@ -26,6 +26,7 @@ if [[ ! "${TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 PROJECT_DIR="${PROJECT_DIR:-/workspace/project}"
+BACKUP_DIR="${BACKUP_DIR:-}"
 LOG_DIR="${PROJECT_DIR}/artifacts/runs/${SESSION}/logs"
 LOG_FILE="${LOG_DIR}/train.log"
 EXIT_FILE="${LOG_DIR}/.exit_code"
@@ -48,6 +49,14 @@ rm -f "${EXIT_FILE}"
   printf '%q ' "$@"
   printf '> %q 2>&1\n' "${LOG_FILE}"
   printf 'rc=$?\n'
+  if [[ -n "${BACKUP_DIR}" ]]; then
+    printf 'if [[ -d %q ]]; then\n' "${BACKUP_DIR}"
+    printf '  mkdir -p %q\n' "${BACKUP_DIR}/${SESSION}"
+    printf '  for f in summary.json oos_report.json stage2_report.json; do\n'
+    printf '    [[ -f %q/"$f" ]] && cp -f %q/"$f" %q/"$f"\n' "${PROJECT_DIR}/artifacts/runs/${SESSION}" "${PROJECT_DIR}/artifacts/runs/${SESSION}" "${BACKUP_DIR}/${SESSION}"
+    printf '  done\n'
+    printf 'fi\n'
+  fi
   printf 'printf "%%s\\n" "$rc" > %q\n' "${EXIT_FILE}"
   printf 'exit "$rc"\n'
 } > "${RUNNER_FILE}"
