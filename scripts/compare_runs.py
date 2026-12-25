@@ -1,4 +1,5 @@
-"""Metric-agnostic Markdown table generator for summary.json and oos_report.json."""
+#!/usr/bin/env python3
+"""Metric-agnostic Markdown table generator for summary.json, oos_report.json, and stage2_report.json."""
 
 from __future__ import annotations
 
@@ -291,16 +292,115 @@ def build_oos_report_table(
     return "\n".join(lines)
 
 
+def build_stage2_report_table(
+    paths: list[Path],
+    metric_keys: list[str] | None = None,
+    sort_by: str | None = None,
+    cal_level: str | None = None,
+) -> str:
+    if not paths:
+        return "_No stage2_report.json files found._"
+
+    meta_fields = {"strategy_name", "cal_level", "cost_bps", "rebalance_every", "mean_mode"}
+    by_strategy: dict[str, dict[str, list[float]]] = {}
+    counts: dict[str, int] = {}
+
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        portfolios = payload.get("portfolios") if isinstance(payload, dict) else None
+        if not isinstance(portfolios, list):
+            continue
+        for entry in portfolios:
+            if not isinstance(entry, dict):
+                continue
+            entry_cal = str(entry.get("cal_level", "")).strip()
+            if cal_level is not None and entry_cal != cal_level:
+                continue
+            strat = str(entry.get("strategy_name") or "unknown").strip()
+            cost = entry.get("cost_bps")
+            reb = entry.get("rebalance_every")
+            mmode = entry.get("mean_mode")
+            key_parts = [strat]
+            if entry_cal:
+                key_parts.append(entry_cal)
+            if cost is not None:
+                key_parts.append(f"c{cost}")
+            if reb is not None:
+                key_parts.append(f"r{reb}")
+            if mmode:
+                key_parts.append(str(mmode))
+            skey = " | ".join(key_parts)
+            counts[skey] = counts.get(skey, 0) + 1
+            bucket = by_strategy.setdefault(skey, {})
+            for k, v in entry.items():
+                if k in meta_fields:
+                    continue
+                if _is_finite_number(v):
+                    bucket.setdefault(str(k), []).append(float(v))
+
+    if not by_strategy:
+        return "_No valid portfolio entries found in stage2_report.json._"
+
+    columns = (
+        sorted({k for m in by_strategy.values() for k in m})
+        if metric_keys is None
+        else metric_keys
+    )
+    strat_names = sorted(
+        by_strategy,
+        key=lambda name: (
+            (0, statistics.mean(by_strategy[name][sort_by]), name)
+            if sort_by and sort_by in by_strategy[name]
+            else (1, 0.0, name)
+        ),
+    )
+
+    headers = ["strategy", "n_reports", *columns]
+    lines = [
+        "| " + " | ".join(_escape_md(h) for h in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for name in strat_names:
+        row = [
+            _escape_md(name),
+            str(counts[name]),
+            *(_format_mean_std(by_strategy[name].get(col, [])) for col in columns),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Markdown tables from Runpod summary.json or oos_report.json."
+        description="Generate Markdown tables from summary.json, oos_report.json, or stage2_report.json."
     )
-    parser.add_argument("--runs", nargs="+", default=None, help="Summary paths, run dirs, or globs.")
+    parser.add_argument(
+        "--runs",
+        "--summary-glob",
+        dest="runs",
+        nargs="+",
+        default=None,
+        help="Summary paths, run dirs, or globs.",
+    )
     parser.add_argument(
         "--oos-report",
         nargs="+",
         default=None,
         help="One or more oos_report.json paths, run dirs, or globs (aggregates across seeds).",
+    )
+    parser.add_argument(
+        "--stage2-report",
+        nargs="+",
+        default=None,
+        help="One or more stage2_report.json paths, run dirs, or globs (aggregates portfolios across seeds).",
+    )
+    parser.add_argument(
+        "--cal-level",
+        default=None,
+        help="Optional cal_level filter for --stage2-report.",
     )
     parser.add_argument(
         "--aggregate-seeds",
@@ -316,6 +416,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.metrics is not None
         else None
     )
+
+    if args.stage2_report is not None:
+        s2_paths = discover_paths(args.stage2_report, default_filename="stage2_report.json")
+        print(
+            build_stage2_report_table(
+                s2_paths,
+                metric_keys=metric_keys,
+                sort_by=args.sort_by,
+                cal_level=args.cal_level,
+            )
+        )
+        return 0
 
     if args.oos_report is not None:
         oos_paths = discover_paths(args.oos_report, default_filename="oos_report.json")

@@ -861,6 +861,7 @@ dev = [
     { name = "mypy" },
     { name = "pymupdf" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 
@@ -887,6 +888,7 @@ dev = [
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pymupdf", specifier = ">=2.2" },
     { name = "pytest", specifier = ">=8.0.0" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "ruff", specifier = ">=0.17.6" },
 ]
 
