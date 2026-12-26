@@ -27,6 +27,12 @@ from src.stage2 import (
     run_stage2_ablation_backtest,
     stitch_multifold_backtest_summaries,
 )
+from src.stage2.backtest import (
+    get_default_tbill_rf_daily,
+    load_rf_daily_csv,
+    resolve_delisting_haircut_map,
+)
+from src.stage2.contracts import LORA_FIT_SPLITS
 from src.utils.run_summary import classify_exception_status, write_run_summary
 
 log = logging.getLogger("run_stage2_socp")
@@ -147,6 +153,86 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate Val-2 detached-radius LoRA across Cal-0, Cal-3, Cal-4, Cal-5 for single-horizon (Port-0..3) and trajectory-funnel (Port-4/5) portfolios.",
     )
     parser.add_argument(
+        "--execution-lag-bars",
+        type=int,
+        choices=(0, 1),
+        default=None,
+        help="Execution lag in trading bars (0=same-bar T+0, 1=live-implementable T+1 close execution).",
+    )
+    parser.add_argument(
+        "--rf-daily-csv",
+        type=Path,
+        default=None,
+        help="Path to daily 3M T-bill CSV (supports rf_daily, rf, or FRED DGS3MO columns).",
+    )
+    parser.add_argument(
+        "--use-default-tbill-rf",
+        action="store_true",
+        help="Use built-in approximate 2021-2023 US 3M T-bill (FRED DGS3MO) daily rate curve.",
+    )
+    parser.add_argument(
+        "--exit-taxonomy-json",
+        type=Path,
+        default=None,
+        help="Path to JSON mapping ticker symbols to exit causes/exchanges or explicit delisting haircuts.",
+    )
+    parser.add_argument(
+        "--delisting-haircut",
+        type=float,
+        default=None,
+        help="Default scalar terminal delisting haircut in [-1, 0] for permanently untradable transitions.",
+    )
+    parser.add_argument(
+        "--lora-fit-split",
+        choices=LORA_FIT_SPLITS,
+        default=None,
+        help="Split used to fit detached-radius LoRA ('val1' or 'val2').",
+    )
+    parser.add_argument(
+        "--lora-lambda-real",
+        type=float,
+        default=None,
+        help="Fisher-consistent 1-homogeneous realized-risk shrinkage weight lambda_real in [0, 1].",
+    )
+    parser.add_argument(
+        "--use-radius-pid",
+        action="store_true",
+        help="Enable residue-class Delayed Radius-Space Conformal PID for 1D projected calibration.",
+    )
+    parser.add_argument(
+        "--radius-pid-lr",
+        type=float,
+        default=None,
+        help="Step size eta_PID > 0 for Delayed Radius-Space Conformal PID.",
+    )
+    parser.add_argument(
+        "--use-ito-drift",
+        action="store_true",
+        help="Apply Ito +0.5*sigma^2 log-to-simple drift correction in shrunk_mu mode.",
+    )
+    parser.add_argument(
+        "--include-trailing-mtm",
+        action="store_true",
+        help="Include H-1 trailing late-December daily returns per fold for continuous 752-day OOS MTM.",
+    )
+    parser.add_argument(
+        "--calendar-gap-bars",
+        type=int,
+        default=None,
+        help="Optional explicit calendar gap between Val-2 and Test when embargo_predictions.pt is absent.",
+    )
+    parser.add_argument(
+        "--nested-val2-select",
+        action="store_true",
+        help="Select (rebalance_every, scale_ewma_lambda, n_factors) strictly on inner Val-2 split per fold.",
+    )
+    parser.add_argument(
+        "--bootstrap-reps",
+        type=int,
+        default=None,
+        help="Override circular block bootstrap replications for LW and Romano-Wolf tests.",
+    )
+    parser.add_argument(
         "--run-id",
         type=str,
         default="stage2_socp",
@@ -201,10 +287,27 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["include_port4_decomp"] = True
     if bool(getattr(args, "enable_lora_all_cals", False)):
         cfg_dict["enable_lora_all_cals"] = True
+    if getattr(args, "execution_lag_bars", None) is not None:
+        cfg_dict["execution_lag_bars"] = int(args.execution_lag_bars)
+    if getattr(args, "delisting_haircut", None) is not None:
+        cfg_dict["delisting_haircut"] = float(args.delisting_haircut)
+    if getattr(args, "lora_fit_split", None) is not None:
+        cfg_dict["lora_fit_split"] = str(args.lora_fit_split)
+    if getattr(args, "lora_lambda_real", None) is not None:
+        cfg_dict["lora_lambda_real"] = float(args.lora_lambda_real)
+    if bool(getattr(args, "use_radius_pid", False)):
+        cfg_dict["use_radius_pid"] = True
+    if getattr(args, "radius_pid_lr", None) is not None:
+        cfg_dict["radius_pid_lr"] = float(args.radius_pid_lr)
+    if bool(getattr(args, "use_ito_drift", False)):
+        cfg_dict["use_ito_drift"] = True
+    if getattr(args, "bootstrap_reps", None) is not None:
+        cfg_dict["bootstrap_reps"] = int(args.bootstrap_reps)
     if bool(args.synthetic_smoke) and cfg_path == _DEFAULT_CONFIG_PATH:
         cfg_dict["lora_epochs"] = min(int(cfg_dict["lora_epochs"]), 2)
         cfg_dict["solver_max_iter"] = min(int(cfg_dict["solver_max_iter"]), 80)
-        cfg_dict["bootstrap_reps"] = min(int(cfg_dict["bootstrap_reps"]), 200)
+        if getattr(args, "bootstrap_reps", None) is None:
+            cfg_dict["bootstrap_reps"] = min(int(cfg_dict["bootstrap_reps"]), 200)
 
     return Stage2Config.from_mapping(cfg_dict)
 
@@ -365,6 +468,90 @@ def _resolve_ticker_exclusions(
     return list(requested), excl_indices
 
 
+def _resolve_optional_bundle_path(fold_dir: Path, candidates: Sequence[str]) -> Path | None:
+    for name in candidates:
+        p = fold_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+def _extract_bundle_date_idx(bundle: Mapping[str, Any], expected_len: int) -> np.ndarray | None:
+    for key in ("date_idx", "end_idx", "origin_idx"):
+        raw = bundle.get(key)
+        if raw is not None:
+            arr = _to_numpy(raw, dtype=np.int64).reshape(-1)
+            if arr.shape == (expected_len,):
+                return arr
+    return None
+
+
+def _extract_bundle_dates(bundle: Mapping[str, Any], expected_len: int) -> list[str] | None:
+    raw = bundle.get("dates")
+    if raw is None:
+        return None
+    if isinstance(raw, np.ndarray):
+        items = raw.reshape(-1).tolist()
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = list(raw)
+    else:
+        return None
+    if len(items) == expected_len:
+        return [str(x).strip()[:10] for x in items]
+    return None
+
+
+def _load_optional_split_bundle(
+    path: Path | None,
+    *,
+    quantiles: Sequence[float],
+    cfg: Stage2Config,
+    n_assets: int,
+    excl_idx: Sequence[int],
+) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    bundle = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(bundle, Mapping):
+        return None
+    q_key = "preds" if "preds" in bundle else "q_hat"
+    if q_key not in bundle or "targets" not in bundle:
+        return None
+    q_arr = _to_numpy(bundle[q_key], dtype=np.float64)
+    y_arr = _to_numpy(bundle["targets"], dtype=np.float64)
+    if q_arr.ndim != 4 or q_arr.shape[1] != n_assets:
+        raise ValueError(f"Optional bundle {path} shape mismatch: {q_arr.shape} vs n_assets={n_assets}")
+    t_len = int(q_arr.shape[0])
+    vm = (
+        _to_numpy(bundle["valid_mask"], dtype=bool)
+        if bundle.get("valid_mask") is not None
+        else np.ones((t_len, n_assets), dtype=bool)
+    )
+    if excl_idx:
+        vm = vm.copy()
+        vm[:, list(excl_idx)] = False
+    sig_h, sig_panel = _derive_sigma_h_from_bundle(
+        bundle, q_arr, quantiles=quantiles, alpha=cfg.alpha, sigma_floor=cfg.sigma_floor
+    )
+    msg_raw = bundle.get("msg_vol")
+    msg_vol = _to_numpy(msg_raw, dtype=np.float64) if msg_raw is not None else None
+    h_raw = bundle.get("h_repr")
+    h_repr = _to_numpy(h_raw, dtype=np.float64) if h_raw is not None else None
+    return {
+        "out": Stage1Output(
+            q_hat=torch.from_numpy(q_arr),
+            sigma_h=torch.from_numpy(sig_h),
+            valid_mask=torch.from_numpy(vm),
+        ),
+        "targets": y_arr,
+        "valid_mask": vm,
+        "sigma_panel": sig_panel,
+        "msg_vol": msg_vol,
+        "h_repr": h_repr,
+        "date_idx": _extract_bundle_date_idx(bundle, t_len),
+    }
+
+
 def _load_fold_inputs(
     fold_dir: Path,
     cfg: Stage2Config,
@@ -372,7 +559,7 @@ def _load_fold_inputs(
     exclude_tickers: Sequence[str] | None = None,
     universe_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Load ``val2_predictions.pt`` and ``test_predictions.pt`` from ``fold_dir`` into ``Stage1Output`` pairs."""
+    """Load ``val2_predictions.pt``, ``test_predictions.pt``, and optional ``val1``/``embargo`` bundles."""
     val2_path = _resolve_val2_bundle_path(fold_dir)
     test_path = fold_dir / "test_predictions.pt"
     if not test_path.is_file():
@@ -418,8 +605,21 @@ def _load_fold_inputs(
     if v2_q.shape[1] != te_q.shape[1]:
         raise ValueError(f"Val-2 and Test n_assets mismatch in {fold_dir}: {v2_q.shape[1]} vs {te_q.shape[1]}")
 
+    n_assets = int(v2_q.shape[1])
+    tickers: list[str] | None = None
+    if test_bundle.get("tickers") is not None:
+        tickers = _extract_ticker_sequence(test_bundle["tickers"], source_desc="test_bundle['tickers']")
+    elif val2_bundle.get("tickers") is not None:
+        tickers = _extract_ticker_sequence(val2_bundle["tickers"], source_desc="val2_bundle['tickers']")
+    elif universe_json is not None:
+        tickers = _load_tickers_from_universe_json(Path(universe_json))
+    elif n_assets == 300 and _DEFAULT_300_UNIVERSE_PATH.is_file():
+        tickers = _load_tickers_from_universe_json(_DEFAULT_300_UNIVERSE_PATH)
+    if tickers is not None and len(tickers) != n_assets:
+        tickers = None
+
     excl_syms, excl_idx = _resolve_ticker_exclusions(
-        n_assets=int(v2_q.shape[1]),
+        n_assets=n_assets,
         exclude_tickers=exclude_tickers or (),
         val2_bundle=val2_bundle,
         test_bundle=test_bundle,
@@ -463,6 +663,15 @@ def _load_fold_inputs(
             v2_h_repr = ch_v2
             te_h_repr = ch_te
 
+    val1_path = _resolve_optional_bundle_path(fold_dir, ("val1_predictions.pt", "val_1_predictions.pt"))
+    emb_path = _resolve_optional_bundle_path(fold_dir, ("embargo_predictions.pt", "embargo_23_predictions.pt"))
+    val1_bundle_loaded = _load_optional_split_bundle(
+        val1_path, quantiles=quantiles, cfg=cfg, n_assets=n_assets, excl_idx=excl_idx
+    )
+    emb_bundle_loaded = _load_optional_split_bundle(
+        emb_path, quantiles=quantiles, cfg=cfg, n_assets=n_assets, excl_idx=excl_idx
+    )
+
     val2_out = Stage1Output(
         q_hat=torch.from_numpy(v2_q),
         sigma_h=torch.from_numpy(v2_sig_h),
@@ -485,6 +694,12 @@ def _load_fold_inputs(
         "test_msg_vol": te_msg,
         "val2_h_repr": v2_h_repr,
         "test_h_repr": te_h_repr,
+        "val2_date_idx": _extract_bundle_date_idx(val2_bundle, int(v2_q.shape[0])),
+        "test_date_idx": _extract_bundle_date_idx(test_bundle, int(te_q.shape[0])),
+        "test_dates": _extract_bundle_dates(test_bundle, int(te_q.shape[0])),
+        "val1": val1_bundle_loaded,
+        "embargo": emb_bundle_loaded,
+        "tickers": tickers,
         "excluded_tickers": excl_syms,
         "excluded_ticker_indices": excl_idx,
     }
@@ -684,6 +899,114 @@ def _write_json_atomic(target: Path, payload: Mapping[str, Any]) -> Path:
     return target
 
 
+def _select_nested_val2_config(
+    fold_inputs: Mapping[str, Any],
+    base_cfg: Stage2Config,
+) -> tuple[Stage2Config, dict[str, Any]]:
+    """Select ``(rebalance_every, scale_ewma_lambda, n_factors)`` strictly on an inner Val-2 split."""
+    v2_out: Stage1Output = fold_inputs["val2_out"]
+    v2_y: np.ndarray = fold_inputs["val2_targets"]
+    t_v2 = int(v2_out.q_hat.shape[0])
+    split = max(20, int(0.60 * t_v2))
+    if t_v2 - split < 10:
+        return base_cfg, {"selected": None, "reason": "val2_too_short", "grid": []}
+
+    v2_vm = v2_out.valid_mask if v2_out.valid_mask is not None else torch.ones((t_v2, int(v2_out.q_hat.shape[1])), dtype=torch.bool)
+    inner_tr = Stage1Output(q_hat=v2_out.q_hat[:split], sigma_h=v2_out.sigma_h[:split], valid_mask=v2_vm[:split])
+    inner_ev = Stage1Output(q_hat=v2_out.q_hat[split:], sigma_h=v2_out.sigma_h[split:], valid_mask=v2_vm[split:])
+    sp = fold_inputs.get("val2_sigma_panel")
+    mv = fold_inputs.get("val2_msg_vol")
+
+    best_sr = -float("inf")
+    best_cfg = base_cfg
+    best_tuple: dict[str, Any] | None = None
+    grid_records: list[dict[str, Any]] = []
+    for h_reb in (5, 10):
+        for ewma_lam in (0.0, 0.90):
+            for n_fac in (5, 10):
+                cand_cfg = Stage2Config.from_mapping(
+                    {
+                        **base_cfg.to_dict(),
+                        "rebalance_every": int(h_reb),
+                        "scale_ewma_lambda": float(ewma_lam),
+                        "n_factors": int(n_fac),
+                        "bootstrap_reps": min(int(base_cfg.bootstrap_reps), 50),
+                        "enable_port5_lora": False,
+                        "enable_lora_all_cals": False,
+                    }
+                )
+                sub_res = run_stage2_ablation_backtest(
+                    inner_tr,
+                    inner_ev,
+                    val2_targets=v2_y[:split],
+                    test_targets=v2_y[split:],
+                    cfg=cand_cfg,
+                    quantiles=fold_inputs["quantiles"],
+                    val2_sigma_panel=sp[:split] if sp is not None else None,
+                    test_sigma_panel=sp[split:] if sp is not None else None,
+                    val2_msg_vol=mv[:split] if mv is not None else None,
+                    test_msg_vol=mv[split:] if mv is not None else None,
+                    cal_levels=("Cal-4",),
+                    port_levels=("Port-3",),
+                    include_baselines=False,
+                )
+                p3 = next((p for p in sub_res["portfolios"] if p["strategy_name"] == "Port-3"), None)
+                sr_val = float(p3["net_sharpe"]) if p3 is not None else -float("inf")
+                rec = {"rebalance_every": h_reb, "scale_ewma_lambda": ewma_lam, "n_factors": n_fac, "val2_port3_sharpe": sr_val}
+                grid_records.append(rec)
+                if math.isfinite(sr_val) and sr_val > best_sr:
+                    best_sr = sr_val
+                    best_tuple = rec
+                    best_cfg = Stage2Config.from_mapping(
+                        {
+                            **base_cfg.to_dict(),
+                            "rebalance_every": int(h_reb),
+                            "scale_ewma_lambda": float(ewma_lam),
+                            "n_factors": int(n_fac),
+                        }
+                    )
+    return best_cfg, {"selected": best_tuple, "grid": grid_records}
+
+
+def _save_daily_returns_npz(
+    run_dir: Path,
+    ordered_results: Sequence[Mapping[str, Any]],
+) -> Path | None:
+    """Persist stitched per-strategy daily net return series into ``<run_dir>/daily_returns.npz``."""
+    if not ordered_results or not all("daily_paths" in fr for fr in ordered_results):
+        return None
+    first_paths = ordered_results[0]["daily_paths"]
+    arrays: dict[str, np.ndarray] = {}
+    strat_keys: list[str] = []
+    rf_parts: list[np.ndarray] = []
+    first_key = next(iter(first_paths.keys()))
+    for fr in ordered_results:
+        rf_p = fr["daily_paths"][first_key].get("rf_daily")
+        if rf_p is not None:
+            rf_parts.append(np.asarray(rf_p, dtype=np.float64))
+    for key in first_paths:
+        strat_name, cost_bps = str(key[0]), float(key[1])
+        npz_key = f"{strat_name}__{cost_bps:g}bps"
+        concat_ret = np.ascontiguousarray(
+            np.concatenate(
+                [np.asarray(fr["daily_paths"][key]["net_returns"], dtype=np.float64) for fr in ordered_results],
+                axis=0,
+            ),
+            dtype=np.float64,
+        )
+        arrays[npz_key] = concat_ret
+        strat_keys.append(npz_key)
+    n_days = int(next(iter(arrays.values())).size) if arrays else 0
+    if rf_parts:
+        arrays["rf_daily"] = np.ascontiguousarray(np.concatenate(rf_parts, axis=0), dtype=np.float64)
+    arrays["strategy_keys"] = np.asarray(strat_keys, dtype=str)
+    arrays["n_days"] = np.asarray(n_days, dtype=np.int64)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    target = run_dir / "daily_returns.npz"
+    np.savez_compressed(target, **arrays)  # type: ignore[arg-type]
+    return target
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for Stage 2 SOCP backtest CLI."""
     logging.basicConfig(
@@ -703,8 +1026,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.synthetic_smoke and fold_dirs:
             raise ValueError("Specify either --synthetic-smoke or --fold-dirs, not both")
 
+        exit_taxonomy: dict[str, Any] | None = None
+        delisting_haircut_map: dict[str, float] | None = None
+        if getattr(args, "exit_taxonomy_json", None) is not None:
+            tax_path = Path(args.exit_taxonomy_json)
+            if not tax_path.is_file():
+                raise FileNotFoundError(f"Exit taxonomy JSON not found: {tax_path}")
+            loaded_tax = json.loads(tax_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded_tax, Mapping):
+                raise TypeError(f"Expected JSON object in {tax_path}, got {type(loaded_tax).__name__}")
+            exit_taxonomy = dict(loaded_tax)
+            delisting_haircut_map = resolve_delisting_haircut_map(
+                exit_taxonomy, default_haircut=cfg.delisting_haircut
+            )
+
+        include_trailing = bool(getattr(args, "include_trailing_mtm", False))
+        cal_gap_override = int(args.calendar_gap_bars) if getattr(args, "calendar_gap_bars", None) is not None else 0
+        nested_select_flag = bool(getattr(args, "nested_val2_select", False))
+        rf_csv_path = Path(args.rf_daily_csv) if getattr(args, "rf_daily_csv", None) is not None else None
+        use_default_tbill = bool(getattr(args, "use_default_tbill_rf", False))
+
         fold_reports: dict[str, dict[str, Any]] = {}
         ordered_results: list[dict[str, Any]] = []
+        nested_val2_selections: dict[str, Any] = {}
         exclude_list = _parse_exclude_tickers(args.exclude_tickers)
         resolved_excluded_tickers: list[str] = []
         resolved_excluded_indices: list[int] = []
@@ -718,6 +1062,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 t_test=60,
                 horizon=cfg.horizon,
             )
+            rf_synth: np.ndarray | None = None
+            t_te_s = int(synth_inputs["test_out"].q_hat.shape[0])
+            n_mtm_s = t_te_s + (cfg.horizon - 1 if (include_trailing and cfg.horizon > 1) else 0)
+            if rf_csv_path is not None:
+                rf_synth = load_rf_daily_csv(rf_csv_path, n_days=n_mtm_s)
+            elif use_default_tbill:
+                rf_synth = get_default_tbill_rf_daily(n_mtm_s, start_year=2021)
+
             if exclude_list:
                 resolved_excluded_tickers, resolved_excluded_indices = _resolve_ticker_exclusions(
                     n_assets=int(synth_inputs["val2_out"].q_hat.shape[1]),
@@ -762,6 +1114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 test_msg_vol=synth_inputs["test_msg_vol"],
                 val2_h_repr=synth_inputs["val2_h_repr"],
                 test_h_repr=synth_inputs["test_h_repr"],
+                calendar_gap_bars=cal_gap_override,
+                include_trailing_mtm=include_trailing,
+                delisting_haircut_map=delisting_haircut_map,
+                rf_daily=rf_synth,
+                return_daily_paths=True,
             )
             fold_reports["synthetic_fold_1"] = {
                 k: v for k, v in res.items() if k not in _INTERNAL_STITCH_KEYS
@@ -770,6 +1127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             mode_label = "fold_dirs"
             carry_state: Mapping[str, Any] | None = None
+            csv_day_offset = 0
             for idx, fold_dir in enumerate(fold_dirs, start=1):
                 fold_inputs = _load_fold_inputs(
                     Path(fold_dir),
@@ -798,12 +1156,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"fold {idx} ({fold_dir}) {list(zip(fold_excl_syms, fold_excl_idx, strict=True))}"
                     )
 
+                fold_cfg = cfg
+                fold_key = f"fold_{idx}_{Path(fold_dir).name}"
+                if nested_select_flag:
+                    fold_cfg, sel_info = _select_nested_val2_config(fold_inputs, cfg)
+                    nested_val2_selections[fold_key] = sel_info
+
+                t_te_f = int(fold_inputs["test_out"].q_hat.shape[0])
+                h_f = int(fold_inputs["test_out"].q_hat.shape[2])
+                n_mtm_f = t_te_f + (h_f - 1 if (include_trailing and h_f > 1) else 0)
+                test_dates_f = fold_inputs.get("test_dates")
+                rf_fold: np.ndarray | None = None
+                if rf_csv_path is not None:
+                    rf_fold = load_rf_daily_csv(
+                        rf_csv_path,
+                        dates=test_dates_f,
+                        n_days=(t_te_f if test_dates_f is not None else n_mtm_f),
+                        offset=csv_day_offset,
+                    )
+                elif use_default_tbill:
+                    rf_fold = get_default_tbill_rf_daily(
+                        t_te_f if test_dates_f is not None else n_mtm_f,
+                        start_year=min(2023, 2020 + idx),
+                        dates=test_dates_f,
+                    )
+                csv_day_offset += n_mtm_f
+
+                v1_b = fold_inputs.get("val1")
+                em_b = fold_inputs.get("embargo")
                 res = run_stage2_ablation_backtest(
                     fold_inputs["val2_out"],
                     fold_inputs["test_out"],
                     val2_targets=fold_inputs["val2_targets"],
                     test_targets=fold_inputs["test_targets"],
-                    cfg=cfg,
+                    cfg=fold_cfg,
                     quantiles=fold_inputs["quantiles"],
                     val2_sigma_panel=fold_inputs["val2_sigma_panel"],
                     test_sigma_panel=fold_inputs["test_sigma_panel"],
@@ -811,17 +1197,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                     test_msg_vol=fold_inputs["test_msg_vol"],
                     val2_h_repr=fold_inputs["val2_h_repr"],
                     test_h_repr=fold_inputs["test_h_repr"],
+                    val1_out=v1_b["out"] if v1_b is not None else None,
+                    val1_targets=v1_b["targets"] if v1_b is not None else None,
+                    val1_valid_mask=v1_b["valid_mask"] if v1_b is not None else None,
+                    val1_sigma_panel=v1_b["sigma_panel"] if v1_b is not None else None,
+                    val1_msg_vol=v1_b["msg_vol"] if v1_b is not None else None,
+                    val1_h_repr=v1_b["h_repr"] if v1_b is not None else None,
+                    val1_date_idx=v1_b["date_idx"] if v1_b is not None else None,
+                    embargo_out=em_b["out"] if em_b is not None else None,
+                    embargo_targets=em_b["targets"] if em_b is not None else None,
+                    embargo_valid_mask=em_b["valid_mask"] if em_b is not None else None,
+                    embargo_sigma_panel=em_b["sigma_panel"] if em_b is not None else None,
+                    embargo_msg_vol=em_b["msg_vol"] if em_b is not None else None,
+                    embargo_h_repr=em_b["h_repr"] if em_b is not None else None,
+                    embargo_date_idx=em_b["date_idx"] if em_b is not None else None,
+                    val2_date_idx=fold_inputs.get("val2_date_idx"),
+                    test_date_idx=fold_inputs.get("test_date_idx"),
+                    calendar_gap_bars=cal_gap_override,
+                    include_trailing_mtm=include_trailing,
+                    tickers=fold_inputs.get("tickers"),
+                    delisting_haircut_map=delisting_haircut_map,
+                    rf_daily=rf_fold,
                     initial_state=carry_state,
                     return_daily_paths=True,
                 )
                 carry_state = res["terminal_state"]
-                fold_key = f"fold_{idx}_{Path(fold_dir).name}"
                 fold_reports[fold_key] = {
                     k: v for k, v in res.items() if k not in _INTERNAL_STITCH_KEYS
                 }
                 ordered_results.append(res)
 
         agg_cal, agg_ports, agg_lora = stitch_multifold_backtest_summaries(ordered_results, cfg=cfg)
+        run_dir = runs_dir / run_id
+        npz_path = _save_daily_returns_npz(run_dir, ordered_results)
+
         report_payload: dict[str, Any] = {
             "run_id": run_id,
             "mode": mode_label,
@@ -829,15 +1238,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             "config": cfg.to_dict(),
             "excluded_tickers": resolved_excluded_tickers,
             "excluded_ticker_indices": resolved_excluded_indices,
+            "include_trailing_mtm": include_trailing,
+            "use_default_tbill_rf": use_default_tbill,
+            "rf_daily_csv": str(rf_csv_path) if rf_csv_path is not None else None,
+            "exit_taxonomy_json": str(args.exit_taxonomy_json) if getattr(args, "exit_taxonomy_json", None) is not None else None,
+            "daily_returns_npz": str(npz_path) if npz_path is not None else None,
             "calibration_ladder": agg_cal,
             "portfolios": agg_ports,
             "lora_summary": agg_lora,
             "folds": fold_reports,
         }
+        if nested_val2_selections:
+            report_payload["nested_val2_selections"] = nested_val2_selections
         if isinstance(agg_lora, Mapping) and "single_horizon_lora_summary" in agg_lora:
             report_payload["single_horizon_lora_summary"] = agg_lora["single_horizon_lora_summary"]
 
-        run_dir = runs_dir / run_id
         report_path = _write_json_atomic(run_dir / "stage2_report.json", report_payload)
 
         flat_metrics = _build_flat_summary_metrics(
