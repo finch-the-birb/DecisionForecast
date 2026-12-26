@@ -385,3 +385,56 @@ def test_vak_qualitative_figs_gjr_recal_fallback_exclude_and_gamma_sweep(tmp_pat
     )
     assert data_fb["gjr_recalibrated"] is False
     assert np.allclose(data_fb["cal_by_model"]["gjr_garch"], 0.0)
+
+
+def test_vak_qualitative_figs_ewma_shared_precedence_over_bundle_sigma(tmp_path: Path) -> None:
+    """When data_root is supplied, ewma_shared must override bundle sigma_panel (audit-batch2 #31)."""
+    figs_mod = _load_vak_figs_module()
+    rng = np.random.default_rng(123)
+    z_q = stats.norm.ppf(np.asarray(STAGE1_QUANTILES, dtype=np.float64))
+    cal, endo, exo, close, trad = _make_panel_cache(n_tickers=3, seed=123)
+    tickers = ["NVDA", "TSLA", "BABA"]
+    data_root = tmp_path / "data"
+    cache_path = data_root / "stage1_panel_paper_clean_300_fold2.npz"
+    save_stage1_panel_cache(
+        cache_path,
+        {"calendar": cal, "tickers": np.array(tickers), "endo_panel": endo, "exo_panel": exo, "close_panel": close, "is_tradable_panel": trad},
+    )
+    fw = stage1_walk_forward_splits(cal, horizon=10, lookback=60, folds=(DEFAULT_FOLDS[1],))[0]
+    t_v2, t_te = int(fw.val2_end_idx.size), int(fw.test_end_idx.size)
+    # Build a decoy bundle sigma_panel that is dramatically different (100x larger) from real EWMA scale
+    decoy_sig_v = np.full((t_v2, 3, 10), 2.0, dtype=np.float64)
+    decoy_sig_t = np.full((t_te, 3, 10), 2.0, dtype=np.float64)
+    yv = rng.normal(0.0, 0.015, size=(t_v2, 3, 10))
+    yt = rng.normal(0.0, 0.015, size=(t_te, 3, 10))
+    qv = 0.015 * z_q[None, None, None, :] + np.zeros((t_v2, 3, 10, 1))
+    qt = 0.015 * z_q[None, None, None, :] + np.zeros((t_te, 3, 10, 1))
+    vv = np.ones((t_v2, 3), dtype=bool)
+    vt = np.ones((t_te, 3), dtype=bool)
+    # Introduce a sharp volatility shift in Test so ewma_shared vs constant decoy produce distinct calibrated quantiles
+    decoy_sig_t[t_te // 2 :, :, :] = 0.001
+
+    fdir = tmp_path / "patch_f2"
+    fdir.mkdir(parents=True, exist_ok=True)
+    torch.save({"preds": torch.from_numpy(qv), "targets": torch.from_numpy(yv), "valid_mask": torch.from_numpy(vv), "sigma_panel": torch.from_numpy(decoy_sig_v), "tickers": tickers}, fdir / "val2_predictions.pt")
+    torch.save({"preds": torch.from_numpy(qt), "targets": torch.from_numpy(yt), "valid_mask": torch.from_numpy(vt), "sigma_panel": torch.from_numpy(decoy_sig_t), "tickers": tickers}, fdir / "test_predictions.pt")
+
+    ewma_full = compute_shared_ewma_calibration_scale(endo[:, :, 0].astype(np.float64), horizon=10)
+    expected_shared = (ewma_full[fw.val2_end_idx - 1], ewma_full[fw.test_end_idx - 1])
+
+    st_with_root, shared_out = figs_mod._recalibrate_fold2_bundle(
+        fdir, gamma=0.0, pool_shrink_lambda=0.75, exclude_set=set(),
+        data_root=data_root, ticker_set="paper_clean_300",
+        shared_scale_ref=None, anchor_cache={},
+    )
+    assert shared_out is not None
+    assert np.allclose(shared_out[0], expected_shared[0], atol=1e-12)
+    assert np.allclose(shared_out[1], expected_shared[1], atol=1e-12)
+    # Confirm calibrated output differs from using the decoy bundle sigma_panel
+    st_decoy, shared_decoy = figs_mod._recalibrate_fold2_bundle(
+        fdir, gamma=0.0, pool_shrink_lambda=0.75, exclude_set=set(),
+        data_root=None, ticker_set="paper_clean_300",
+        shared_scale_ref=None, anchor_cache={},
+    )
+    assert shared_decoy is not None and np.allclose(shared_decoy[0], decoy_sig_v)
+    assert float(np.max(np.abs(st_with_root["cal_preds"] - st_decoy["cal_preds"]))) > 1e-4
