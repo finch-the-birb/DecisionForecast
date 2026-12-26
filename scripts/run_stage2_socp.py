@@ -1127,6 +1127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             mode_label = "fold_dirs"
             carry_state: Mapping[str, Any] | None = None
+            csv_day_offset = 0
             for idx, fold_dir in enumerate(fold_dirs, start=1):
                 fold_inputs = _load_fold_inputs(
                     Path(fold_dir),
@@ -1164,19 +1165,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 t_te_f = int(fold_inputs["test_out"].q_hat.shape[0])
                 h_f = int(fold_inputs["test_out"].q_hat.shape[2])
                 n_mtm_f = t_te_f + (h_f - 1 if (include_trailing and h_f > 1) else 0)
+                test_dates_f = fold_inputs.get("test_dates")
                 rf_fold: np.ndarray | None = None
                 if rf_csv_path is not None:
                     rf_fold = load_rf_daily_csv(
                         rf_csv_path,
-                        dates=fold_inputs.get("test_dates") if not include_trailing else None,
-                        n_days=n_mtm_f,
+                        dates=test_dates_f,
+                        n_days=(t_te_f if test_dates_f is not None else n_mtm_f),
+                        offset=csv_day_offset,
                     )
                 elif use_default_tbill:
                     rf_fold = get_default_tbill_rf_daily(
-                        n_mtm_f,
+                        t_te_f if test_dates_f is not None else n_mtm_f,
                         start_year=min(2023, 2020 + idx),
-                        dates=fold_inputs.get("test_dates") if not include_trailing else None,
+                        dates=test_dates_f,
                     )
+                csv_day_offset += n_mtm_f
 
                 v1_b = fold_inputs.get("val1")
                 em_b = fold_inputs.get("embargo")

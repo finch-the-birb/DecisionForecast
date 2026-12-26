@@ -24,7 +24,9 @@ from src.stage2 import (
     stitch_multifold_backtest_summaries,
 )
 from src.stage2.backtest import (
+    _extract_initial_holdings,
     _RebalanceDecision,
+    _simulate_daily_mtm_with_terminal,
     apply_terminal_delisting_haircuts,
     calibrate_causal_projected_1d,
     compute_dsr_and_mintrl,
@@ -530,3 +532,99 @@ def test_s2c3_romano_wolf_dsr_mintrl_and_cli_e2e(tmp_path: Path) -> None:
         assert data["rf_daily"].shape == (69,)
         assert "Port-5__5bps" in data.files
         assert data["Port-5__5bps"].shape == (69,)
+
+
+def test_audit_batch2_regressions_rf_delist_carryover_and_end_local(tmp_path: Path) -> None:
+    """Regression tests for audit-batch2 #31/#33 fixes: T-bill fold pace, CSV offset/dates, delisting on reb bar, dropped-ticker cash, end_local."""
+    # 1. Default 3M T-bill trading-day pace: 251-day 2021 fold stays ~0.04% ann (NOT compressed 2021-2023 ~2.4%).
+    rf_2021 = get_default_tbill_rf_daily(251, start_year=2021)
+    rf_2022 = get_default_tbill_rf_daily(251, start_year=2022)
+    rf_2023 = get_default_tbill_rf_daily(250, start_year=2023)
+    assert float(np.mean(rf_2021) * 252.0) < 0.001
+    assert 0.01 < float(np.mean(rf_2022) * 252.0) < 0.03
+    assert float(np.mean(rf_2023) * 252.0) > 0.045
+
+    # CSV offset slicing for multi-fold runs without dates.
+    csv_path = tmp_path / "rf_multi.csv"
+    rows = ["date,rf_daily"] + [f"2021-01-{i + 1:02d},{(i + 1) * 1e-5:.8f}" for i in range(10)]
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    f1_rf = load_rf_daily_csv(csv_path, n_days=4, offset=0)
+    f2_rf = load_rf_daily_csv(csv_path, n_days=4, offset=4)
+    np.testing.assert_allclose(f1_rf, np.array([1e-5, 2e-5, 3e-5, 4e-5]))
+    np.testing.assert_allclose(f2_rf, np.array([5e-5, 6e-5, 7e-5, 8e-5]))
+
+    # 2. Delisting haircut charged on rebalance bar (exec_lag=0) AND on non-finite last_valid target.
+    ret_mat = np.zeros((10, 2), dtype=np.float64)
+    vm_del = np.ones((10, 2), dtype=bool)
+    vm_del[5:, 0] = False  # Asset 0 permanently exits on rebalance bar 5!
+    ret_hc, evs = apply_terminal_delisting_haircuts(
+        ret_mat, vm_del, tickers=["BAD", "GOOD"], delisting_haircut_map={"BAD": -0.55}
+    )
+    assert evs[0]["exit_bar"] == 5 and evs[0]["applied_bar"] == 5
+    decs_reb = [
+        _RebalanceDecision(
+            step_idx=0, weights_simplex=np.array([1.0, 0.0]), leverage_c=1.0, radius=1.0, alpha_t=0.1,
+            expected_return=0.0, ellipsoid_sigma=0.01, worst_case_loss=0.01, solver_ms=0.0,
+            covered_joint=True, covered_portfolio_bound=True,
+        ),
+        _RebalanceDecision(
+            step_idx=5, weights_simplex=np.array([0.0, 1.0]), leverage_c=1.0, radius=1.0, alpha_t=0.1,
+            expected_return=0.0, ellipsoid_sigma=0.01, worst_case_loss=0.01, solver_ms=0.0,
+            covered_joint=True, covered_portfolio_bound=True,
+        ),
+    ]
+    r_net, _, _, _ = _simulate_daily_mtm_with_terminal(
+        decs_reb, ret_hc, test_start_idx=0, rebalance_every=5, cost_bps=0.0,
+        risk_free_annual=0.0, execution_lag_bars=0, delisting_events=evs,
+    )
+    assert r_net[5] == pytest.approx(-0.55, abs=1e-12)
+
+    # Non-finite target at last_valid=4 applies haircut directly on bar 4 (no double count at bar 5).
+    fin_mask = np.ones((10, 2), dtype=bool)
+    fin_mask[4, 0] = False
+    ret_hc_nan, evs_nan = apply_terminal_delisting_haircuts(
+        ret_mat, vm_del, tickers=["BAD", "GOOD"], delisting_haircut_map={"BAD": -0.30}, targets_1d_finite=fin_mask
+    )
+    assert evs_nan[0]["applied_bar"] == 4 and ret_hc_nan[4, 0] == pytest.approx(-0.30)
+    assert ret_hc_nan[5, 0] == 0.0
+    r_net_nan, _, _, _ = _simulate_daily_mtm_with_terminal(
+        decs_reb, ret_hc_nan, test_start_idx=0, rebalance_every=5, cost_bps=0.0,
+        risk_free_annual=0.0, execution_lag_bars=0, delisting_events=evs_nan,
+    )
+    assert r_net_nan[4] == pytest.approx(-0.30, abs=1e-12)
+    assert r_net_nan[5] == pytest.approx(0.0, abs=1e-12)
+
+    # 3. Dropped-ticker risky weight rolls into cash_weight so sum(w) + c == 1.0.
+    w_vec, c_val = _extract_initial_holdings(
+        None, "Port-3", 5.0, 2,
+        holdings_by_ticker={
+            ("Port-3", 5.0): {"weights_risky": {"AAA": 0.35, "DROPPED": 0.50, "CCC": 0.05}, "cash_weight": 0.10}
+        },
+        tickers=["AAA", "CCC"],
+    )
+    assert w_vec is not None and c_val is not None
+    np.testing.assert_allclose(w_vec, np.array([0.35, 0.05]))
+    assert c_val == pytest.approx(0.60, abs=1e-12)
+    assert float(np.sum(w_vec)) + c_val == pytest.approx(1.0, abs=1e-12)
+
+    # 4. Non-uniform decision schedule respects next_start (does not overwrite bar 2!).
+    decs_nonunif = [
+        _RebalanceDecision(
+            step_idx=0, weights_simplex=np.array([1.0, 0.0]), leverage_c=1.0, radius=1.0, alpha_t=0.1,
+            expected_return=0.0, ellipsoid_sigma=0.01, worst_case_loss=0.01, solver_ms=0.0,
+            covered_joint=True, covered_portfolio_bound=True,
+        ),
+        _RebalanceDecision(
+            step_idx=2, weights_simplex=np.array([0.0, 1.0]), leverage_c=1.0, radius=1.0, alpha_t=0.1,
+            expected_return=0.0, ellipsoid_sigma=0.01, worst_case_loss=0.01, solver_ms=0.0,
+            covered_joint=True, covered_portfolio_bound=True,
+        ),
+    ]
+    ret_nu = np.array([[0.01, 0.0], [0.01, 0.0], [0.0, 0.05], [0.0, 0.05]], dtype=np.float64)
+    r_nu, _, w_term, _ = _simulate_daily_mtm_with_terminal(
+        decs_nonunif, ret_nu, test_start_idx=0, rebalance_every=5, cost_bps=0.0,
+        risk_free_annual=0.0, execution_lag_bars=0,
+    )
+    np.testing.assert_allclose(r_nu, np.array([0.01, 0.01, 0.05, 0.05]), atol=1e-12)
+    np.testing.assert_allclose(w_term, np.array([0.0, 1.0]), atol=1e-12)
+

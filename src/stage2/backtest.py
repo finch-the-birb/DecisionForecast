@@ -119,7 +119,7 @@ def get_default_tbill_rf_daily(
         start_ym = (int(start_year), 1)
         sub_keys = [k for k in ordered_keys if k >= start_ym] or ordered_keys
         n_months = len(sub_keys)
-        month_idx = np.minimum((np.arange(n_int, dtype=np.int64) * n_months) // n_int, n_months - 1)
+        month_idx = np.minimum((np.arange(n_int, dtype=np.int64) * 12) // int(_TRADING_DAYS_PER_YEAR), n_months - 1)
         ann = np.array([_DEFAULT_TBILL_MONTHLY_ANNUAL_2021_2023[sub_keys[int(m)]] for m in month_idx], dtype=np.float64)
 
     daily = np.power(1.0 + ann, 1.0 / _TRADING_DAYS_PER_YEAR) - 1.0
@@ -131,6 +131,7 @@ def load_rf_daily_csv(
     *,
     dates: Sequence[str] | None = None,
     n_days: int | None = None,
+    offset: int = 0,
 ) -> np.ndarray:
     """Load daily simple risk-free rate vector from a CSV file (accepting ``rf_daily``, ``rf``, or FRED ``DGS3MO``)."""
     path = Path(csv_path)
@@ -207,12 +208,16 @@ def load_rf_daily_csv(
     arr_out = np.asarray(ordered_rates, dtype=np.float64)
     if n_days is not None:
         n_int = int(n_days)
-        if arr_out.size == n_int:
-            return np.ascontiguousarray(arr_out, dtype=np.float64)
-        if arr_out.size > n_int:
-            return np.ascontiguousarray(arr_out[:n_int], dtype=np.float64)
-        pad = np.full(n_int - arr_out.size, float(arr_out[-1]), dtype=np.float64)
-        return np.ascontiguousarray(np.concatenate([arr_out, pad], axis=0), dtype=np.float64)
+        off_int = max(0, int(offset))
+        if off_int >= arr_out.size:
+            return np.full(n_int, float(arr_out[-1]), dtype=np.float64)
+        sliced = arr_out[off_int:]
+        if sliced.size == n_int:
+            return np.ascontiguousarray(sliced, dtype=np.float64)
+        if sliced.size > n_int:
+            return np.ascontiguousarray(sliced[:n_int], dtype=np.float64)
+        pad = np.full(n_int - sliced.size, float(sliced[-1]), dtype=np.float64)
+        return np.ascontiguousarray(np.concatenate([sliced, pad], axis=0), dtype=np.float64)
     return np.ascontiguousarray(arr_out, dtype=np.float64)
 
 
@@ -285,17 +290,27 @@ def apply_terminal_delisting_haircuts(
     default_haircut: float = 0.0,
     tickers: Sequence[str] | None = None,
     delisting_haircut_map: Mapping[str, float] | None = None,
+    targets_1d_finite: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]]]:
     """Apply terminal exit haircuts on permanently untradable transitions without altering tradable bars.
 
     An asset ``k`` permanently exits at bar ``d >= 1`` iff ``valid_mask[d - 1, k]`` is ``True``
-    and ``valid_mask[d:, k]`` is entirely ``False``.
+    and ``valid_mask[d:, k]`` is entirely ``False``. When ``targets_1d_finite`` marks ``last_valid``
+    as non-finite (e.g. causal ``is_tradable`` with ``NaN`` terminal return), the haircut is applied
+    directly at ``last_valid``; otherwise it is placed on ``exit_bar`` (and also settled on
+    rebalance liquidation inside ``_simulate_daily_mtm_with_terminal`` if ``exit_bar`` lands on a
+    rebalance bar under ``execution_lag_bars == 0``).
     """
     ret_out = np.ascontiguousarray(daily_ret, dtype=np.float64).copy()
     vm = np.asarray(valid_mask, dtype=bool)
     if ret_out.ndim != 2 or vm.shape != ret_out.shape:
         raise ValueError(f"Shape mismatch: daily_ret={ret_out.shape} vs valid_mask={vm.shape}")
     t_len, n_assets = ret_out.shape
+    fin_mask: np.ndarray | None = None
+    if targets_1d_finite is not None:
+        fin_mask = np.asarray(targets_1d_finite, dtype=bool)
+        if fin_mask.shape != (t_len, n_assets):
+            raise ValueError(f"targets_1d_finite shape {fin_mask.shape} != {(t_len, n_assets)}")
     events: list[dict[str, Any]] = []
     if t_len < 2 or n_assets == 0:
         return ret_out, events
@@ -323,9 +338,18 @@ def apply_terminal_delisting_haircuts(
             hc = float(default_haircut)
         if not math.isfinite(hc) or not (-1.0 <= hc <= 0.0):
             raise ValueError(f"Invalid delisting haircut {hc!r} for {sym!r}; expected [-1, 0]")
+        applied_bar = last_valid if (fin_mask is not None and not bool(fin_mask[last_valid, k])) else exit_bar
         if hc != 0.0:
-            ret_out[exit_bar, k] = hc
-        events.append({"asset_idx": int(k), "ticker": sym, "exit_bar": int(exit_bar), "haircut": float(hc)})
+            ret_out[applied_bar, k] = hc
+        events.append(
+            {
+                "asset_idx": int(k),
+                "ticker": sym,
+                "exit_bar": int(exit_bar),
+                "applied_bar": int(applied_bar),
+                "haircut": float(hc),
+            }
+        )
     return ret_out, events
 
 
@@ -891,6 +915,7 @@ def _simulate_daily_mtm_with_terminal(
     execution_lag_bars: int = 0,
     initial_weights_risky: np.ndarray | None = None,
     initial_cash_weight: float | None = None,
+    delisting_events: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]:
     """Propagate daily MTM drifted weights and return ``(net_returns, step_outputs, term_risky, term_cash)``."""
     ret_test = np.asarray(daily_ret_test, dtype=np.float64)
@@ -930,6 +955,15 @@ def _simulate_daily_mtm_with_terminal(
         raise ValueError(f"initial_cash_weight must be finite, got {initial_cash_weight}")
 
     if exec_lag == 0:
+        delist_on_exit_bar: dict[int, list[tuple[int, float]]] = {}
+        if delisting_events:
+            for ev in delisting_events:
+                ex_b = int(ev["exit_bar"])
+                ap_b = int(ev.get("applied_bar", ex_b))
+                hc_ev = float(ev["haircut"])
+                if ap_b == ex_b and hc_ev != 0.0:
+                    delist_on_exit_bar.setdefault(ex_b, []).append((int(ev["asset_idx"]), hc_ev))
+
         for dec_idx, dec in enumerate(decisions):
             local_t = int(dec.step_idx) - int(test_start_idx)
             if not (0 <= local_t < t_test):
@@ -942,6 +976,13 @@ def _simulate_daily_mtm_with_terminal(
             c_t = float(np.clip(dec.leverage_c, 0.0, 1.0))
             w_risky_t = np.ascontiguousarray(c_t * w_simplex, dtype=np.float64)
             w_cash_t = float(1.0 - c_t)
+
+            # Settle terminal delisting haircuts when a permanent exit lands directly on a rebalance bar.
+            delist_loss = 0.0
+            if local_t in delist_on_exit_bar:
+                for k_ev, hc_ev in delist_on_exit_bar[local_t]:
+                    if 0 <= k_ev < n_assets and w_hold_risky[k_ev] > 0.0 and w_risky_t[k_ev] == 0.0:
+                        delist_loss += float(w_hold_risky[k_ev]) * (-hc_ev)
 
             two_way_risky = float(np.sum(np.abs(w_risky_t - w_hold_risky)))
             one_way_to = float(0.5 * (two_way_risky + abs(w_cash_t - w_hold_cash)))
@@ -977,12 +1018,12 @@ def _simulate_daily_mtm_with_terminal(
                 if dec_idx + 1 < len(decisions)
                 else t_test
             )
-            end_local = min(max(next_start, local_t + h_reb), t_test)
+            end_local = min(next_start, t_test)
             for d_local in range(local_t, end_local):
                 r_d = ret_test[d_local]
                 r_f_d = float(rf_vec[d_local])
                 r_p_gross = float(np.dot(w_cur_risky, r_d) + w_cur_cash * r_f_d)
-                r_p_net = (r_p_gross - tc) if d_local == local_t else r_p_gross
+                r_p_net = (r_p_gross - tc - delist_loss) if d_local == local_t else r_p_gross
                 net_returns[d_local] = r_p_net
 
                 denom = max(1.0 + r_p_gross, 1e-8)
@@ -2500,14 +2541,22 @@ def _extract_initial_holdings(
         if tk_entry is None:
             tk_entry = holdings_by_ticker.get(f"{strategy_name}::{float(cost_bps)}")
         if isinstance(tk_entry, Mapping) and isinstance(tk_entry.get("weights_risky"), Mapping):
-            w_by_sym = tk_entry["weights_risky"]
+            w_by_sym = {str(k).strip().upper(): v for k, v in tk_entry["weights_risky"].items()}
+            total_in = 0.0
+            for val_all in w_by_sym.values():
+                if math.isfinite(float(val_all)):
+                    total_in += float(val_all)
             w_vec = np.zeros(n_assets, dtype=np.float64)
             for idx, sym in enumerate(tickers):
                 val = w_by_sym.get(str(sym).strip().upper(), 0.0)
                 if math.isfinite(float(val)):
                     w_vec[idx] = float(val)
+            dropped_weight = max(0.0, total_in - float(np.sum(w_vec)))
             c_raw = tk_entry.get("cash_weight")
-            c_val = float(c_raw) if (c_raw is not None and math.isfinite(float(c_raw))) else None
+            if c_raw is not None and math.isfinite(float(c_raw)):
+                c_val: float | None = float(c_raw) + dropped_weight
+            else:
+                c_val = float(1.0 - float(np.sum(w_vec)))
             return np.ascontiguousarray(w_vec, dtype=np.float64), c_val
 
     if holdings_map is None:
@@ -2924,15 +2973,19 @@ def run_stage2_ablation_backtest(
     assert daily_ret_test_base.shape == (t_test, n_assets)
 
     # Optional continuous year-end MTM using H - 1 trailing incremental daily returns from test_targets[-1].
+    te_fin_1d = np.isfinite(te_y[:, :, 0])
     if include_trailing_mtm and h_len > 1:
         trailing_ret = extract_trailing_daily_simple_returns(te_y, valid_mask_last=te_vm[-1])
         trailing_vm = np.repeat(te_vm[-1:], trailing_ret.shape[0], axis=0)
+        trailing_fin = np.isfinite(te_y[-1, :, 1:].T) & np.isfinite(te_y[-1, :, :-1].T)
         daily_ret_mtm_raw = np.ascontiguousarray(np.concatenate([daily_ret_test_base, trailing_ret], axis=0), dtype=np.float64)
         valid_mask_mtm = np.ascontiguousarray(np.concatenate([te_vm, trailing_vm], axis=0), dtype=bool)
+        fin_mask_mtm = np.ascontiguousarray(np.concatenate([te_fin_1d, trailing_fin], axis=0), dtype=bool)
     else:
         trailing_ret = np.empty((0, n_assets), dtype=np.float64)
         daily_ret_mtm_raw = daily_ret_test_base
         valid_mask_mtm = te_vm
+        fin_mask_mtm = te_fin_1d
 
     # Cause-specific exit taxonomy / delisting haircuts (applied strictly to MTM realized PnL).
     resolved_haircut_map: dict[str, float] = {}
@@ -2948,6 +3001,7 @@ def run_stage2_ablation_backtest(
         default_haircut=cfg.delisting_haircut,
         tickers=tickers_norm,
         delisting_haircut_map=resolved_haircut_map if resolved_haircut_map else None,
+        targets_1d_finite=fin_mask_mtm,
     )
     n_mtm_days = int(daily_ret_test_mtm.shape[0])
     daily_ret_for_term = (
@@ -3585,6 +3639,7 @@ def run_stage2_ablation_backtest(
                 execution_lag_bars=cfg.execution_lag_bars,
                 initial_weights_risky=init_r,
                 initial_cash_weight=init_c,
+                delisting_events=delisting_events,
             )
             ref_mtm_cache[(ref_name, c_bps)] = (ret_ref, steps_ref, term_r, term_c)
             terminal_holdings[(ref_name, c_bps)] = (term_r, term_c)
@@ -3648,6 +3703,7 @@ def run_stage2_ablation_backtest(
                     execution_lag_bars=cfg.execution_lag_bars,
                     initial_weights_risky=init_r,
                     initial_cash_weight=init_c,
+                    delisting_events=delisting_events,
                 )
             terminal_holdings[cache_key] = (term_r, term_c)
             if tickers_norm is not None:
