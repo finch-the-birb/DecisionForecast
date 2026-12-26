@@ -39,6 +39,7 @@ class Stage1Forecaster(nn.Module):
         self, backbone: nn.Module | TSBackboneProtocol, quantile_head: nn.Module | QuantileHeadProtocol,
         scale_head: nn.Module | ScaleHeadProtocol, fusion: nn.Module | FusionProtocol | None = None,
         text_aggregator: nn.Module | TextBagAggregatorProtocol | None = None,
+        contagion_block: nn.Module | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(backbone, nn.Module) or not isinstance(backbone, TSBackboneProtocol):
@@ -62,9 +63,12 @@ class Stage1Forecaster(nn.Module):
             cast(Any, backbone).forward = backbone.encode_tokens
             cast(Any, backbone)._forward_is_encode_tokens = True
 
+        if contagion_block is not None and not isinstance(contagion_block, nn.Module):
+            raise TypeError(f"contagion_block ({type(contagion_block).__name__}) must be an nn.Module or None")
         self.backbone: nn.Module = backbone
         self.text_aggregator: nn.Module | None = resolved_agg
         self.fusion: nn.Module = resolved_fus
+        self.contagion_block: nn.Module | None = contagion_block
         self.quantile_head: nn.Module = quantile_head
         self.scale_head: nn.Module = scale_head
         self.horizon, self.n_quantiles = int(quantile_head.horizon), int(quantile_head.n_quantiles)
@@ -116,14 +120,13 @@ class Stage1Forecaster(nn.Module):
         ))
         return out_2d.reshape(bsz, seq_len, cast(TextBagAggregatorProtocol, self.text_aggregator).out_dim)
 
-    def forward(
+    def _encode_to_repr(
         self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None, *, x_text: torch.Tensor | None = None,
         bag_embs: torch.Tensor | None = None, bag_mask: torch.Tensor | None = None, msg_count: torch.Tensor | None = None,
         bag_age_hours: torch.Tensor | None = None, bag_is_offhours: torch.Tensor | None = None,
         revin_mu: torch.Tensor | None = None, revin_sigma: torch.Tensor | None = None,
-        gjr_cum_sigma: torch.Tensor | None = None, regime_stats: torch.Tensor | None = None,
-        valid_mask: torch.Tensor | None = None, apply_eval_sort: bool = True,
-    ) -> Stage1Output:
+        regime_stats: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, FusionState, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if x_endo.ndim != 3:
             raise ValueError(f"Expected x_endo [B, L, d_endo], got {tuple(x_endo.shape)}")
         if (revin_mu is None) != (revin_sigma is None):
@@ -147,14 +150,24 @@ class Stage1Forecaster(nn.Module):
             compute_causal_revin_regime_stats(x_endo_head, revin_sigma=None, regime_stats=None)
             if unsafe_all_norm else compute_causal_revin_regime_stats(x_endo, revin_sigma=revin_sigma, regime_stats=regime_stats)
         )
-        bb_proto, qh_proto = cast(TSBackboneProtocol, self.backbone), cast(QuantileHeadProtocol, self.quantile_head)
+        bb_proto = cast(TSBackboneProtocol, self.backbone)
 
         tokens = self._encode_backbone_tokens(x_endo, x_exo)
         assert tokens.ndim == 3 and tokens.size(0) == bsz and tokens.size(2) == bb_proto.d_token
         fusion_state = cast(FusionState, cast(Any, self.fusion)(tokens, bb_proto.pool_tokens_to_repr, x_text=resolved_x_text))
         h_repr = fusion_state.h_repr
         assert h_repr.shape == (bsz, bb_proto.d_repr)
+        return h_repr, fusion_state, resolved_regime, x_endo_head, x_exo_head, resolved_valid, resolved_x_text
 
+    def _finalize_from_repr(
+        self, h_repr: torch.Tensor, fusion_state: FusionState, resolved_regime: torch.Tensor,
+        x_endo: torch.Tensor, x_endo_head: torch.Tensor, x_exo_head: torch.Tensor | None, *,
+        revin_mu: torch.Tensor | None = None, revin_sigma: torch.Tensor | None = None,
+        gjr_cum_sigma: torch.Tensor | None = None, resolved_valid: torch.Tensor | None = None,
+        apply_eval_sort: bool = True,
+    ) -> Stage1Output:
+        bsz = x_endo.size(0)
+        qh_proto = cast(QuantileHeadProtocol, self.quantile_head)
         q_tilde_ts_det: torch.Tensor | None = None
         q_tilde_txt_live: torch.Tensor | None = None
         win_has_news_mask: torch.Tensor | None = None
@@ -215,10 +228,15 @@ class Stage1Forecaster(nn.Module):
             q_hat = chernozhukov_sort_eval_only(q_hat)
 
         diagnostics: dict[str, Any] = dict(fusion_state.diagnostics)
+        diagnostics["h_repr"] = h_repr.detach()
         if self.text_aggregator is not None:
             get_txt_diag = getattr(self.text_aggregator, "get_text_diagnostics", None)
             if callable(get_txt_diag):
                 diagnostics.update(cast(dict[str, float], get_txt_diag()))
+        if self.contagion_block is not None:
+            get_cs_diag = getattr(self.contagion_block, "get_contagion_diagnostics", None)
+            if callable(get_cs_diag):
+                diagnostics.update(cast(dict[str, float], get_cs_diag()))
 
         if self.training and q_tilde_ts_det is not None and q_tilde_txt_live is not None and win_has_news_mask is not None:
             with torch.no_grad():
@@ -237,6 +255,25 @@ class Stage1Forecaster(nn.Module):
                 "win_has_news": win_has_news_mask.to(device=q_tilde.device, dtype=torch.bool),
             }
         return Stage1Output(q_hat=q_hat, sigma_h=sigma_h, valid_mask=resolved_valid, diagnostics=diagnostics)
+
+    def forward(
+        self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None, *, x_text: torch.Tensor | None = None,
+        bag_embs: torch.Tensor | None = None, bag_mask: torch.Tensor | None = None, msg_count: torch.Tensor | None = None,
+        bag_age_hours: torch.Tensor | None = None, bag_is_offhours: torch.Tensor | None = None,
+        revin_mu: torch.Tensor | None = None, revin_sigma: torch.Tensor | None = None,
+        gjr_cum_sigma: torch.Tensor | None = None, regime_stats: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None, apply_eval_sort: bool = True,
+    ) -> Stage1Output:
+        h_repr, fusion_state, resolved_regime, x_endo_head, x_exo_head, resolved_valid, _ = self._encode_to_repr(
+            x_endo, x_exo, x_text=x_text, bag_embs=bag_embs, bag_mask=bag_mask, msg_count=msg_count,
+            bag_age_hours=bag_age_hours, bag_is_offhours=bag_is_offhours, revin_mu=revin_mu,
+            revin_sigma=revin_sigma, regime_stats=regime_stats, valid_mask=valid_mask,
+        )
+        return self._finalize_from_repr(
+            h_repr, fusion_state, resolved_regime, x_endo, x_endo_head, x_exo_head,
+            revin_mu=revin_mu, revin_sigma=revin_sigma, gjr_cum_sigma=gjr_cum_sigma,
+            resolved_valid=resolved_valid, apply_eval_sort=apply_eval_sort,
+        )
 
     def forward_panel(
         self, x_endo: torch.Tensor, x_exo: torch.Tensor | None = None, *, valid_mask: torch.Tensor | None = None, **kwargs: Any
@@ -261,11 +298,38 @@ class Stage1Forecaster(nn.Module):
         if kwargs:
             raise TypeError(f"Unexpected keyword arguments in forward_panel: {', '.join(sorted(kwargs.keys()))}")
 
-        out_flat = self.forward(
-            x_endo.reshape(flat_b, seq_len, d_endo), _flat(x_exo, "x_exo", 4),
-            valid_mask=_flat(valid_mask, "valid_mask", 2), apply_eval_sort=eval_sort, **kw_flat,
-        )
+        x_endo_flat = x_endo.reshape(flat_b, seq_len, d_endo)
+        x_exo_flat = _flat(x_exo, "x_exo", 4)
+        valid_flat = _flat(valid_mask, "valid_mask", 2)
+        if self.contagion_block is None:
+            out_flat = self.forward(
+                x_endo_flat, x_exo_flat, valid_mask=valid_flat, apply_eval_sort=eval_sort, **kw_flat,
+            )
+        else:
+            h_repr, fusion_state, resolved_regime, x_endo_head, x_exo_head, resolved_valid, resolved_x_text = self._encode_to_repr(
+                x_endo_flat, x_exo_flat,
+                x_text=kw_flat["x_text"], bag_embs=kw_flat["bag_embs"], bag_mask=kw_flat["bag_mask"],
+                msg_count=kw_flat["msg_count"], bag_age_hours=kw_flat["bag_age_hours"],
+                bag_is_offhours=kw_flat["bag_is_offhours"], revin_mu=kw_flat["revin_mu"],
+                revin_sigma=kw_flat["revin_sigma"], regime_stats=kw_flat["regime_stats"],
+                valid_mask=valid_flat,
+            )
+            x_text_panel = (
+                resolved_x_text.reshape(b_dates, k_assets, seq_len, resolved_x_text.size(-1))
+                if resolved_x_text is not None else None
+            )
+            valid_panel = resolved_valid.reshape(b_dates, k_assets) if resolved_valid is not None else None
+            h_panel = cast(torch.Tensor, cast(Any, self.contagion_block)(
+                h_repr.reshape(b_dates, k_assets, -1), x_endo, valid_mask=valid_panel, x_text=x_text_panel,
+            ))
+            out_flat = self._finalize_from_repr(
+                h_panel.reshape(flat_b, -1), fusion_state, resolved_regime, x_endo_flat, x_endo_head, x_exo_head,
+                revin_mu=kw_flat["revin_mu"], revin_sigma=kw_flat["revin_sigma"],
+                gjr_cum_sigma=kw_flat["gjr_cum_sigma"], resolved_valid=resolved_valid, apply_eval_sort=eval_sort,
+            )
         panel_diag: dict[str, Any] = dict(out_flat.diagnostics)
+        if isinstance(panel_diag.get("h_repr"), torch.Tensor):
+            panel_diag["h_repr"] = panel_diag["h_repr"].reshape(b_dates, k_assets, -1)
         bp = panel_diag.get("branch_preds")
         if isinstance(bp, dict):
             panel_diag["branch_preds"] = {
@@ -289,6 +353,8 @@ class Stage1Forecaster(nn.Module):
             "scale": [p for p in self.scale_head.parameters() if p.requires_grad],
             "text_fusion": tf_params,
         }
+        if self.contagion_block is not None:
+            groups["contagion"] = [p for p in self.contagion_block.parameters() if p.requires_grad]
         seen: set[int] = set()
         for grp_name, plist in groups.items():
             ids = [id(p) for p in plist]

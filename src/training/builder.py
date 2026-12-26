@@ -13,6 +13,7 @@ from torch import nn
 
 from src.models.quantile_losses import STAGE1_QUANTILES, ScaleNormalizedCRPSWinklerLoss, ScaleNormalizedTrapezoidalCRPSLoss, _validate_quantiles  # isort: skip
 from src.stage1 import Stage1Forecaster, TextBagAggregatorProtocol, TSBackboneProtocol, get_backbone_cls, get_fusion_cls, get_head_cls, get_scale_head_cls, get_text_aggregator_cls, validate_stage1_norm_scope  # isort: skip
+from src.stage1.contagion import CrossAssetContagionBlock  # isort: skip
 
 _FUSION_TRAIN_ONLY_KEYS: frozenset[str] = frozenset({"name", "lambda_text_aux", "ogm_alpha", "ogm_k_min", "ogm_ge_std"})
 
@@ -112,7 +113,19 @@ def build_stage1_forecaster(
     scale_head = scale_cls(**_bind_kwargs(scale_cls, sc, {
         "horizon": horizon, "d_enc": int(bb_proto.d_repr) if use_enc else 0, "use_news_scale": news_scale,
     }))
-    return Stage1Forecaster(backbone=backbone, quantile_head=quantile_head, scale_head=scale_head, fusion=fusion, text_aggregator=text_aggregator)
+    mc = cfg_section_to_dict(cfg.get("model"))
+    contagion_block: nn.Module | None = None
+    if bool(mc.get("enable_contagion", False)):
+        contagion_block = CrossAssetContagionBlock(
+            d_repr=int(bb_proto.d_repr),
+            n_inducing=int(mc.get("contagion_n_inducing", 8)),
+            n_heads=int(mc.get("contagion_n_heads", 4)),
+            dropout=float(mc.get("contagion_dropout", 0.1)),
+        )
+    return Stage1Forecaster(
+        backbone=backbone, quantile_head=quantile_head, scale_head=scale_head,
+        fusion=fusion, text_aggregator=text_aggregator, contagion_block=contagion_block,
+    )
 
 
 def build_stage1_loss(cfg: DictConfig | Mapping[str, Any]) -> nn.Module:
@@ -144,7 +157,13 @@ def build_optimizer_and_scheduler(
     h_mult, t_mult, t_wd = float(tc.get("head_lr_mult", 0.15)), float(tc.get("text_lr_mult", 0.5)), float(tc.get("text_weight_decay", 1e-2))
 
     groups = forecaster.parameter_groups()
-    specs = (("backbone", lr, wd), ("head", lr * h_mult, wd), ("scale", lr * h_mult, wd), ("text_fusion", lr * t_mult, t_wd))
+    specs = (
+        ("backbone", lr, wd),
+        ("head", lr * h_mult, wd),
+        ("scale", lr * h_mult, wd),
+        ("text_fusion", lr * t_mult, t_wd),
+        ("contagion", lr, wd),
+    )
     opt_groups: list[dict[str, Any]] = [
         {"params": groups[n], "lr": glr, "weight_decay": gwd, "group_name": n}
         for n, glr, gwd in specs if groups.get(n)
