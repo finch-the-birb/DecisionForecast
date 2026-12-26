@@ -51,6 +51,17 @@ query MyPods {
 }
 """
 
+POD_STOP_MUTATION = """
+mutation StopPod($input: PodStopInput!) {
+  podStop(input: $input) {
+    id
+    desiredStatus
+  }
+}
+"""
+
+_STATUS_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 class SyncError(Exception):
     """Error carrying only static or redacted diagnostic text."""
@@ -153,6 +164,36 @@ def extract_ssh_endpoint(pod: dict[str, Any]) -> tuple[str, int] | None:
         if fallback is None:
             fallback = endpoint
     return fallback
+
+
+def _sanitize_status_token(raw: Any) -> str:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if _STATUS_TOKEN_PATTERN.fullmatch(cleaned):
+            return cleaned
+    return "UNKNOWN"
+
+
+def get_pod_status(api_key: str, pod_id: str) -> tuple[str, str]:
+    """Return ``(pod_id, desired_status)`` via ``POD_BY_ID_QUERY`` without leaking secrets or endpoints."""
+    if not POD_ID_PATTERN.match(pod_id):
+        raise SyncError("Invalid --pod-id format.")
+    pod = query_runpod_graphql(api_key, POD_BY_ID_QUERY, {"podId": pod_id}).get("pod")
+    if not isinstance(pod, dict):
+        raise SyncError(f"Pod '{pod_id}' was not found.")
+    return pod_id, _sanitize_status_token(pod.get("desiredStatus"))
+
+
+def stop_pod(api_key: str, pod_id: str) -> tuple[str, str]:
+    """Stop a Runpod pod via GraphQL ``podStop`` without leaking secrets or endpoints."""
+    if not POD_ID_PATTERN.match(pod_id):
+        raise SyncError("Invalid --pod-id format.")
+    stopped = query_runpod_graphql(
+        api_key, POD_STOP_MUTATION, {"input": {"podId": pod_id}}
+    ).get("podStop")
+    if not isinstance(stopped, dict):
+        raise SyncError(f"Pod '{pod_id}' could not be stopped.")
+    return pod_id, _sanitize_status_token(stopped.get("desiredStatus"))
 
 
 def resolve_pod_ssh(api_key: str, pod_id: str | None) -> tuple[str, str, int]:
@@ -273,6 +314,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Target SSH config.d directory (default: ~/.ssh/config.d).",
     )
+    action_group = parser.add_mutually_exclusive_group()
+    action_group.add_argument(
+        "--status",
+        action="store_true",
+        help="Print only the pod desiredStatus without touching SSH config or printing IPs.",
+    )
+    action_group.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop the specified pod via Runpod GraphQL podStop mutation without printing secrets.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
@@ -285,6 +337,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_pod_id: str | None = (
             args.pod_id if args.pod_id is not None else args.pod_id_flag
         )
+        if args.status:
+            if target_pod_id is None:
+                raise SyncError("--status requires an explicit pod ID.")
+            api_key = load_api_key()
+            pod_id, desired_status = get_pod_status(api_key, target_pod_id)
+            print(f"OK: Pod {pod_id} status={desired_status}")
+            return 0
+        if args.stop:
+            if target_pod_id is None:
+                raise SyncError("--stop requires an explicit pod ID.")
+            api_key = load_api_key()
+            pod_id, desired_status = stop_pod(api_key, target_pod_id)
+            print(f"OK: Stopped pod {pod_id} desiredStatus={desired_status}")
+            return 0
         validated_alias = validate_ssh_alias(args.alias)
         config_path = resolve_ssh_config_path(validated_alias, args.config_dir)
         api_key = load_api_key()

@@ -13,6 +13,8 @@ HACMode = Literal["auto_nw94", "max_horizon_or_floor", "horizon_minus_1"]
 VALID_HAC_MODES: tuple[str, ...] = ("auto_nw94", "max_horizon_or_floor", "horizon_minus_1")
 CombinationMode = Literal["hmp", "simes", "hommel"]
 VALID_COMBINATION_MODES: tuple[str, ...] = ("hmp", "simes", "hommel")
+BregmanLossType = Literal["mse", "crps"]
+VALID_BREGMAN_LOSS_TYPES: tuple[str, ...] = ("mse", "crps")
 
 
 def _validate_hits(hits: np.ndarray) -> np.ndarray:
@@ -297,7 +299,7 @@ def _exact_uc_pvalue(obs_stat: float, n: int, beta: float) -> float:
 
 def non_overlapping_hmp_test(
     hits: np.ndarray, *, horizon: int = 1, test_type: str = "uc", beta: float = 0.05,
-    forecast_var: np.ndarray | None = None, n_lags: int = 4, n_mc: int = 2000, seed: int = 42,
+    forecast_var: np.ndarray | None = None, n_lags: int = 4, n_mc: int = 2500, seed: int = 42,
     combination_mode: CombinationMode = "hommel",
 ) -> dict[str, Any]:
     """Non-overlapping subsample coverage backtest aggregated via Hommel, Simes, or Wilson HMP."""
@@ -489,6 +491,130 @@ def acerbi_szekely_z2(
     }
 
 
+def _combine_pvalues(p_values: Sequence[float] | np.ndarray, combination_mode: str) -> float:
+    comb_mode = combination_mode.lower()
+    if comb_mode == "hmp":
+        return wilson_hmp(p_values)
+    if comb_mode == "simes":
+        return _simes_pvalue(p_values)
+    if comb_mode == "hommel":
+        return _hommel_pvalue(p_values)
+    raise ValueError(f"combination_mode must be one of {VALID_COMBINATION_MODES}, got {combination_mode!r}")
+
+
+def acerbi_szekely_z2_nonoverlapping(
+    y: np.ndarray, var_q: np.ndarray, es_pos: np.ndarray, *, beta: float = 0.05,
+    horizon: int = 1, eps: float = 1e-8, n_boot: int = 2500, block_len: int | None = None,
+    seed: int = 42, combination_mode: CombinationMode = "hommel",
+    fold_boundaries: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Du & Escanciano (2017) non-overlapping stride-``h`` Acerbi-Szekely ``Z2`` ES backtest.
+
+    Partitions ``(y, var_q, es_pos)`` into ``h`` disjoint stride-``h`` subseries so
+    multi-step forecast errors are non-overlapping, runs ``acerbi_szekely_z2`` per offset
+    with ``lags=0`` and ``block_len=1`` (by default), and combines offset p-values via
+    ``combination_mode`` (also reporting median p-values and mean ``Z2``).
+    """
+    b = _validate_beta(beta)
+    h_int = int(horizon)
+    if h_int < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    comb_mode = combination_mode.lower()
+    if comb_mode not in VALID_COMBINATION_MODES:
+        raise ValueError(f"combination_mode must be one of {VALID_COMBINATION_MODES}, got {combination_mode!r}")
+    y_arr = np.asarray(y, dtype=np.float64)
+    v_arr = np.asarray(var_q, dtype=np.float64)
+    es_arr = np.asarray(es_pos, dtype=np.float64)
+    if y_arr.ndim != 1 or v_arr.shape != y_arr.shape or es_arr.shape != y_arr.shape or y_arr.size < 2:
+        raise ValueError("y, var_q, es_pos must be 1D arrays of equal length >= 2")
+
+    eff_b_len = 1 if block_len is None else max(int(block_len), 1)
+    offset_stats: list[float] = []
+    offset_p_values: list[float] = []
+    offset_boot_p_values: list[float] = []
+    for t0 in range(h_int):
+        y_sub = y_arr[t0::h_int]
+        if y_sub.size < 2:
+            continue
+        v_sub = v_arr[t0::h_int]
+        es_sub = es_arr[t0::h_int]
+        offset_bounds: list[int] | None = None
+        if fold_boundaries is not None:
+            keep_mask = np.zeros(y_arr.size, dtype=bool)
+            keep_mask[t0::h_int] = True
+            offset_bounds = _remap_fold_boundaries(keep_mask, fold_boundaries)
+        res_t0 = acerbi_szekely_z2(
+            y_sub, v_sub, es_sub, beta=b, horizon=1, eps=eps,
+            hac_mode="horizon_minus_1", lags=0, fold_boundaries=offset_bounds,
+            n_boot=int(n_boot), block_len=eff_b_len, seed=int(seed) + t0 * 31,
+        )
+        offset_stats.append(float(res_t0["statistic"]))
+        offset_p_values.append(float(res_t0["p_value"]))
+        offset_boot_p_values.append(float(res_t0["z2_boot_pvalue"]))
+
+    if not offset_stats:
+        raise ValueError(f"Insufficient observations (n={y_arr.size}) for non-overlapping stride-{h_int} Z2")
+
+    return {
+        "statistic": float(np.mean(offset_stats)),
+        "p_value": _combine_pvalues(offset_p_values, comb_mode),
+        "z2_boot_pvalue": _combine_pvalues(offset_boot_p_values, comb_mode),
+        "median_p_value": float(np.median(offset_p_values)),
+        "median_boot_pvalue": float(np.median(offset_boot_p_values)),
+        "offset_statistics": offset_stats,
+        "offset_p_values": offset_p_values,
+        "offset_boot_p_values": offset_boot_p_values,
+        "horizon": h_int,
+        "n_subsamples": len(offset_stats),
+        "combination_mode": comb_mode,
+    }
+
+
+def _crps_quantile_bregman_divergence(
+    pred_a: np.ndarray, pred_b: np.ndarray, quantiles: Sequence[float],
+) -> np.ndarray:
+    """Exact integrated Bregman divergence ``int (F_a(z) - F_b(z))^2 dz`` on merged quantile knots.
+
+    Uses the discrete step CDF whose point masses match the composite trapezoidal CRPS
+    quadrature weights over strictly increasing quantile levels ``quantiles``.
+    """
+    taus = np.asarray([float(q) for q in quantiles], dtype=np.float64)
+    if taus.ndim != 1 or taus.size == 0 or np.any((taus <= 0.0) | (taus >= 1.0)):
+        raise ValueError("quantiles must be a non-empty 1D sequence strictly in (0, 1)")
+    if taus.size > 1 and np.any(np.diff(taus) <= 0.0):
+        raise ValueError(f"quantiles must be strictly increasing, got {taus.tolist()}")
+    pa = np.asarray(pred_a, dtype=np.float64)
+    pb = np.asarray(pred_b, dtype=np.float64)
+    if pa.shape != pb.shape or pa.ndim < 1 or pa.shape[-1] != taus.size:
+        raise ValueError(f"pred_a/pred_b shape {pa.shape} incompatible with quantiles len={taus.size}")
+
+    q_len = int(taus.size)
+    if q_len == 1:
+        w = np.array([1.0], dtype=np.float64)
+    else:
+        w = np.empty(q_len, dtype=np.float64)
+        w[0] = 0.5 * (taus[0] + taus[1])
+        if q_len > 2:
+            w[1:-1] = 0.5 * (taus[2:] - taus[:-2])
+        w[-1] = 1.0 - 0.5 * (taus[-2] + taus[-1])
+
+    finite_mask = np.all(np.isfinite(pa), axis=-1) & np.all(np.isfinite(pb), axis=-1)
+    pa_safe = np.sort(np.where(finite_mask[..., None], pa, 0.0), axis=-1)
+    pb_safe = np.sort(np.where(finite_mask[..., None], pb, 0.0), axis=-1)
+    knots = np.concatenate((pa_safe, pb_safe), axis=-1)
+    order = np.argsort(knots, axis=-1, kind="mergesort")
+    z_sorted = np.take_along_axis(knots, order, axis=-1)
+    dz = np.diff(z_sorted, axis=-1)
+
+    w_a = np.broadcast_to(w, pa_safe.shape)
+    w_b = np.broadcast_to(-w, pb_safe.shape)
+    d_jumps = np.concatenate((w_a, w_b), axis=-1)
+    j_sorted = np.take_along_axis(d_jumps, order, axis=-1)
+    cdf_diff = np.cumsum(j_sorted, axis=-1)[..., :-1]
+    integral = np.sum(dz * (cdf_diff ** 2), axis=-1)
+    return np.asarray(np.where(finite_mask, np.maximum(integral, 0.0), np.nan), dtype=np.float64)
+
+
 def _cross_sectional_diff_with_keep(
     loss_a: np.ndarray, loss_b: np.ndarray, valid_mask: np.ndarray | None,
     fold_boundaries: Sequence[int] | None = None,
@@ -568,6 +694,8 @@ def panel_bregman_clark_west(
     loss_a: np.ndarray, loss_b: np.ndarray, *,
     adjustment: np.ndarray | None = None,
     pred_a: np.ndarray | None = None, pred_b: np.ndarray | None = None,
+    loss_type: BregmanLossType = "mse",
+    quantiles: Sequence[float] | None = None,
     horizon: int = 1, valid_mask: np.ndarray | None = None,
     hac_mode: HACMode = "auto_nw94", lags: int | None = None,
     fold_boundaries: Sequence[int] | None = None,
@@ -576,7 +704,15 @@ def panel_bregman_clark_west(
 
     Tests ``H0: E[loss_b - loss_a + adj] <= 0`` vs ``H1: E[loss_b - loss_a + adj] > 0``
     (positive statistic favors the larger nested model ``loss_a`` over benchmark ``loss_b``).
+
+    When ``adjustment`` is omitted and ``pred_a`` / ``pred_b`` are supplied:
+      - ``loss_type="mse"`` uses ``(pred_a - pred_b)**2`` (strictly restricted to MSE).
+      - ``loss_type="crps"`` requires ``quantiles`` and ``pred_a`` / ``pred_b`` shaped
+        ``[*loss.shape, Q]``, computing the exact integrated Bregman divergence
+        ``int (F_a(z) - F_b(z))^2 dz`` on sorted merged quantile knots.
     """
+    if loss_type not in VALID_BREGMAN_LOSS_TYPES:
+        raise ValueError(f"Unsupported loss_type {loss_type!r}; expected one of {VALID_BREGMAN_LOSS_TYPES}")
     a_arr, b_arr = np.asarray(loss_a, dtype=np.float64), np.asarray(loss_b, dtype=np.float64)
     if a_arr.shape != b_arr.shape:
         raise ValueError(f"loss_a shape {a_arr.shape} must match loss_b shape {b_arr.shape}")
@@ -588,12 +724,20 @@ def panel_bregman_clark_west(
         pa, pb = np.asarray(pred_a, dtype=np.float64), np.asarray(pred_b, dtype=np.float64)
         if pa.shape != pb.shape:
             raise ValueError(f"pred_a shape {pa.shape} must match pred_b shape {pb.shape}")
-        if pa.shape == a_arr.shape:
+        if loss_type == "mse":
+            if pa.shape != a_arr.shape:
+                raise ValueError(
+                    f"For loss_type='mse', pred_a/pred_b shape {pa.shape} must match loss shape {a_arr.shape}"
+                )
             adj_arr = (pa - pb) ** 2
-        elif pa.ndim == a_arr.ndim + 1 and pa.shape[:-1] == a_arr.shape:
-            adj_arr = np.mean((pa - pb) ** 2, axis=-1)
-        else:
-            raise ValueError(f"pred shape {pa.shape} incompatible with loss shape {a_arr.shape}")
+        else:  # loss_type == "crps"
+            if quantiles is None:
+                raise ValueError("quantiles must be provided when loss_type='crps' and pred_a/pred_b are supplied")
+            if pa.ndim != a_arr.ndim + 1 or pa.shape[:-1] != a_arr.shape:
+                raise ValueError(
+                    f"For loss_type='crps', expected pred shape (*loss.shape, Q) matching {a_arr.shape}, got {pa.shape}"
+                )
+            adj_arr = _crps_quantile_bregman_divergence(pa, pb, quantiles)
     else:
         adj_arr = np.zeros_like(a_arr, dtype=np.float64)
 
