@@ -263,8 +263,9 @@ def _extract_stitched_arrays(stitched: Mapping[str, np.ndarray], taus: np.ndarra
 
 def audit_stitched_oos_model(
     stitched: Mapping[str, np.ndarray], *, quantiles: Sequence[float] = STAGE1_QUANTILES,
-    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, seed: int = 0,
+    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 2500, seed: int = 0,
     hac_mode: _et.HACMode = "auto_nw94", combination_mode: _et.CombinationMode = "hommel",
+    pareto_tail: bool = False,
 ) -> dict[str, float]:
     """Compute Phase 1 ``raw_*``, Phase 2 ``cal_*``, per-ticker tail combined & left-tail Z2 pass rates."""
     if (
@@ -277,16 +278,53 @@ def audit_stitched_oos_model(
     t_oos, n_tickers, n_horizons, _ = raw_p.shape
     fold_boundaries = _derive_fold_boundaries(stitched, t_oos)
     beta = 0.5 * float(alpha)
+    low_i = _find_quantile_index(taus, beta)
+    mask_full = vm[..., None] & np.isfinite(targets)
 
-    raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
-    cal_s = _sc.evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
+    raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=mask_full)
+    cal_s = _sc.evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=mask_full)
+
+    raw_es_flat = _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta, pareto_tail=False)
+    raw_es_par = _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta, pareto_tail=True)
+    cal_es_par = _sc.trapezoidal_es(cal_p, taus.tolist(), beta=beta, pareto_tail=True)
+    raw_fzg = _sc.patton_fzg_loss(targets, raw_p[..., low_i], -raw_es_flat, beta=beta)
+    cal_fzg = _sc.patton_fzg_loss(targets, lc, -esc, beta=beta)
+    raw_fz0_par = _sc.patton_fz0_loss(targets, raw_p[..., low_i], -raw_es_par, beta=beta)
+    cal_fz0_par = _sc.patton_fz0_loss(targets, lc, -cal_es_par, beta=beta)
+
+    def _safe_mean(arr: np.ndarray, m: np.ndarray) -> float:
+        mf = m & np.isfinite(arr)
+        return float(np.mean(arr[mf])) if bool(np.any(mf)) else 0.0
+
     out: dict[str, float] = {
         "n_oos_days": float(t_oos), "n_tickers": float(n_tickers), "n_active_tickers": float(int(np.sum(np.sum(vm, axis=0) >= 2))),
         **{f"raw_{k}": float(v) for k, v in raw_s.items()}, **{f"cal_{k}": float(v) for k, v in cal_s.items()},
+        "raw_fzg": _safe_mean(raw_fzg, mask_full),
+        "cal_fzg": _safe_mean(cal_fzg, mask_full),
+        "raw_es_pareto": _safe_mean(raw_es_par, mask_full),
+        "cal_es_pareto": _safe_mean(cal_es_par, mask_full),
+        "raw_fz0_pareto": _safe_mean(raw_fz0_par, mask_full),
+        "cal_fz0_pareto": _safe_mean(cal_fz0_par, mask_full),
+        "pareto_tail_enabled": float(bool(pareto_tail)),
     }
+    for h in anchor_horizons:
+        h_int = int(h)
+        if not (1 <= h_int <= n_horizons):
+            continue
+        hi = h_int - 1
+        m_h = mask_full[..., hi]
+        out[f"raw_fzg_h{h_int}"] = _safe_mean(raw_fzg[..., hi], m_h)
+        out[f"cal_fzg_h{h_int}"] = _safe_mean(cal_fzg[..., hi], m_h)
+        out[f"raw_es_pareto_h{h_int}"] = _safe_mean(raw_es_par[..., hi], m_h)
+        out[f"cal_es_pareto_h{h_int}"] = _safe_mean(cal_es_par[..., hi], m_h)
+        out[f"raw_fz0_pareto_h{h_int}"] = _safe_mean(raw_fz0_par[..., hi], m_h)
+        out[f"cal_fz0_pareto_h{h_int}"] = _safe_mean(cal_fz0_par[..., hi], m_h)
+
     rate_keys = ("left_lr_uc_pass_rate", "right_lr_uc_pass_rate", "left_lr_cc_pass_rate", "right_lr_cc_pass_rate", "left_dq_oos_pass_rate", "right_dq_oos_pass_rate", "left_z2_pass_rate", "left_z2_boot_pass_rate")
     accum: dict[str, list[float]] = {k: [] for k in rate_keys}
     z2_means: list[float] = []
+    no_accum: dict[str, list[float]] = {"left_z2_nonoverlap_pass_rate": [], "left_z2_nonoverlap_boot_pass_rate": []}
+    z2_no_means: list[float] = []
 
     for h in anchor_horizons:
         h_int = int(h)
@@ -296,6 +334,9 @@ def audit_stitched_oos_model(
         counts = {k: 0 for k in rate_keys}
         n_eval = 0
         z2_h: list[float] = []
+        no_counts = {"left_z2_nonoverlap_pass_rate": 0, "left_z2_nonoverlap_boot_pass_rate": 0}
+        n_eval_no = 0
+        z2_no_h: list[float] = []
         for k in range(n_tickers):
             mk = vm[:, k] & np.isfinite(targets[:, k, hi]) & np.isfinite(lc[:, k, hi]) & np.isfinite(uc[:, k, hi]) & np.isfinite(esc[:, k, hi])
             if int(np.sum(mk)) < 2:
@@ -315,26 +356,51 @@ def audit_stitched_oos_model(
             counts["left_z2_boot_pass_rate"] += int(float(z2_l["z2_boot_pvalue"]) >= _PASS_RATE_ALPHA)
             if math.isfinite(z2_st := float(z2_l["statistic"])):
                 z2_h.append(z2_st)
+            if h_int > 1 and int(yk.size) >= h_int + 1:
+                z2_no = _et.acerbi_szekely_z2_nonoverlapping(
+                    yk, lk, esk, beta=beta, horizon=h_int, n_boot=mc_samples,
+                    seed=ts, combination_mode=combination_mode, fold_boundaries=mk_bounds,
+                )
+                n_eval_no += 1
+                no_counts["left_z2_nonoverlap_pass_rate"] += int(float(z2_no["p_value"]) >= _PASS_RATE_ALPHA)
+                no_counts["left_z2_nonoverlap_boot_pass_rate"] += int(float(z2_no["z2_boot_pvalue"]) >= _PASS_RATE_ALPHA)
+                if math.isfinite(z2_no_st := float(z2_no["statistic"])):
+                    z2_no_h.append(z2_no_st)
 
         for rk in rate_keys:
             rate = (counts[rk] / float(n_eval)) if n_eval > 0 else 0.0
             out[f"{rk}_h{h_int}"] = float(rate)
             accum[rk].append(float(rate))
+        out[f"dq_left_pass_h{h_int}"] = out[f"left_dq_oos_pass_rate_h{h_int}"]
         z2_m = float(np.mean(z2_h)) if z2_h else 0.0
         out[f"left_z2_mean_h{h_int}"] = z2_m
         if z2_h:
             z2_means.append(z2_m)
+        if h_int > 1:
+            for rk, cnt_no in no_counts.items():
+                rate_no = (cnt_no / float(n_eval_no)) if n_eval_no > 0 else 0.0
+                out[f"{rk}_h{h_int}"] = float(rate_no)
+                no_accum[rk].append(float(rate_no))
+            z2_no_m = float(np.mean(z2_no_h)) if z2_no_h else 0.0
+            out[f"left_z2_nonoverlap_mean_h{h_int}"] = z2_no_m
+            if z2_no_h:
+                z2_no_means.append(z2_no_m)
 
     for rk, vals in accum.items():
         if vals:
             out[rk] = float(np.mean(vals))
     out["left_z2_mean"] = float(np.mean(z2_means)) if z2_means else 0.0
+    for rk, vals in no_accum.items():
+        if vals:
+            out[rk] = float(np.mean(vals))
+    if z2_no_means:
+        out["left_z2_nonoverlap_mean"] = float(np.mean(z2_no_means))
     return out
 
 
 def compute_per_fold_oos_breakdown(
     stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *,
-    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, mc_samples: int = 500, seed: int = 0,
+    quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, mc_samples: int = 2500, seed: int = 0,
     combination_mode: _et.CombinationMode = "hommel",
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Compute per-fold (2021/2022/2023) OOS scoring and h=1 DQ pass rates for each model."""
@@ -353,8 +419,9 @@ def compute_per_fold_oos_breakdown(
         m_folds: dict[str, dict[str, float]] = {}
         for fid in (int(x) for x in np.unique(fids)):
             rm = fids == fid
-            cal_s = _sc.evaluate_stage1_scores(cal_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
-            raw_s = _sc.evaluate_stage1_scores(raw_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
+            mask_rm = vm[rm, :, None] & np.isfinite(targets[rm])
+            cal_s = _sc.evaluate_stage1_scores(cal_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=mask_rm)
+            raw_s = _sc.evaluate_stage1_scores(raw_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=mask_rm)
             dq_ok, n_ev = 0, 0
             for k in range(raw_p.shape[1]):
                 mk = vm[rm, k] & np.isfinite(targets[rm, k, 0]) & np.isfinite(lc[rm, k, 0])
@@ -439,12 +506,13 @@ def _loss_cubes(preds: np.ndarray, targets: np.ndarray, vm: np.ndarray, lower: n
     u = targets[..., None] - preds
     pin_2x = 2.0 * np.mean(np.maximum(taus * u, (taus - 1.0) * u), axis=-1)
     wql = np.empty_like(pin_2x)
-    has_v = bool(np.any(vm))
     for hi in range(targets.shape[2]):
-        scale = max(float(np.mean(np.abs(targets[:, :, hi])[vm])) if has_v else 0.0, 1e-8)
+        m_hi = vm & np.isfinite(targets[:, :, hi])
+        scale = max(float(np.mean(np.abs(targets[:, :, hi])[m_hi])) if bool(np.any(m_hi)) else 0.0, 1e-8)
         wql[:, :, hi] = pin_2x[:, :, hi] / scale
     return {
         "fz0": _sc.patton_fz0_loss(targets, lower, -es, beta=beta),
+        "fzg": _sc.patton_fzg_loss(targets, lower, -es, beta=beta),
         "wql": wql,
         "winkler": _sc.winkler_interval_score(lower, upper, targets, alpha=alpha),
         "crps": _sc.trapezoidal_crps(preds, targets, taus.tolist()),
@@ -535,10 +603,11 @@ def _run_mcs_suite(
 def compare_stitched_oos_models(
     stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str,
     reference_models: Sequence[str] | None = None, quantiles: Sequence[float] = STAGE1_QUANTILES,
-    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 1000,
+    alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 2500, n_boot: int = 1000,
     seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat", hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True,
     combination_mode: _et.CombinationMode = "hommel", gamma: float | None = None, window_size: int | None = None,
     calibration_mode: str | None = None, excluded_tickers: Sequence[str] | None = None,
+    pareto_tail: bool = False,
 ) -> dict[str, Any]:
     """Audit each model and run raw + calibrated pairwise DM/GW (seam-free NW-HAC), Holm, MCS, per-fold, and Basel proxy suites."""
     if not stitched_by_model:
@@ -565,6 +634,7 @@ def compare_stitched_oos_models(
         audits[name] = audit_stitched_oos_model(
             st, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons,
             mc_samples=mc_samples, seed=seed, hac_mode=hac_mode, combination_mode=combination_mode,
+            pareto_tail=pareto_tail,
         )
         raw_p, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(st, taus, alpha)
         cc = _loss_cubes(cal_p, targets, vm, lc, uc, esc, taus, alpha)
@@ -628,6 +698,7 @@ def compare_stitched_oos_models(
             "gamma": eff_gamma, "window_size": eff_win, "calibration_mode": eff_cm,
             "combination_mode": str(combination_mode), "excluded_tickers": excl_list,
             "fold_boundaries": list(fold_boundaries) if fold_boundaries is not None else None,
+            "pareto_tail": bool(pareto_tail),
         },
     }
 
@@ -699,10 +770,11 @@ def run_oos_evaluation_and_emit_summary(
     run_id: str, stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *, reference_model: str,
     reference_models: Sequence[str] | None = None, runs_dir: Path | str = Path("artifacts/runs"),
     quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10),
-    mc_samples: int = 500, n_boot: int = 1000, seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat",
+    mc_samples: int = 2500, n_boot: int = 1000, seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat",
     hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True, aci_gamma_grid: Mapping[str, Any] | None = None,
     combination_mode: _et.CombinationMode = "hommel", gamma: float | None = None, window_size: int | None = None,
     calibration_mode: str | None = None, excluded_tickers: Sequence[str] | None = None,
+    pareto_tail: bool = False,
 ) -> tuple[dict[str, Any], Path]:
     """Run OOS evaluation, write ``oos_report.json``, and emit deterministic ``summary.json``."""
     try:
@@ -711,6 +783,7 @@ def run_oos_evaluation_and_emit_summary(
             alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, n_boot=n_boot, seed=seed,
             tail_mode=tail_mode, hac_mode=hac_mode, hln_adjust=hln_adjust, combination_mode=combination_mode,
             gamma=gamma, window_size=window_size, calibration_mode=calibration_mode, excluded_tickers=excluded_tickers,
+            pareto_tail=pareto_tail,
         )
         if aci_gamma_grid is not None:
             report["aci_gamma_grid"] = aci_gamma_grid

@@ -26,7 +26,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.stats import norm  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -90,15 +91,29 @@ def reconstruct_monotone_pdf(
     q_values: np.ndarray,
     n_grid: int = 320,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct a smooth density from quantile knots in probit coordinates.
+
+    Uses a C2 ``CubicSpline`` over ``u = Phi^{-1}(tau)`` (eliminating the C1 PCHIP
+    "M-dip" at symmetric modes such as ``N(0,1)`` and ``Student-t``), falling back to
+    ``PchipInterpolator`` in probit space if an empirical knot curve would violate
+    strict monotonicity on ``u_grid``.
+    """
     taus = np.asarray(quantiles, dtype=np.float64)
     q_mono = np.asarray(q_values, dtype=np.float64).copy()
     for i in range(1, len(q_mono)):
         q_mono[i] = max(q_mono[i - 1] + 1e-6, q_mono[i])
-    pchip = PchipInterpolator(taus, q_mono)
-    tau_grid = np.linspace(float(taus[0]), float(taus[-1]), n_grid)
-    y_grid = pchip(tau_grid)
-    dq_dtau = np.maximum(pchip.derivative()(tau_grid), 1e-6)
-    return y_grid, 1.0 / dq_dtau
+    u = norm.ppf(np.clip(taus, 1e-6, 1.0 - 1e-6))
+    u_grid = np.linspace(float(u[0]), float(u[-1]), n_grid)
+    spline = CubicSpline(u, q_mono, bc_type="not-a-knot")
+    dq_du = spline.derivative()(u_grid)
+    if np.all(np.isfinite(dq_du)) and float(np.min(dq_du)) > 1e-6:
+        y_grid = spline(u_grid)
+    else:
+        pchip = PchipInterpolator(u, q_mono)
+        y_grid = pchip(u_grid)
+        dq_du = pchip.derivative()(u_grid)
+    pdf = norm.pdf(u_grid) / np.maximum(dq_du, 1e-8)
+    return y_grid, pdf
 
 
 def select_calm_and_shock_days(

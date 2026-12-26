@@ -261,6 +261,7 @@ def _resolve_end_idx_all(
 def _guard_and_bound_point(
     ql_r: float, qh_r: float, eta_l: float, eta_r: float, es_g: float | None, *,
     tail_mode: TailShiftMode = "flat", es_shift_coef: float | None = None,
+    q_med_r: float | None = None, eps: float = 1e-6,
 ) -> tuple[float, float, float, bool, bool]:
     rl0, ru0 = ql_r - eta_l, qh_r + eta_r
     is_inv = bool(np.isfinite(rl0) and np.isfinite(ru0) and rl0 > ru0)
@@ -269,6 +270,17 @@ def _guard_and_bound_point(
     is_neg_es = bool(es_g is not None and np.isfinite(es_g) and np.isfinite(eta_l) and (es_g + es_delta <= 0.0))
     eta_l = _guard_negative_eta_left(eta_l, ql_r, es_g, tail_mode=tail_mode, es_shift_coef=c_eff)
     rl, ru = ql_r - eta_l, qh_r + eta_r
+    if q_med_r is not None and np.isfinite(q_med_r):
+        med = float(q_med_r)
+        gap = max(float(eps), 0.0)
+        if np.isfinite(eta_l) and eta_l < 0.0 and np.isfinite(ql_r) and np.isfinite(rl):
+            l_ceil = (med - gap) if ql_r <= (med - gap) else med
+            if rl > l_ceil:
+                rl = l_ceil
+                eta_l = ql_r - rl
+        if np.isfinite(eta_r) and eta_r < 0.0 and np.isfinite(qh_r) and np.isfinite(ru):
+            u_floor = (med + gap) if qh_r >= (med + gap) else med
+            ru = max(ru, u_floor)
     if np.isfinite(rl) and np.isfinite(ru) and rl > ru:
         mid = 0.5 * (rl + ru)
         return mid, mid, eta_l, is_inv, is_neg_es
@@ -284,6 +296,7 @@ def _calibrate_panel_horizon_core(
     pool_shrink_lambda: float = 0.0, non_overlapping_blocks: bool = False,
     tail_mode: TailShiftMode = "flat", es_shift_coef: float | None = None,
     cal_end_idx: np.ndarray | None = None, test_end_idx: np.ndarray | None = None,
+    q_med_cal: np.ndarray | None = None, q_med_test: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
     alpha_min, alpha_max = float(alpha_bounds[0]), float(alpha_bounds[1])
     if horizon < 1 or not (0.0 < alpha < 1.0) or gamma < 0.0 or window_size < 1 or not (0.0 < alpha_min <= alpha_max < 1.0):
@@ -365,12 +378,21 @@ def _calibrate_panel_horizon_core(
             if g >= t_cal:
                 ti = g - t_cal
                 es_g = float(es_raw_test[ti, k]) if es_raw_test is not None else None
+                qm_g = float(q_med_test[ti, k]) if q_med_test is not None else None
                 lower_all[g, k], upper_all[g, k], eta_l, pre_inv_test[ti, k], pre_neg_es_test[ti, k] = _guard_and_bound_point(
-                    float(ql_all[g, k]), float(qh_all[g, k]), eta_l, eta_r, es_g, tail_mode=tail_mode, es_shift_coef=c_es,
+                    float(ql_all[g, k]), float(qh_all[g, k]), eta_l, eta_r, es_g,
+                    tail_mode=tail_mode, es_shift_coef=c_es, q_med_r=qm_g,
                 )
                 elt[ti, k], ert[ti, k], alt[ti, k], art[ti, k] = eta_l, eta_r, a_left[k], a_right[k]
             else:
                 rl, ru = ql_all[g, k] - eta_l, qh_all[g, k] + eta_r
+                if q_med_cal is not None and np.isfinite(q_med_cal[g, k]):
+                    qm_c = float(q_med_cal[g, k])
+                    gap = 1e-6
+                    if np.isfinite(eta_l) and eta_l < 0.0 and np.isfinite(ql_all[g, k]) and np.isfinite(rl):
+                        rl = min(rl, (qm_c - gap) if ql_all[g, k] <= (qm_c - gap) else qm_c)
+                    if np.isfinite(eta_r) and eta_r < 0.0 and np.isfinite(qh_all[g, k]) and np.isfinite(ru):
+                        ru = max(ru, (qm_c + gap) if qh_all[g, k] >= (qm_c + gap) else qm_c)
                 lower_all[g, k], upper_all[g, k] = (0.5 * (rl + ru), 0.5 * (rl + ru)) if (np.isfinite(rl) and np.isfinite(ru) and rl > ru) else (rl, ru)
 
     es_cal_out = (es_raw_test + np.where(elt < 0.0, c_es * elt, elt)) if es_raw_test is not None else None
@@ -475,21 +497,52 @@ def _validate_panel_inputs(
     return q, y, v
 
 
+def _resolve_median_index(taus: tuple[float, ...]) -> int:
+    tau_arr = np.asarray(taus, dtype=np.float64)
+    med_m = np.flatnonzero(np.isclose(tau_arr, 0.50, rtol=0.0, atol=1e-9))
+    return int(med_m[0]) if med_m.size > 0 else int(np.argmin(np.abs(tau_arr - 0.50)))
+
+
+def _clamp_narrowed_bounds_around_median(
+    q_raw: np.ndarray,
+    idx_low: int,
+    idx_high: int,
+    med_idx: int,
+    lower_t: np.ndarray,
+    upper_t: np.ndarray,
+    eta_left: np.ndarray,
+    eta_right: np.ndarray,
+    *,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Prevent extreme negative-``eta`` narrowing from crossing past the median."""
+    if not (idx_low < med_idx < idx_high):
+        return lower_t, upper_t
+    q_med = q_raw[..., med_idx]
+    gap = max(float(eps), 0.0)
+    l_ceil = np.where(q_raw[..., idx_low] <= (q_med - gap), q_med - gap, q_med)
+    u_floor = np.where(q_raw[..., idx_high] >= (q_med + gap), q_med + gap, q_med)
+    clamped_l = np.where(eta_left < 0.0, np.minimum(lower_t, l_ceil), lower_t)
+    clamped_u = np.where(eta_right < 0.0, np.maximum(upper_t, u_floor), upper_t)
+    return clamped_l, clamped_u
+
+
 def _compress_interior_toward_median(
     quantiles_cal: np.ndarray, q_raw: np.ndarray, taus: tuple[float, ...],
     idx_low: int, idx_high: int, lower_t: np.ndarray, upper_t: np.ndarray,
-    eta_left: np.ndarray, eta_right: np.ndarray,
+    eta_left: np.ndarray, eta_right: np.ndarray, *, eps: float = 1e-6,
 ) -> None:
     """Monotone affine compression of interior quantiles toward q_0.50 when narrowing (eta < 0)."""
-    tau_arr = np.asarray(taus, dtype=np.float64)
-    med_m = np.flatnonzero(np.isclose(tau_arr, 0.50, rtol=0.0, atol=1e-9))
-    med_idx = int(med_m[0]) if med_m.size > 0 else int(np.argmin(np.abs(tau_arr - 0.50)))
+    med_idx = _resolve_median_index(taus)
     if not (idx_low < med_idx < idx_high):
         return
+    eff_lower, eff_upper = _clamp_narrowed_bounds_around_median(
+        q_raw, idx_low, idx_high, med_idx, lower_t, upper_t, eta_left, eta_right, eps=eps,
+    )
     q_med = q_raw[..., med_idx]
     if med_idx > idx_low + 1:
         span_l = q_med - q_raw[..., idx_low]
-        new_span_l = np.maximum(q_med - lower_t, 0.0)
+        new_span_l = np.maximum(q_med - eff_lower, 0.0)
         frac_l = np.clip((q_med[..., None] - q_raw[..., idx_low + 1 : med_idx]) / np.maximum(span_l[..., None], 1e-12), 0.0, 1.0)
         comp_l = q_med[..., None] - new_span_l[..., None] * frac_l
         quantiles_cal[..., idx_low + 1 : med_idx] = np.where(
@@ -499,7 +552,7 @@ def _compress_interior_toward_median(
         )
     if idx_high > med_idx + 1:
         span_r = q_raw[..., idx_high] - q_med
-        new_span_r = np.maximum(upper_t - q_med, 0.0)
+        new_span_r = np.maximum(eff_upper - q_med, 0.0)
         frac_r = np.clip((q_raw[..., med_idx + 1 : idx_high] - q_med[..., None]) / np.maximum(span_r[..., None], 1e-12), 0.0, 1.0)
         comp_r = q_med[..., None] + new_span_r[..., None] * frac_r
         quantiles_cal[..., med_idx + 1 : idx_high] = np.where(
@@ -512,27 +565,34 @@ def _compress_interior_toward_median(
 def _apply_tail_calibration_shifts(
     q_raw: np.ndarray, taus: tuple[float, ...], idx_low: int, idx_high: int,
     eta_left: np.ndarray, eta_right: np.ndarray, *, alpha: float, tail_mode: TailShiftMode = "flat",
+    eps: float = 1e-6,
 ) -> np.ndarray:
     quantiles_cal = q_raw.copy()
-    lower_t, upper_t = q_raw[..., idx_low] - eta_left, q_raw[..., idx_high] + eta_right
+    med_idx = _resolve_median_index(taus)
+    raw_lower_t, raw_upper_t = q_raw[..., idx_low] - eta_left, q_raw[..., idx_high] + eta_right
+    lower_t, upper_t = _clamp_narrowed_bounds_around_median(
+        q_raw, idx_low, idx_high, med_idx, raw_lower_t, raw_upper_t, eta_left, eta_right, eps=eps,
+    )
+    eff_eta_l = q_raw[..., idx_low] - lower_t
+    eff_eta_r = upper_t - q_raw[..., idx_high]
     if tail_mode == "flat":
         tau_arr = np.asarray(taus, dtype=np.float64)
-        quantiles_cal[..., tau_arr <= (alpha / 2.0 + 1e-9)] -= eta_left[..., None]
-        quantiles_cal[..., tau_arr >= (1.0 - alpha / 2.0 - 1e-9)] += eta_right[..., None]
-        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
+        quantiles_cal[..., tau_arr <= (alpha / 2.0 + 1e-9)] -= eff_eta_l[..., None]
+        quantiles_cal[..., tau_arr >= (1.0 - alpha / 2.0 - 1e-9)] += eff_eta_r[..., None]
+        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eff_eta_l, eff_eta_r, eps=eps)
         return quantiles_cal
     quantiles_cal[..., idx_low], quantiles_cal[..., idx_high] = lower_t, upper_t
     if tail_mode in ("endpoint_only", "left_tail_smooth"):
         if tail_mode == "left_tail_smooth":
             tau_low, denom = float(taus[idx_low]), max(float(taus[idx_low]), 1e-8)
             tau_left = np.asarray(taus[: idx_low + 1], dtype=np.float64)
-            w_left = np.where(eta_left[..., None] >= 0.0, 1.0 + 0.35 * ((tau_low - tau_left) / denom), tau_left / denom)
-            quantiles_cal[..., : idx_low + 1] = q_raw[..., : idx_low + 1] - w_left * eta_left[..., None]
+            w_left = np.where(eff_eta_l[..., None] >= 0.0, 1.0 + 0.35 * ((tau_low - tau_left) / denom), tau_left / denom)
+            quantiles_cal[..., : idx_low + 1] = q_raw[..., : idx_low + 1] - w_left * eff_eta_l[..., None]
         if idx_low > 0:
             quantiles_cal[..., :idx_low] = np.minimum(quantiles_cal[..., :idx_low], lower_t[..., None])
         if idx_high + 1 < q_raw.shape[-1]:
             quantiles_cal[..., idx_high + 1 :] = np.maximum(q_raw[..., idx_high + 1 :], upper_t[..., None])
-        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
+        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eff_eta_l, eff_eta_r, eps=eps)
         return quantiles_cal
     med_m = np.flatnonzero(np.isclose(np.asarray(taus, dtype=np.float64), 0.50, rtol=0.0, atol=1e-9))
     q_med = q_raw[..., int(med_m[0])] if med_m.size > 0 else 0.5 * (q_raw[..., idx_low] + q_raw[..., idx_high])
@@ -544,7 +604,7 @@ def _apply_tail_calibration_shifts(
         gap_r = np.maximum(q_raw[..., idx_high + 1 :] - q_raw[..., idx_high : idx_high + 1], 0.0)
         ratio_r = np.clip((upper_t - q_med) / np.maximum(q_raw[..., idx_high] - q_med, 1e-6), 0.25, 4.0)
         quantiles_cal[..., idx_high + 1 :] = upper_t[..., None] + ratio_r[..., None] * gap_r
-    _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
+    _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eff_eta_l, eff_eta_r, eps=eps)
     return quantiles_cal
 
 
@@ -664,13 +724,16 @@ def calibrate_panel_static_split_cqr(
     pre_inv, pre_neg_es = np.zeros((t_test, n_tickers, n_horizons), dtype=bool), np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
 
     es_coef = _left_tail_es_shift_coef(tail_mode, taus, idx_low)
+    med_idx = _resolve_median_index(taus)
+    use_med_guard = idx_low < med_idx < idx_high
     for t in range(t_test):
         for k in range(n_tickers):
             for h_idx in range(n_horizons):
+                qm_tk = float(q_test_arr[t, k, h_idx, med_idx]) if use_med_guard else None
                 lower_cal[t, k, h_idx], upper_cal[t, k, h_idx], eta_left[t, k, h_idx], pre_inv[t, k, h_idx], pre_neg_es[t, k, h_idx] = _guard_and_bound_point(
                     float(q_test_arr[t, k, h_idx, idx_low]), float(q_test_arr[t, k, h_idx, idx_high]),
                     float(eta_left[t, k, h_idx]), float(eta_right[t, k, h_idx]), float(es_raw[t, k, h_idx]),
-                    tail_mode=tail_mode, es_shift_coef=es_coef,
+                    tail_mode=tail_mode, es_shift_coef=es_coef, q_med_r=qm_tk,
                 )
 
     a_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
@@ -705,6 +768,8 @@ def calibrate_panel_asymmetric_cqr_aci(
     q_cal_arr, y_cal_arr, v_cal = _validate_panel_inputs(q_cal, y_cal, valid_cal, n_q=n_q, expected_nh=(n_tickers, n_horizons), valid_name="valid_cal")
     s_cal_3d, s_test_3d = _resolve_panel_scales(q_cal_arr, q_test_arr, idx_low, idx_high, score_scale_mode, scale_cal, scale_test, scale_floor)
     es_coef = _left_tail_es_shift_coef(tail_mode, taus, idx_low)
+    med_idx = _resolve_median_index(taus)
+    use_med_guard = idx_low < med_idx < idx_high
 
     es_raw, shape_3d = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0), (t_test, n_tickers, n_horizons)
     lower_cal, upper_cal = np.empty(shape_3d, dtype=np.float64), np.empty(shape_3d, dtype=np.float64)
@@ -724,6 +789,8 @@ def calibrate_panel_asymmetric_cqr_aci(
             pool_shrink_lambda=lam, non_overlapping_blocks=bool(non_overlapping_blocks),
             tail_mode=tail_mode, es_shift_coef=es_coef,
             cal_end_idx=cal_end_idx, test_end_idx=test_end_idx,
+            q_med_cal=q_cal_arr[:, :, h_idx, med_idx] if use_med_guard else None,
+            q_med_test=q_test_arr[:, :, h_idx, med_idx] if use_med_guard else None,
         )
         assert esc is not None
         lower_cal[:, :, h_idx], upper_cal[:, :, h_idx], eta_left[:, :, h_idx], eta_right[:, :, h_idx] = lt, ut, el, er
