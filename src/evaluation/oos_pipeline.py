@@ -67,6 +67,8 @@ class FoldPredictions:
     msg_vol_test: np.ndarray | None = None
     sigma_test: np.ndarray | None = None
     sigma_cal: np.ndarray | None = None
+    cal_end_idx: np.ndarray | None = None
+    test_end_idx: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if int(self.fold_id) < 1:
@@ -85,6 +87,14 @@ class FoldPredictions:
             _validate_fold_sigma_shape(self.sigma_test, t_len=t_te, n_assets=n_a, n_horizons=n_h, name="sigma_test")
         if self.sigma_cal is not None:
             _validate_fold_sigma_shape(self.sigma_cal, t_len=t_v2, n_assets=n_a, n_horizons=n_h, name="sigma_cal")
+        if (self.cal_end_idx is None) != (self.test_end_idx is None):
+            raise ValueError("cal_end_idx and test_end_idx must both be provided or both be None")
+        if self.cal_end_idx is not None and self.test_end_idx is not None:
+            c_idx, te_idx = np.asarray(self.cal_end_idx), np.asarray(self.test_end_idx)
+            if c_idx.shape != (t_v2,) or te_idx.shape != (t_te,):
+                raise ValueError(f"Expected cal_end_idx ({t_v2},) and test_end_idx ({t_te},), got {c_idx.shape} and {te_idx.shape}")
+            if not (np.issubdtype(c_idx.dtype, np.integer) and np.issubdtype(te_idx.dtype, np.integer)):
+                raise ValueError("cal_end_idx and test_end_idx must be integer arrays")
 
 
 def _validate_quantiles(quantiles: Sequence[float]) -> np.ndarray:
@@ -100,6 +110,25 @@ def _find_quantile_index(taus: np.ndarray, target_tau: float) -> int:
     if diffs[idx] > 1e-6:
         raise ValueError(f"Target quantile {target_tau} not found in {taus.tolist()}")
     return idx
+
+
+def _derive_fold_boundaries(stitched: Mapping[str, np.ndarray], t_oos: int) -> list[int] | None:
+    """Resolve monotonic fold seam boundaries ``[0, b1, ..., T]`` from stitched metadata."""
+    if "fold_boundaries" in stitched and stitched["fold_boundaries"] is not None:
+        raw = np.asarray(stitched["fold_boundaries"])
+        if raw.ndim != 1 or raw.size < 2 or not np.issubdtype(raw.dtype, np.integer):
+            raise ValueError(f"fold_boundaries must be a 1D integer array of length >= 2, got shape {raw.shape}")
+        pts = sorted({0, int(t_oos), *(int(x) for x in raw.tolist())})
+        if pts[0] < 0 or pts[-1] > int(t_oos):
+            raise ValueError(f"fold_boundaries {pts} out of range [0, {t_oos}]")
+        return pts
+    if "fold_ids" in stitched and stitched["fold_ids"] is not None:
+        fids = np.asarray(stitched["fold_ids"], dtype=np.int64)
+        if fids.shape != (int(t_oos),) or int(t_oos) == 0:
+            return None
+        cuts = (np.flatnonzero(fids[1:] != fids[:-1]) + 1).tolist()
+        return [0, *(int(c) for c in cuts), int(t_oos)]
+    return None
 
 
 def stitch_calibrated_oos_folds(
@@ -124,6 +153,7 @@ def stitch_calibrated_oos_folds(
     seen_ids: set[int] = set()
     ref_shape: tuple[int, int, int] | None = None
     has_mv, has_sig, has_sig_cal, eff_modes = [], [], [], []
+    fold_boundaries: list[int] = [0]
     parts: dict[str, list[np.ndarray]] = {
         k: [] for k in ("raw_preds", "cal_preds", "targets", "valid_mask", "lower_cal", "upper_cal", "es_cal", "eta_left", "eta_right", "alpha_left_traj", "alpha_right_traj", "fold_ids", "msg_vol", "sigma")
     }
@@ -171,6 +201,7 @@ def stitch_calibrated_oos_folds(
                     vp, vt, tp, tt, quantiles=taus.tolist(), alpha=alpha, gamma=gamma, window_size=window_size,
                     valid_cal=vv, valid_test=tv, score_scale_mode=eff_sm, scale_cal=sc_f, scale_test=st_f, tail_mode=tail_mode,
                     pool_shrink_lambda=lam, non_overlapping_blocks=non_overlapping_blocks,
+                    cal_end_idx=fold.cal_end_idx, test_end_idx=fold.test_end_idx,
                 )
         assert cal_res.quantiles_cal is not None and cal_res.es_cal is not None
         for pk, pv in (
@@ -181,6 +212,7 @@ def stitch_calibrated_oos_folds(
             ("alpha_right_traj", np.asarray(cal_res.alpha_right_traj, dtype=np.float64)), ("fold_ids", np.full(int(tp.shape[0]), fid, dtype=np.int64)),
         ):
             parts[pk].append(pv)
+        fold_boundaries.append(fold_boundaries[-1] + int(tp.shape[0]))
         has_mv.append(fold.msg_vol_test is not None)
         if fold.msg_vol_test is not None:
             parts["msg_vol"].append(np.asarray(fold.msg_vol_test, dtype=np.float64))
@@ -196,6 +228,10 @@ def stitch_calibrated_oos_folds(
         "effective_score_scale_mode": np.asarray(res_eff), "sigma_cal_present": np.asarray(bool(all(has_sig_cal)), dtype=bool),
         "tail_mode": np.asarray(str(tail_mode)), "pool_shrink_lambda": np.asarray(lam, dtype=np.float64),
         "unified_cal_scale": np.asarray(str(unified_cal_scale)), "non_overlapping_blocks": np.asarray(bool(non_overlapping_blocks), dtype=bool),
+        "fold_boundaries": np.asarray(fold_boundaries, dtype=np.int64),
+        "gamma": np.asarray(float(gamma), dtype=np.float64),
+        "window_size": np.asarray(int(window_size), dtype=np.int64),
+        "calibration_mode": np.asarray(str(calibration_mode)),
     })
     if parts["msg_vol"]:
         stitched["msg_vol"] = np.concatenate(parts["msg_vol"], axis=0)
@@ -228,14 +264,18 @@ def _extract_stitched_arrays(stitched: Mapping[str, np.ndarray], taus: np.ndarra
 def audit_stitched_oos_model(
     stitched: Mapping[str, np.ndarray], *, quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, seed: int = 0,
-    hac_mode: _et.HACMode = "auto_nw94",
+    hac_mode: _et.HACMode = "auto_nw94", combination_mode: _et.CombinationMode = "hommel",
 ) -> dict[str, float]:
-    """Compute Phase 1 ``raw_*``, Phase 2 ``cal_*``, per-ticker tail HMP & left-tail Z2 pass rates."""
-    if not (0.0 < float(alpha) < 1.0) or int(mc_samples) < 1 or hac_mode not in _et.VALID_HAC_MODES:
-        raise ValueError("Invalid alpha, mc_samples, or hac_mode")
+    """Compute Phase 1 ``raw_*``, Phase 2 ``cal_*``, per-ticker tail combined & left-tail Z2 pass rates."""
+    if (
+        not (0.0 < float(alpha) < 1.0) or int(mc_samples) < 1
+        or hac_mode not in _et.VALID_HAC_MODES or combination_mode not in _et.VALID_COMBINATION_MODES
+    ):
+        raise ValueError("Invalid alpha, mc_samples, hac_mode, or combination_mode")
     taus = _validate_quantiles(quantiles)
     raw_p, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(stitched, taus, alpha)
     t_oos, n_tickers, n_horizons, _ = raw_p.shape
+    fold_boundaries = _derive_fold_boundaries(stitched, t_oos)
     beta = 0.5 * float(alpha)
 
     raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
@@ -262,14 +302,15 @@ def audit_stitched_oos_model(
                 continue
             yk, lk, uk, esk = targets[mk, k, hi], lc[mk, k, hi], uc[mk, k, hi], esc[mk, k, hi]
             lh, rh, ts = yk < lk, yk > uk, int(seed) + h_int * 1009 + k
+            mk_bounds = _et._remap_fold_boundaries(mk, fold_boundaries)
             n_eval += 1
-            counts["left_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="uc", beta=beta, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["left_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["left_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="dq", beta=beta, forecast_var=lk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            counts["right_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="dq", beta=beta, forecast_var=uk, n_mc=mc_samples, seed=ts)["p_value"]) >= _PASS_RATE_ALPHA)
-            z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode)
+            counts["left_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="uc", beta=beta, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_lr_uc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="uc", beta=beta, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["left_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["left_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="dq", beta=beta, forecast_var=lk, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["right_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="dq", beta=beta, forecast_var=uk, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
+            z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode, fold_boundaries=mk_bounds, seed=ts)
             counts["left_z2_pass_rate"] += int(float(z2_l["p_value"]) >= _PASS_RATE_ALPHA)
             if math.isfinite(z2_st := float(z2_l["statistic"])):
                 z2_h.append(z2_st)
@@ -293,8 +334,11 @@ def audit_stitched_oos_model(
 def compute_per_fold_oos_breakdown(
     stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *,
     quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, mc_samples: int = 500, seed: int = 0,
+    combination_mode: _et.CombinationMode = "hommel",
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Compute per-fold (2021/2022/2023) OOS scoring and h=1 DQ pass rates for each model."""
+    if combination_mode not in _et.VALID_COMBINATION_MODES:
+        raise ValueError(f"Unsupported combination_mode={combination_mode!r}")
     taus, beta = _validate_quantiles(quantiles), 0.5 * float(alpha)
     out: dict[str, dict[str, dict[str, float]]] = {}
     for name, st in stitched_by_model.items():
@@ -317,7 +361,7 @@ def compute_per_fold_oos_breakdown(
                     continue
                 n_ev += 1
                 lh = targets[rm, k, 0][mk] < lc[rm, k, 0][mk]
-                dq_ok += int(float(_et.non_overlapping_hmp_test(lh, horizon=1, test_type="dq", beta=beta, forecast_var=lc[rm, k, 0][mk], n_mc=mc_samples, seed=int(seed) + 1009 + fid * 131 + k)["p_value"]) >= _PASS_RATE_ALPHA)
+                dq_ok += int(float(_et.non_overlapping_hmp_test(lh, horizon=1, test_type="dq", beta=beta, forecast_var=lc[rm, k, 0][mk], n_mc=mc_samples, seed=int(seed) + 1009 + fid * 131 + k, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
             m_folds[_FOLD_LABELS.get(fid, f"fold_{fid}")] = {
                 "n_days": float(int(np.sum(rm))), "cal_crps": float(cal_s["crps"]), "cal_winkler": float(cal_s["winkler"]),
                 "cal_fz0": float(cal_s["fz0"]), "cal_coverage": float(cal_s["coverage"]), "cal_es": float(cal_s["es"]),
@@ -329,29 +373,36 @@ def compute_per_fold_oos_breakdown(
     return out
 
 
-def _basel_h1_stats(q_h1: np.ndarray, y_h1: np.ndarray, vm: np.ndarray, taus: np.ndarray, alpha: float, window: int) -> dict[str, float]:
+def _basel_h1_stats(
+    q_h1: np.ndarray, y_h1: np.ndarray, vm: np.ndarray, taus: np.ndarray, alpha: float, window: int,
+    fold_boundaries: Sequence[int] | None = None,
+) -> dict[str, float]:
     beta = 0.5 * float(alpha)
     i1 = _find_quantile_index(taus, 0.01 if float(np.min(np.abs(taus - 0.01))) <= 1e-6 else beta)
     i5 = _find_quantile_index(taus, 0.05 if float(np.min(np.abs(taus - 0.05))) <= 1e-6 else beta)
     es_b = 0.025 if float(np.min(np.abs(taus - 0.025))) <= 1e-6 else beta
     v1, v5, es25 = q_h1[..., i1], q_h1[..., i5], np.abs(_sc.trapezoidal_es(q_h1, taus.tolist(), beta=es_b))
+    segs = _et._resolve_fold_segments(int(q_h1.shape[0]), fold_boundaries)
     rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for k in range(q_h1.shape[1]):
-        mk = vm[:, k] & np.isfinite(y_h1[:, k]) & np.isfinite(v1[:, k]) & np.isfinite(v5[:, k]) & np.isfinite(es25[:, k])
-        if (nv := int(np.sum(mk))) == 0:
-            continue
-        h1, h5, av1, esk = (y_h1[mk, k] < v1[mk, k]).astype(np.int64), (y_h1[mk, k] < v5[mk, k]).astype(np.int64), np.abs(v1[mk, k]), es25[mk, k]
-        if nv >= window:
-            c1, c5 = np.concatenate(([0], np.cumsum(h1))), np.concatenate(([0], np.cumsum(h5)))
-            cv, ce = np.concatenate(([0.0], np.cumsum(av1))), np.concatenate(([0.0], np.cumsum(esk)))
-            b1, b5 = c1[window:] - c1[:-window], (c5[window:] - c5[:-window]).astype(np.float64)
-            mv1, mes = (cv[window:] - cv[:-window]) / float(window), (ce[window:] - ce[:-window]) / float(window)
-        else:
-            b1 = np.array([round(int(np.sum(h1)) * float(window) / float(nv))], dtype=np.int64)
-            b5 = np.array([float(round(int(np.sum(h5)) * float(window) / float(nv)))], dtype=np.float64)
-            mv1, mes = np.array([float(np.mean(av1))], dtype=np.float64), np.array([float(np.mean(esk))], dtype=np.float64)
-        mult = np.where(b1 <= 4, 3.00, np.where(b1 >= 10, 4.00, np.vectorize(lambda x: _AMBER_PLUS.get(int(x), 3.00), otypes=[np.float64])(b1)))
-        rows.append((b1, b5, mult, mult * mv1, mes))
+        for s, e in segs:
+            mk = vm[s:e, k] & np.isfinite(y_h1[s:e, k]) & np.isfinite(v1[s:e, k]) & np.isfinite(v5[s:e, k]) & np.isfinite(es25[s:e, k])
+            if (nv := int(np.sum(mk))) == 0:
+                continue
+            yk_s, v1_s, v5_s, es_s = y_h1[s:e, k][mk], v1[s:e, k][mk], v5[s:e, k][mk], es25[s:e, k][mk]
+            h1, h5 = (yk_s < v1_s).astype(np.int64), (yk_s < v5_s).astype(np.int64)
+            av1 = np.maximum(-v1_s, 0.0)
+            if nv >= window:
+                c1, c5 = np.concatenate(([0], np.cumsum(h1))), np.concatenate(([0], np.cumsum(h5)))
+                cv, ce = np.concatenate(([0.0], np.cumsum(av1))), np.concatenate(([0.0], np.cumsum(es_s)))
+                b1, b5 = c1[window:] - c1[:-window], (c5[window:] - c5[:-window]).astype(np.float64)
+                mv1, mes = (cv[window:] - cv[:-window]) / float(window), (ce[window:] - ce[:-window]) / float(window)
+            else:
+                b1 = np.array([round(int(np.sum(h1)) * float(window) / float(nv))], dtype=np.int64)
+                b5 = np.array([float(round(int(np.sum(h5)) * float(window) / float(nv)))], dtype=np.float64)
+                mv1, mes = np.array([float(np.mean(av1))], dtype=np.float64), np.array([float(np.mean(es_s))], dtype=np.float64)
+            mult = np.where(b1 <= 4, 3.00, np.where(b1 >= 10, 4.00, np.vectorize(lambda x: _AMBER_PLUS.get(int(x), 3.00), otypes=[np.float64])(b1)))
+            rows.append((b1, b5, mult, mult * mv1, mes))
     if not rows:
         return {"green_zone_share": 0.0, "amber_zone_share": 0.0, "red_zone_share": 0.0, "mean_multiplier_k": 3.0, "mean_var_1pct_breaches_250d": 0.0, "mean_var_5pct_breaches_250d": 0.0, "mean_implied_capital_var": 0.0, "mean_stressed_es_250bp": 0.0, "n_asset_windows": 0.0}
     b1_c, b5_c, m_c, cap_c, es_c = (np.concatenate([r[i] for r in rows]) for i in range(5))
@@ -368,15 +419,16 @@ def compute_basel_traffic_light_audit(
     stitched_by_model: Mapping[str, Mapping[str, np.ndarray]], *,
     quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, window: int = 250,
 ) -> dict[str, dict[str, float]]:
-    """Basel III / FRTB 250-day rolling 1%-VaR traffic-light zones, multiplier k, and 2.5%-ES capital audit."""
+    """Seam-free 250-day rolling 1%-VaR traffic-light proxy, multiplier k, and 2.5%-ES audit."""
     if int(window) < 1:
         raise ValueError(f"window must be >= 1, got {window}")
     taus = _validate_quantiles(quantiles)
     out: dict[str, dict[str, float]] = {}
     for name, st in stitched_by_model.items():
         raw_p, cal_p, targets, vm, _, _, _ = _extract_stitched_arrays(st, taus, alpha)
-        cal_b = _basel_h1_stats(cal_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window))
-        raw_b = _basel_h1_stats(raw_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window))
+        f_bounds = _derive_fold_boundaries(st, int(raw_p.shape[0]))
+        cal_b = _basel_h1_stats(cal_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window), fold_boundaries=f_bounds)
+        raw_b = _basel_h1_stats(raw_p[:, :, 0, :], targets[:, :, 0], vm, taus, alpha, int(window), fold_boundaries=f_bounds)
         out[name] = {**cal_b, **{f"raw_{k}": v for k, v in raw_b.items() if k != "n_asset_windows"}}
     return out
 
@@ -421,6 +473,7 @@ def _run_pairwise_and_holm(
     loss_cubes: Mapping[str, Mapping[str, np.ndarray]], *, model_names: Sequence[str], reference_model: str,
     active_horizons: Sequence[int], joint_valid: np.ndarray, instruments: np.ndarray | None,
     hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True,
+    fold_boundaries: Sequence[int] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     pairwise: dict[str, dict[str, Any]] = {}
     others = [n for n in model_names if n != reference_model]
@@ -430,8 +483,8 @@ def _run_pairwise_and_holm(
             hi, hk = h_int - 1, f"h{h_int}"
             pairwise[other][hk] = {}
             for m in _COMPARISON_METRICS:
-                dm = _et.panel_diebold_mariano(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], horizon=h_int, alternative="two-sided", valid_mask=joint_valid, hac_mode=hac_mode, hln_adjust=hln_adjust)
-                gw = _et.panel_giacomini_white(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], instruments=instruments, horizon=h_int, valid_mask=joint_valid, hac_mode=hac_mode)
+                dm = _et.panel_diebold_mariano(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], horizon=h_int, alternative="two-sided", valid_mask=joint_valid, hac_mode=hac_mode, hln_adjust=hln_adjust, fold_boundaries=fold_boundaries)
+                gw = _et.panel_giacomini_white(loss_cubes[other][m][:, :, hi], loss_cubes[reference_model][m][:, :, hi], instruments=instruments, horizon=h_int, valid_mask=joint_valid, hac_mode=hac_mode, fold_boundaries=fold_boundaries)
                 pairwise[other][hk][m] = {
                     "dm_statistic": float(dm["statistic"]), "dm_p_value": float(dm["p_value"]), "dm_mean_diff": float(dm["mean_diff"]),
                     "dm_hac_se": float(dm["hac_se"]), "dm_lags": float(dm["lags"]), "dm_hln_factor": float(dm["hln_factor"]),
@@ -458,15 +511,16 @@ def _run_pairwise_and_holm(
 def _run_mcs_suite(
     loss_cubes: Mapping[str, Mapping[str, np.ndarray]], *, model_names: Sequence[str],
     active_horizons: Sequence[int], joint_valid: np.ndarray, keep_days: np.ndarray,
-    alpha: float, n_boot: int, seed: int,
+    alpha: float, n_boot: int, seed: int, fold_boundaries: Sequence[int] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    mcs_bounds = _et._remap_fold_boundaries(keep_days, fold_boundaries)
     mcs_results: dict[str, dict[str, Any]] = {}
     for h_int in active_horizons:
         hi, hk = h_int - 1, f"h{h_int}"
         mcs_results[hk] = {}
         for m in _COMPARISON_METRICS:
             ld = {n: np.where(joint_valid[keep_days], loss_cubes[n][m][keep_days, :, hi], np.nan) for n in model_names}
-            mr = _et.model_confidence_set(ld, alpha=alpha, horizon=h_int, n_boot=n_boot, block_len=max(h_int, 10), seed=seed + h_int)
+            mr = _et.model_confidence_set(ld, alpha=alpha, horizon=h_int, n_boot=n_boot, block_len=None, seed=seed + h_int, fold_boundaries=mcs_bounds)
             mcs_results[hk][m] = {
                 "mcs_names": list(mr["mcs_names"]),
                 "p_values_by_name": {str(k): float(v) for k, v in mr["p_values_by_name"].items()},
@@ -482,16 +536,18 @@ def compare_stitched_oos_models(
     reference_models: Sequence[str] | None = None, quantiles: Sequence[float] = STAGE1_QUANTILES,
     alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10), mc_samples: int = 500, n_boot: int = 1000,
     seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat", hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True,
+    combination_mode: _et.CombinationMode = "hommel", gamma: float | None = None, window_size: int | None = None,
+    calibration_mode: str | None = None, excluded_tickers: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Audit each model and run raw + calibrated pairwise DM/GW (NW-HAC), Holm, MCS, per-fold, and Basel III suites."""
+    """Audit each model and run raw + calibrated pairwise DM/GW (seam-free NW-HAC), Holm, MCS, per-fold, and Basel proxy suites."""
     if not stitched_by_model:
         raise ValueError("stitched_by_model must be non-empty")
     ref_list = list(dict.fromkeys([reference_model, *(reference_models or ())]))
     for ref in ref_list:
         if ref not in stitched_by_model:
             raise KeyError(f"reference model {ref!r} not in {list(stitched_by_model)}")
-    if tail_mode not in _cqr._TAIL_SHIFT_MODES or hac_mode not in _et.VALID_HAC_MODES:
-        raise ValueError(f"Unsupported tail_mode={tail_mode!r} or hac_mode={hac_mode!r}")
+    if tail_mode not in _cqr._TAIL_SHIFT_MODES or hac_mode not in _et.VALID_HAC_MODES or combination_mode not in _et.VALID_COMBINATION_MODES:
+        raise ValueError(f"Unsupported tail_mode={tail_mode!r}, hac_mode={hac_mode!r}, or combination_mode={combination_mode!r}")
 
     taus = _validate_quantiles(quantiles)
     model_names = list(stitched_by_model.keys())
@@ -505,7 +561,10 @@ def compare_stitched_oos_models(
 
     for name in model_names:
         st = stitched_by_model[name]
-        audits[name] = audit_stitched_oos_model(st, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, seed=seed, hac_mode=hac_mode)
+        audits[name] = audit_stitched_oos_model(
+            st, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons,
+            mc_samples=mc_samples, seed=seed, hac_mode=hac_mode, combination_mode=combination_mode,
+        )
         raw_p, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(st, taus, alpha)
         cc = _loss_cubes(cal_p, targets, vm, lc, uc, esc, taus, alpha)
         rc = _loss_cubes(raw_p, targets, vm, raw_p[..., low_i], raw_p[..., high_i], _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta), taus, alpha)
@@ -516,6 +575,8 @@ def compare_stitched_oos_models(
 
     assert ref_shape is not None
     t_oos, _, n_horizons = ref_shape
+    ref_st = stitched_by_model[reference_model]
+    fold_boundaries = _derive_fold_boundaries(ref_st, int(t_oos))
     act_h = [int(h) for h in anchor_horizons if 1 <= int(h) <= n_horizons]
     joint_valid = valid_masks[reference_model].copy()
     for name in model_names:
@@ -534,25 +595,28 @@ def compare_stitched_oos_models(
         inst_r = _resolve_gw_instruments(stitched_by_model[ref], joint_valid)
         if ref == reference_model:
             inst_primary = inst_r
-        pw_by_ref[ref], hm_by_ref[ref] = _run_pairwise_and_holm(cal_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust)
-        pw_raw_by_ref[ref], hm_raw_by_ref[ref] = _run_pairwise_and_holm(raw_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust)
-    mcs = _run_mcs_suite(cal_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed)
-    mcs_r = _run_mcs_suite(raw_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed)
+        pw_by_ref[ref], hm_by_ref[ref] = _run_pairwise_and_holm(cal_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust, fold_boundaries=fold_boundaries)
+        pw_raw_by_ref[ref], hm_raw_by_ref[ref] = _run_pairwise_and_holm(raw_cubes_all, model_names=model_names, reference_model=ref, active_horizons=act_h, joint_valid=joint_valid, instruments=inst_r, hac_mode=hac_mode, hln_adjust=hln_adjust, fold_boundaries=fold_boundaries)
+    mcs = _run_mcs_suite(cal_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed, fold_boundaries=fold_boundaries)
+    mcs_r = _run_mcs_suite(raw_cubes_all, model_names=model_names, active_horizons=act_h, joint_valid=joint_valid, keep_days=keep_days, alpha=alpha, n_boot=n_boot, seed=seed, fold_boundaries=fold_boundaries)
 
-    ref_st = stitched_by_model[reference_model]
     eff_sm = str(np.asarray(ref_st["effective_score_scale_mode"]).item()) if "effective_score_scale_mode" in ref_st else "none"
     sig_cal_p = bool(np.all(np.asarray(ref_st["sigma_cal_present"], dtype=bool))) if "sigma_cal_present" in ref_st else False
     eff_tm = str(np.asarray(ref_st["tail_mode"]).item()) if ("tail_mode" in ref_st and str(tail_mode) == "flat") else str(tail_mode)
     eff_ucs = str(np.asarray(ref_st["unified_cal_scale"]).item()) if "unified_cal_scale" in ref_st else "model_native"
     eff_psl = float(np.asarray(ref_st["pool_shrink_lambda"]).item()) if "pool_shrink_lambda" in ref_st else 0.0
     eff_nob = bool(np.asarray(ref_st["non_overlapping_blocks"]).item()) if "non_overlapping_blocks" in ref_st else False
+    eff_gamma = float(gamma) if gamma is not None else (float(np.asarray(ref_st["gamma"]).item()) if "gamma" in ref_st else None)
+    eff_win = int(window_size) if window_size is not None else (int(np.asarray(ref_st["window_size"]).item()) if "window_size" in ref_st else None)
+    eff_cm = str(calibration_mode) if calibration_mode is not None else (str(np.asarray(ref_st["calibration_mode"]).item()) if "calibration_mode" in ref_st else None)
+    excl_list = [str(t) for t in excluded_tickers] if excluded_tickers is not None else []
     return {
         "reference_model": reference_model, "reference_models": ref_list, "models": audits,
         "pairwise": pw_by_ref[reference_model], "holm": hm_by_ref[reference_model], "mcs": mcs,
         "pairwise_raw": pw_raw_by_ref[reference_model], "holm_raw": hm_raw_by_ref[reference_model], "mcs_raw": mcs_r,
         "pairwise_by_reference": pw_by_ref, "holm_by_reference": hm_by_ref,
         "pairwise_raw_by_reference": pw_raw_by_ref, "holm_raw_by_reference": hm_raw_by_ref,
-        "per_fold": compute_per_fold_oos_breakdown(stitched_by_model, quantiles=taus.tolist(), alpha=alpha, mc_samples=mc_samples, seed=seed),
+        "per_fold": compute_per_fold_oos_breakdown(stitched_by_model, quantiles=taus.tolist(), alpha=alpha, mc_samples=mc_samples, seed=seed, combination_mode=combination_mode),
         "basel_traffic_light": compute_basel_traffic_light_audit(stitched_by_model, quantiles=taus.tolist(), alpha=alpha),
         "config": {
             "alpha": float(alpha), "anchor_horizons": act_h, "mc_samples": int(mc_samples), "n_boot": int(n_boot),
@@ -560,6 +624,9 @@ def compare_stitched_oos_models(
             "effective_score_scale_mode": eff_sm, "sigma_cal_present": sig_cal_p, "tail_mode": eff_tm,
             "hac_mode": str(hac_mode), "hln_adjust": bool(hln_adjust), "unified_cal_scale": eff_ucs,
             "pool_shrink_lambda": eff_psl, "non_overlapping_blocks": eff_nob,
+            "gamma": eff_gamma, "window_size": eff_win, "calibration_mode": eff_cm,
+            "combination_mode": str(combination_mode), "excluded_tickers": excl_list,
+            "fold_boundaries": list(fold_boundaries) if fold_boundaries is not None else None,
         },
     }
 
@@ -633,13 +700,16 @@ def run_oos_evaluation_and_emit_summary(
     quantiles: Sequence[float] = STAGE1_QUANTILES, alpha: float = 0.10, anchor_horizons: Sequence[int] = (1, 5, 10),
     mc_samples: int = 500, n_boot: int = 1000, seed: int = 0, tail_mode: _cqr.TailShiftMode = "flat",
     hac_mode: _et.HACMode = "auto_nw94", hln_adjust: bool = True, aci_gamma_grid: Mapping[str, Any] | None = None,
+    combination_mode: _et.CombinationMode = "hommel", gamma: float | None = None, window_size: int | None = None,
+    calibration_mode: str | None = None, excluded_tickers: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Run OOS evaluation, write ``oos_report.json``, and emit deterministic ``summary.json``."""
     try:
         report = compare_stitched_oos_models(
             stitched_by_model, reference_model=reference_model, reference_models=reference_models, quantiles=quantiles,
             alpha=alpha, anchor_horizons=anchor_horizons, mc_samples=mc_samples, n_boot=n_boot, seed=seed,
-            tail_mode=tail_mode, hac_mode=hac_mode, hln_adjust=hln_adjust,
+            tail_mode=tail_mode, hac_mode=hac_mode, hln_adjust=hln_adjust, combination_mode=combination_mode,
+            gamma=gamma, window_size=window_size, calibration_mode=calibration_mode, excluded_tickers=excluded_tickers,
         )
         if aci_gamma_grid is not None:
             report["aci_gamma_grid"] = aci_gamma_grid

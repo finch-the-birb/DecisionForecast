@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +33,12 @@ from src.evaluation.asymmetric_cqr_aci import (
     compute_shared_ewma_calibration_scale,
     evaluate_aci_gamma_grid,
 )
-from src.evaluation.econometric_tests import VALID_HAC_MODES
+from src.evaluation.econometric_tests import VALID_COMBINATION_MODES, VALID_HAC_MODES
 from src.evaluation.oos_pipeline import (
     FoldPredictions,
+    _derive_fold_boundaries,
+    _extract_stitched_arrays,
+    _loss_cubes,
     run_oos_evaluation_and_emit_summary,
     stitch_calibrated_oos_folds,
 )
@@ -82,22 +85,61 @@ def _parse_model_spec(spec: str) -> tuple[str, list[Path]]:
     return name, fold_dirs
 
 
-def _resolve_panel_cache_file(data_root: Path, ticker_set: str, fold_id: int) -> Path:
-    canonical = stage1_panel_cache_path(Path(data_root), ticker_set, fold_id)
+def _resolve_panel_cache_file(
+    data_root: Path | None,
+    ticker_set: str,
+    fold_id: int,
+    *,
+    panel_cache_dir: Path | None = None,
+    panel_cache_pattern: str | None = None,
+) -> Path:
+    fid = int(fold_id)
+    ts = ticker_set.strip()
+    if panel_cache_pattern is not None:
+        formatted = str(panel_cache_pattern).format(ticker_set=ts, fold_id=fid, fold=fid)
+        p_fmt = Path(formatted)
+        if p_fmt.is_absolute():
+            return p_fmt
+        base = panel_cache_dir if panel_cache_dir is not None else data_root
+        return (Path(base) / p_fmt) if base is not None else p_fmt
+    if panel_cache_dir is not None:
+        c_dir = Path(panel_cache_dir)
+        for cand in (
+            c_dir / f"stage1_panel_{ts}_fold{fid}.npz",
+            c_dir / f"fold{fid}.npz",
+            stage1_panel_cache_path(c_dir, ts, fid),
+        ):
+            if cand.is_file():
+                return cand
+        return c_dir / f"stage1_panel_{ts}_fold{fid}.npz"
+    if data_root is None:
+        raise ValueError("One of data_root, panel_cache_dir, or panel_cache_pattern must be provided")
+    canonical = stage1_panel_cache_path(Path(data_root), ts, fid)
     if canonical.is_file():
         return canonical
-    flat_alt = Path(data_root) / f"stage1_panel_{ticker_set.strip()}_fold{int(fold_id)}.npz"
+    flat_alt = Path(data_root) / f"stage1_panel_{ts}_fold{fid}.npz"
     if flat_alt.is_file():
         return flat_alt
     return canonical
 
 
-def _infer_fold_id_for_cache(fold_dir: Path, default_fold_id: int, data_root: Path, ticker_set: str) -> int:
+def _infer_fold_id_for_cache(
+    fold_dir: Path,
+    default_fold_id: int,
+    data_root: Path | None,
+    ticker_set: str,
+    *,
+    panel_cache_dir: Path | None = None,
+    panel_cache_pattern: str | None = None,
+) -> int:
     match = _FOLD_NAME_RE.search(fold_dir.name)
     if match is not None:
         parsed = int(match.group(1))
         if 1 <= parsed <= len(DEFAULT_FOLDS):
-            cand = _resolve_panel_cache_file(data_root, ticker_set, parsed)
+            cand = _resolve_panel_cache_file(
+                data_root, ticker_set, parsed,
+                panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+            )
             if cand.is_file():
                 return parsed
     return int(default_fold_id)
@@ -125,12 +167,16 @@ def _read_optional_fold_split_hints(fold_dir: Path | None) -> tuple[int | None, 
 
 
 def _load_aligned_fold_panel(
-    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    data_root: Path | None, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
     n_tickers: int, horizon: int, fold_dir: Path | None, anchor_cache: dict[tuple[Any, ...], Any] | None,
+    panel_cache_dir: Path | None = None, panel_cache_pattern: str | None = None,
 ) -> tuple[Path, pd.DatetimeIndex, np.ndarray, np.ndarray, FourStageFoldWindows]:
     if fold_id < 1 or fold_id > len(DEFAULT_FOLDS):
         raise ValueError(f"Unsupported Stage 1 fold_id={fold_id}; expected 1..{len(DEFAULT_FOLDS)}")
-    cache_path = _resolve_panel_cache_file(Path(data_root), ticker_set, fold_id)
+    cache_path = _resolve_panel_cache_file(
+        data_root, ticker_set, fold_id,
+        panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+    )
     if not cache_path.is_file():
         raise FileNotFoundError(f"Stage 1 panel cache not found at {cache_path}")
     resolved = cache_path.resolve()
@@ -147,7 +193,7 @@ def _load_aligned_fold_panel(
     if endo_panel.shape[1] != n_tickers:
         raise ValueError(f"Cached panel tickers N={endo_panel.shape[1]} in {cache_path} != prediction N={n_tickers}")
     hint_lb, embargo = _read_optional_fold_split_hints(fold_dir)
-    cands = ([hint_lb] if (hint_lb is not None and hint_lb >= 1) else []) + [lb for lb in (96, 60, 36, 20, 10, 5, 1) if lb != hint_lb]
+    cands = ([hint_lb] if (hint_lb is not None and hint_lb >= 1) else []) + [lb for lb in (60, 96, 36, 20, 10, 5, 1) if lb != hint_lb]
     selected_fw: FourStageFoldWindows | None = None
     fallback_fw: FourStageFoldWindows | None = None
     for lb in cands:
@@ -166,15 +212,44 @@ def _load_aligned_fold_panel(
     return resolved, calendar, endo_panel, is_tradable_panel, fw_use
 
 
+def _load_panel_tickers(
+    data_root: Path | None, *, ticker_set: str, fold_id: int,
+    anchor_cache: dict[tuple[Any, ...], Any] | None,
+    panel_cache_dir: Path | None = None, panel_cache_pattern: str | None = None,
+) -> list[str] | None:
+    if data_root is None and panel_cache_dir is None and panel_cache_pattern is None:
+        return None
+    cache_path = _resolve_panel_cache_file(
+        data_root, ticker_set, fold_id,
+        panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+    )
+    if not cache_path.is_file():
+        return None
+    resolved = cache_path.resolve()
+    panel_key = ("panel", str(resolved))
+    if anchor_cache is not None and panel_key in anchor_cache:
+        panel = anchor_cache[panel_key]
+    else:
+        panel = load_stage1_panel_cache(cache_path)
+        if anchor_cache is not None:
+            anchor_cache[panel_key] = panel
+    raw_t = panel.get("tickers")
+    if raw_t is None:
+        return None
+    return [str(t).strip().upper() for t in np.asarray(raw_t).tolist()]
+
+
 def reconstruct_fold_anchor_gjr_sigma(
-    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    data_root: Path | None, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
     n_tickers: int, horizon: int, fold_dir: Path | None = None,
     anchor_cache: dict[tuple[Any, ...], Any] | None = None,
+    panel_cache_dir: Path | None = None, panel_cache_pattern: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reconstruct exact causal 3D ``[T_val2, N, H]`` & ``[T_test, N, H]`` ``anchor_gjr_sigma``."""
     resolved, calendar, endo_panel, is_tradable_panel, fw_use = _load_aligned_fold_panel(
         data_root, ticker_set=ticker_set, fold_id=fold_id, t_val2=t_val2, t_test=t_test,
         n_tickers=n_tickers, horizon=horizon, fold_dir=fold_dir, anchor_cache=anchor_cache,
+        panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
     )
     slice_key = ("slice", str(resolved), int(fold_id), int(t_val2), int(t_test), int(n_tickers), int(horizon))
     if anchor_cache is not None and slice_key in anchor_cache:
@@ -198,14 +273,16 @@ def reconstruct_fold_anchor_gjr_sigma(
 
 
 def reconstruct_fold_shared_ewma_scale(
-    data_root: Path, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
+    data_root: Path | None, *, ticker_set: str, fold_id: int, t_val2: int, t_test: int,
     n_tickers: int, horizon: int, fold_dir: Path | None = None,
     anchor_cache: dict[tuple[Any, ...], Any] | None = None,
+    panel_cache_dir: Path | None = None, panel_cache_pattern: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reconstruct shared causal EWMA ``sqrt(h)*sigma_EWMA`` scale ``[T_val2, N, H]`` & ``[T_test, N, H]``."""
     resolved, _, endo_panel, is_tradable_panel, fw_use = _load_aligned_fold_panel(
         data_root, ticker_set=ticker_set, fold_id=fold_id, t_val2=t_val2, t_test=t_test,
         n_tickers=n_tickers, horizon=horizon, fold_dir=fold_dir, anchor_cache=anchor_cache,
+        panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
     )
     ewma_key = ("ewma_full", str(resolved), int(horizon))
     if anchor_cache is not None and ewma_key in anchor_cache:
@@ -226,6 +303,62 @@ def _extract_bundle_sigma(bundle: dict[str, Any], fallback_key: str) -> np.ndarr
     return None
 
 
+def _extract_bundle_tickers(bundle: dict[str, Any]) -> list[str] | None:
+    raw_t = bundle.get("tickers")
+    if raw_t is None:
+        return None
+    if isinstance(raw_t, np.ndarray):
+        return [str(t).strip().upper() for t in raw_t.tolist()]
+    if isinstance(raw_t, (list, tuple)):
+        return [str(t).strip().upper() for t in raw_t]
+    return None
+
+
+def _extract_bundle_end_idx(bundle: dict[str, Any], expected_len: int) -> np.ndarray | None:
+    raw_e = bundle.get("end_idx")
+    if raw_e is None:
+        return None
+    arr = _to_numpy(raw_e)
+    if arr.shape == (int(expected_len),) and np.issubdtype(arr.dtype, np.integer):
+        return arr.astype(np.int64, copy=False)
+    return None
+
+
+def _parse_exclude_tickers(raw: Sequence[str] | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for entry in raw:
+        for part in str(entry).split(","):
+            sym = part.strip().upper()
+            if sym and sym not in seen_set:
+                seen_set.add(sym)
+                seen.append(sym)
+    return tuple(seen)
+
+
+def _filter_fold_by_keep_mask(
+    fold: FoldPredictions, keep_mask: np.ndarray,
+) -> FoldPredictions:
+    sig_c = fold.sigma_cal[:, keep_mask, ...] if (fold.sigma_cal is not None and fold.sigma_cal.ndim >= 2) else fold.sigma_cal
+    sig_t = fold.sigma_test[:, keep_mask, ...] if (fold.sigma_test is not None and fold.sigma_test.ndim >= 2) else fold.sigma_test
+    return FoldPredictions(
+        fold_id=fold.fold_id,
+        val2_preds=fold.val2_preds[:, keep_mask, :, :],
+        val2_targets=fold.val2_targets[:, keep_mask, :],
+        val2_valid=fold.val2_valid[:, keep_mask],
+        test_preds=fold.test_preds[:, keep_mask, :, :],
+        test_targets=fold.test_targets[:, keep_mask, :],
+        test_valid=fold.test_valid[:, keep_mask],
+        msg_vol_test=fold.msg_vol_test,
+        sigma_test=sig_t,
+        sigma_cal=sig_c,
+        cal_end_idx=fold.cal_end_idx,
+        test_end_idx=fold.test_end_idx,
+    )
+
+
 def _load_model_folds(
     fold_dirs: Sequence[Path],
     *,
@@ -233,7 +366,10 @@ def _load_model_folds(
     ticker_set: str = "paper",
     score_scale_mode: str = "none",
     anchor_cache: dict[tuple[Any, ...], Any] | None = None,
+    panel_cache_dir: Path | None = None,
+    panel_cache_pattern: str | None = None,
 ) -> list[FoldPredictions]:
+    has_cache_src = data_root is not None or panel_cache_dir is not None or panel_cache_pattern is not None
     folds: list[FoldPredictions] = []
     for idx, fold_dir in enumerate(fold_dirs, start=1):
         val2_data = _load_prediction_bundle(fold_dir / "val2_predictions.pt")
@@ -261,9 +397,34 @@ def _load_model_folds(
         )
         sigma_cal = _extract_bundle_sigma(val2_data, "sigma_cal")
         sigma_test = _extract_bundle_sigma(test_data, "sigma_test")
+        cal_end_idx = _extract_bundle_end_idx(val2_data, int(val2_preds.shape[0]))
+        test_end_idx = _extract_bundle_end_idx(test_data, int(test_preds.shape[0]))
+
+        if has_cache_src and (cal_end_idx is None or test_end_idx is None):
+            cache_fid = _infer_fold_id_for_cache(
+                fold_dir, idx, data_root, ticker_set,
+                panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+            )
+            cache_path = _resolve_panel_cache_file(
+                data_root, ticker_set, cache_fid,
+                panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+            )
+            if cache_path.is_file():
+                try:
+                    _, _, _, _, fw_use = _load_aligned_fold_panel(
+                        data_root, ticker_set=ticker_set, fold_id=cache_fid,
+                        t_val2=int(val2_preds.shape[0]), t_test=int(test_preds.shape[0]),
+                        n_tickers=int(val2_preds.shape[1]), horizon=int(val2_preds.shape[2]),
+                        fold_dir=fold_dir, anchor_cache=anchor_cache,
+                        panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+                    )
+                    cal_end_idx = np.asarray(fw_use.val2_end_idx[: int(val2_preds.shape[0])], dtype=np.int64)
+                    test_end_idx = np.asarray(fw_use.test_end_idx[: int(test_preds.shape[0])], dtype=np.int64)
+                except ValueError as exc:
+                    log.debug("Could not align calendar end_idx for fold %d (%s): %s", idx, fold_dir, exc)
 
         needs_3d_sigma = (
-            data_root is not None
+            has_cache_src
             and str(score_scale_mode) == "sigma"
             and (
                 sigma_cal is None
@@ -273,8 +434,10 @@ def _load_model_folds(
             )
         )
         if needs_3d_sigma:
-            assert data_root is not None
-            cache_fid = _infer_fold_id_for_cache(fold_dir, idx, data_root, ticker_set)
+            cache_fid = _infer_fold_id_for_cache(
+                fold_dir, idx, data_root, ticker_set,
+                panel_cache_dir=panel_cache_dir, panel_cache_pattern=panel_cache_pattern,
+            )
             rec_val2, rec_test = reconstruct_fold_anchor_gjr_sigma(
                 data_root,
                 ticker_set=ticker_set,
@@ -285,6 +448,8 @@ def _load_model_folds(
                 horizon=int(val2_preds.shape[2]),
                 fold_dir=fold_dir,
                 anchor_cache=anchor_cache,
+                panel_cache_dir=panel_cache_dir,
+                panel_cache_pattern=panel_cache_pattern,
             )
             if sigma_cal is None or sigma_cal.ndim == 1:
                 sigma_cal = rec_val2
@@ -303,9 +468,61 @@ def _load_model_folds(
                 msg_vol_test=msg_vol_test,
                 sigma_test=sigma_test,
                 sigma_cal=sigma_cal,
+                cal_end_idx=cal_end_idx,
+                test_end_idx=test_end_idx,
             )
         )
     return folds
+
+
+def _export_oos_losses_npz(
+    output_path: Path,
+    stitched: Mapping[str, np.ndarray],
+    *,
+    tickers: Sequence[str] | None,
+    anchor_horizons: Sequence[int],
+    alpha: float,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
+) -> Path:
+    taus = np.asarray([float(q) for q in quantiles], dtype=np.float64)
+    _, cal_p, targets, vm, lc, uc, esc = _extract_stitched_arrays(stitched, taus, alpha)
+    cubes = _loss_cubes(cal_p, targets, vm, lc, uc, esc, taus, alpha)
+    t_oos, n_tickers, n_h = targets.shape
+    act_hi = [int(h) - 1 for h in anchor_horizons if 1 <= int(h) <= n_h]
+    if not act_hi:
+        act_hi = list(range(n_h))
+    vm_3d = np.broadcast_to(vm[:, :, None], (t_oos, n_tickers, n_h))
+    crps_3d = np.where(vm_3d & np.isfinite(cubes["crps"]), cubes["crps"], np.nan)
+    fz0_3d = np.where(vm_3d & np.isfinite(cubes["fz0"]), cubes["fz0"], np.nan)
+    crps_sub = crps_3d[:, :, act_hi]
+    fz0_sub = fz0_3d[:, :, act_hi]
+    c_cnt = np.sum(np.isfinite(crps_sub), axis=2)
+    f_cnt = np.sum(np.isfinite(fz0_sub), axis=2)
+    crps_2d = np.where(c_cnt > 0, np.nansum(crps_sub, axis=2) / np.maximum(c_cnt, 1), np.nan)
+    fz0_2d = np.where(f_cnt > 0, np.nansum(fz0_sub, axis=2) / np.maximum(f_cnt, 1), np.nan)
+    t_arr = np.asarray(
+        list(tickers) if (tickers is not None and len(tickers) == n_tickers) else [f"T{k}" for k in range(n_tickers)],
+        dtype=str,
+    )
+    fids = np.asarray(stitched["fold_ids"], dtype=np.int64) if "fold_ids" in stitched else np.ones(t_oos, dtype=np.int64)
+    fb = _derive_fold_boundaries(stitched, t_oos)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        out,
+        oos_losses=crps_2d.astype(np.float64),
+        crps_2d=crps_2d.astype(np.float64),
+        fz0_2d=fz0_2d.astype(np.float64),
+        crps_losses=crps_3d.astype(np.float64),
+        fz0_losses=fz0_3d.astype(np.float64),
+        valid_mask=vm.astype(bool),
+        tickers=t_arr,
+        ticker_order=t_arr,
+        fold_ids=fids,
+        fold_boundaries=np.asarray(fb if fb is not None else [0, t_oos], dtype=np.int64),
+        anchor_horizons=np.asarray([hi + 1 for hi in act_hi], dtype=np.int64),
+    )
+    return out
 
 
 def _parse_anchor_horizons(raw: str) -> tuple[int, ...]:
@@ -335,11 +552,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hac-mode", choices=VALID_HAC_MODES, default="auto_nw94", help="HAC lag rule for DM/GW/Z2 (default: auto_nw94).")
     parser.add_argument("--no-hln-adjust", action="store_true", help="Disable Harvey-Leybourne-Newbold finite-sample DM scaling.")
     parser.add_argument("--data-root", type=Path, default=None, help="Optional FNSPID data root for anchor_gjr_sigma or ewma_shared reconstruction.")
+    parser.add_argument("--panel-cache-dir", type=Path, default=None, help="Optional directory override for panel cache .npz files (e.g. OOD caches).")
+    parser.add_argument("--panel-cache-pattern", default=None, help="Optional format template for panel cache .npz paths ({ticker_set}, {fold_id}).")
     parser.add_argument("--ticker-set", default="paper", help="Stage 1 panel cache ticker_set name when --data-root is supplied.")
-    parser.add_argument("--mc-samples", type=int, default=500, help="Monte-Carlo draws for non-overlapping CC/DQ HMP tests.")
+    parser.add_argument("--exclude-tickers", action="append", default=None, help="Tickers to exclude across all models (comma-separated or repeated, e.g. --exclude-tickers BSV).")
+    parser.add_argument("--combination-mode", choices=VALID_COMBINATION_MODES, default="hommel", help="Non-overlapping p-value combination rule (default: hommel).")
+    parser.add_argument("--export-oos-losses-npz", type=Path, default=None, help="Optional path to export reference-model [T, N] CRPS/FZ0 OOS loss NPZ for export_dataset_stats.py.")
+    parser.add_argument("--mc-samples", type=int, default=500, help="Monte-Carlo draws for non-overlapping CC/DQ tests.")
     parser.add_argument("--n-boot", type=int, default=1000, help="Block bootstrap replications for Hansen MCS.")
     parser.add_argument("--anchor-horizons", default="1,5,10", help="Comma-separated 1-based anchor horizons (default: 1,5,10).")
-    parser.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed for Monte-Carlo HMP and MCS bootstrap.")
+    parser.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed for Monte-Carlo combination and MCS bootstrap.")
     return parser
 
 
@@ -358,6 +580,7 @@ def _eval_model_gamma_grid(
             quantiles=STAGE1_QUANTILES, alpha=alpha, window_size=window_size, valid_cal=fold.val2_valid,
             valid_test=fold.test_valid, score_scale_mode=eff_sm, scale_cal=sc, scale_test=st,
             tail_mode=tail_mode, pool_shrink_lambda=pool_shrink_lambda, non_overlapping_blocks=non_overlapping_blocks,
+            cal_end_idx=fold.cal_end_idx, test_end_idx=fold.test_end_idx,
         )
     first_f = next(iter(by_fold.values()))
     agg: dict[str, Any] = {
@@ -388,33 +611,91 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise KeyError(f"Reference model {ref!r} not found in {list(model_specs.keys())}")
 
         anchor_horizons = _parse_anchor_horizons(args.anchor_horizons)
+        excluded_tickers = _parse_exclude_tickers(args.exclude_tickers)
+        exclude_set = set(excluded_tickers)
+        has_cache_src = args.data_root is not None or args.panel_cache_dir is not None or args.panel_cache_pattern is not None
         if str(args.calibration_mode) not in CALIBRATION_MODES:
             raise ValueError(f"Unsupported --calibration-mode {args.calibration_mode!r}")
-        if args.unified_cal_scale == "ewma_shared" and args.data_root is None:
-            raise ValueError("--data-root is required when --unified-cal-scale=ewma_shared")
+        if args.unified_cal_scale == "ewma_shared" and not has_cache_src:
+            raise ValueError("--data-root (or --panel-cache-dir/--panel-cache-pattern) is required when --unified-cal-scale=ewma_shared")
         gamma_grid = tuple(float(x.strip()) for x in str(args.aci_gamma_grid).split(",") if x.strip()) if args.aci_gamma_grid else None
 
         anchor_cache: dict[tuple[Any, ...], Any] = {}
         stitched_by_model: dict[str, dict[str, np.ndarray]] = {}
+        kept_tickers_by_model: dict[str, list[str] | None] = {}
         aci_grid_out: dict[str, Any] | None = {} if gamma_grid is not None else None
         for name, fold_dirs in model_specs.items():
             folds = _load_model_folds(
                 fold_dirs, data_root=args.data_root, ticker_set=str(args.ticker_set),
                 score_scale_mode=str(args.score_scale_mode), anchor_cache=anchor_cache,
+                panel_cache_dir=args.panel_cache_dir, panel_cache_pattern=args.panel_cache_pattern,
             )
             shared_by_fold: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
             if args.unified_cal_scale == "ewma_shared":
-                assert args.data_root is not None
                 shared_by_fold = {
                     fold.fold_id: reconstruct_fold_shared_ewma_scale(
                         args.data_root, ticker_set=str(args.ticker_set),
-                        fold_id=_infer_fold_id_for_cache(fdir, fold.fold_id, args.data_root, str(args.ticker_set)),
+                        fold_id=_infer_fold_id_for_cache(
+                            fdir, fold.fold_id, args.data_root, str(args.ticker_set),
+                            panel_cache_dir=args.panel_cache_dir, panel_cache_pattern=args.panel_cache_pattern,
+                        ),
                         t_val2=int(fold.val2_preds.shape[0]), t_test=int(fold.test_preds.shape[0]),
                         n_tickers=int(fold.val2_preds.shape[1]), horizon=int(fold.val2_preds.shape[2]),
                         fold_dir=fdir, anchor_cache=anchor_cache,
+                        panel_cache_dir=args.panel_cache_dir, panel_cache_pattern=args.panel_cache_pattern,
                     )
                     for fold, fdir in zip(folds, fold_dirs, strict=True)
                 }
+
+            kept_tickers_model: list[str] | None = None
+            if exclude_set or args.export_oos_losses_npz is not None:
+                filtered_folds: list[FoldPredictions] = []
+                for fold, fdir in zip(folds, fold_dirs, strict=True):
+                    te_bundle = _load_prediction_bundle(fdir / "test_predictions.pt")
+                    f_tickers = _extract_bundle_tickers(te_bundle)
+                    if f_tickers is None:
+                        va_bundle = _load_prediction_bundle(fdir / "val2_predictions.pt")
+                        f_tickers = _extract_bundle_tickers(va_bundle)
+                    if f_tickers is None and has_cache_src:
+                        cache_fid = _infer_fold_id_for_cache(
+                            fdir, fold.fold_id, args.data_root, str(args.ticker_set),
+                            panel_cache_dir=args.panel_cache_dir, panel_cache_pattern=args.panel_cache_pattern,
+                        )
+                        f_tickers = _load_panel_tickers(
+                            args.data_root, ticker_set=str(args.ticker_set), fold_id=cache_fid,
+                            anchor_cache=anchor_cache,
+                            panel_cache_dir=args.panel_cache_dir, panel_cache_pattern=args.panel_cache_pattern,
+                        )
+                    if exclude_set:
+                        if f_tickers is None:
+                            raise ValueError(
+                                f"--exclude-tickers {list(excluded_tickers)} requires ticker metadata in "
+                                f"prediction bundles or panel cache for model {name!r} fold {fold.fold_id}"
+                            )
+                        n_t = int(fold.test_preds.shape[1])
+                        if len(f_tickers) != n_t:
+                            raise ValueError(f"Ticker count {len(f_tickers)} != prediction N={n_t} for model {name!r} fold {fold.fold_id}")
+                        keep_mask = np.asarray([t not in exclude_set for t in f_tickers], dtype=bool)
+                        if not np.any(keep_mask):
+                            raise ValueError(f"--exclude-tickers {list(excluded_tickers)} excluded all tickers for model {name!r}")
+                        fold = _filter_fold_by_keep_mask(fold, keep_mask)
+                        if shared_by_fold is not None and fold.fold_id in shared_by_fold:
+                            sh_c, sh_t = shared_by_fold[fold.fold_id]
+                            shared_by_fold[fold.fold_id] = (
+                                sh_c[:, keep_mask, ...] if sh_c.ndim >= 2 else sh_c,
+                                sh_t[:, keep_mask, ...] if sh_t.ndim >= 2 else sh_t,
+                            )
+                        f_kept = [t for t, km in zip(f_tickers, keep_mask.tolist(), strict=True) if km]
+                    else:
+                        f_kept = f_tickers if f_tickers is not None else []
+                    if f_kept:
+                        if kept_tickers_model is not None and kept_tickers_model != f_kept:
+                            raise ValueError(f"Mismatched ticker order across folds for model {name!r}")
+                        kept_tickers_model = f_kept
+                    filtered_folds.append(fold)
+                folds = filtered_folds
+            kept_tickers_by_model[name] = kept_tickers_model
+
             stitched_by_model[name] = stitch_calibrated_oos_folds(
                 folds, quantiles=STAGE1_QUANTILES, alpha=float(args.alpha), gamma=float(args.gamma),
                 window_size=int(args.window_size), calibration_mode=args.calibration_mode,
@@ -431,6 +712,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     non_overlapping_blocks=bool(args.non_overlapping_blocks), shared_by_fold=shared_by_fold,
                 )
 
+        if args.export_oos_losses_npz is not None:
+            exp_p = _export_oos_losses_npz(
+                args.export_oos_losses_npz,
+                stitched_by_model[reference_model],
+                tickers=kept_tickers_by_model.get(reference_model),
+                anchor_horizons=anchor_horizons,
+                alpha=float(args.alpha),
+                quantiles=STAGE1_QUANTILES,
+            )
+            log.info("Exported OOS loss NPZ for %s to %s", reference_model, exp_p)
+
         summary_emitted = True
         report, summary_path = run_oos_evaluation_and_emit_summary(
             args.run_id, stitched_by_model, reference_model=reference_model,
@@ -438,6 +730,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             alpha=float(args.alpha), anchor_horizons=anchor_horizons, mc_samples=int(args.mc_samples),
             n_boot=int(args.n_boot), seed=int(args.seed), tail_mode=args.tail_mode,
             hac_mode=args.hac_mode, hln_adjust=not bool(args.no_hln_adjust), aci_gamma_grid=aci_grid_out,
+            combination_mode=args.combination_mode, gamma=float(args.gamma), window_size=int(args.window_size),
+            calibration_mode=str(args.calibration_mode), excluded_tickers=excluded_tickers,
         )
         ref_metrics = report["models"][reference_model]
         log.info(
