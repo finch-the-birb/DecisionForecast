@@ -10,9 +10,12 @@ env/
 .agentignore
 EXPERIMENT_ORCHESTRATOR_SPEC.md
 
-# Local research notes and paper drafts
+# Local research notes and paper drafts (keep paper/scripts/*.py tracked!)
 Articles/
-paper/
+paper/*
+!paper/scripts/
+paper/scripts/*
+!paper/scripts/*.py
 
 # Data (FNSPID and caches) — root only. Do not use a bare `data/` pattern:
 # that also ignores src/data/ and configs/data/.

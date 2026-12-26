@@ -1,0 +1,1701 @@
+"""Programmatic Single-Source-of-Truth Extractor for Track 4 (Диплом_v3 / VAK / TMLR).
+
+Reads ONLY frozen verified JSON artifacts on main @ 52f9fa1 (v2.2-openreview-verified):
+- artifacts/runs/level3_dataset_stats/stats.json
+- artifacts/runs/stage1_oos_level3_canonical11_s{42,123,456}/oos_report.json + canonical5_s{789,2024} (uniform 11-model 5-seed)
+- artifacts/runs/stage1_oos_level3_canonical_s{42,123,456}/oos_report.json (20-model 3-seed ablations)
+- artifacts/runs/stage1_oos_s416_ablation_c300_s42/oos_report.json (CI vs channel-mixing screening)
+- artifacts/runs/stage1_oos_level3_c100_canonical_s*/oos_report.json (3-seed N=100)
+- artifacts/runs/stage1_oos_level3_pool_l*/oos_report.json
+- artifacts/runs/stage2_v22_*/stage2_report.json (36 v2.2 OpenReview runs)
+- Selected v2.0/v2.1 sensitivity runs (EWMA 0.0/0.75/0.94, joint_radius, scale_sigmah)
+
+Writes strictly local files under paper/diplom_v3_ru/:
+- evidence_pack.json
+- evidence_tables.md
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import warnings
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal, overload
+
+import numpy as np
+from scipy import stats
+
+SEEDS_5 = [42, 123, 456, 789, 2024]
+SEEDS_3 = [42, 123, 456]
+
+TRADING_DAYS_PER_YEAR: float = 252.0
+SQRT_252: float = math.sqrt(TRADING_DAYS_PER_YEAR)
+DEFAULT_N_BOOT: int = 5000
+DEFAULT_BLOCK_LEN: int = 10
+DEFAULT_BOOT_SEED: int = 42
+_BOOT_CHUNK_SIZE: int = 500
+
+BENCHMARK_KEY_SUFFIX: dict[str, str] = {
+    "equal_weight_1_n": "ew",
+    "ledoit_wolf_min_var": "lw_minvar",
+    "ledoit_wolf_min_var_capped": "lw_minvar_capped",
+}
+BENCHMARK_STRATEGIES: tuple[str, ...] = tuple(BENCHMARK_KEY_SUFFIX.keys())
+
+_RETURN_KEY_RE = re.compile(r"^(.*?)(?:__|@|::|_)(\d+(?:\.\d+)?)bps$")
+_IGNORED_NPZ_KEYS: frozenset[str] = frozenset(
+    {
+        "dates",
+        "timestamps",
+        "fold_boundaries",
+        "tickers",
+        "strategy_names",
+        "strategy_keys",
+        "cost_bps_grid",
+        "metadata",
+        "rf_daily",
+        "n_days",
+    }
+)
+_PAIRED_CONTROL_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "port3_lora_vs_port3",
+        ("Port-3+LoRA", "Port-3_lora_cal4", "Port-3_LoRA", "Port-3_lora"),
+        ("Port-3",),
+    ),
+    ("port5_vs_port4", ("Port-5",), ("Port-4",)),
+)
+_CROSS_GROUP_NEURAL_LORA_STRATS: tuple[str, ...] = (
+    "Port-3+LoRA",
+    "Port-3_lora_cal4",
+    "Port-3_LoRA",
+    "Port-3_lora",
+    "Port-5",
+)
+
+
+def load_json(path: str | Path) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def ms(vals: list[float]) -> dict[str, float]:
+    arr = np.asarray(vals, dtype=float)
+    ddof = 1 if len(arr) > 1 else 0
+    return {
+        "mean": float(np.mean(arr)),
+        "std": float(np.std(arr, ddof=ddof)),
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+        "n": len(arr),
+    }
+
+
+def extract_stage1() -> dict[str, Any]:
+    # Uniform 11-model 5-seed benchmark (fixes B-3 mixed 20/11-model MCS/Holm pool)
+    s1_paths_5_uniform = {
+        42: "artifacts/runs/stage1_oos_level3_canonical11_s42/oos_report.json",
+        123: "artifacts/runs/stage1_oos_level3_canonical11_s123/oos_report.json",
+        456: "artifacts/runs/stage1_oos_level3_canonical11_s456/oos_report.json",
+        789: "artifacts/runs/stage1_oos_level3_canonical5_s789/oos_report.json",
+        2024: "artifacts/runs/stage1_oos_level3_canonical5_s2024/oos_report.json",
+    }
+    # Full 20-model 3-seed ablation matrix
+    s1_paths_3_full20 = {
+        42: "artifacts/runs/stage1_oos_level3_canonical_s42/oos_report.json",
+        123: "artifacts/runs/stage1_oos_level3_canonical_s123/oos_report.json",
+        456: "artifacts/runs/stage1_oos_level3_canonical_s456/oos_report.json",
+    }
+    reports_5 = {s: load_json(p) for s, p in s1_paths_5_uniform.items()}
+    reports_3 = {s: load_json(p) for s, p in s1_paths_3_full20.items()}
+
+    models_5 = sorted(set.intersection(*(set(r["models"].keys()) for r in reports_5.values())))
+    models_3 = sorted(set.intersection(*(set(r["models"].keys()) for r in reports_3.values())))
+    assert len(models_5) == 11, f"Expected 11 uniform models, got {len(models_5)}"
+    assert len(models_3) == 20, f"Expected 20 full models, got {len(models_3)}"
+
+    metrics = [
+        "cal_crps", "cal_wql", "cal_winkler", "cal_fz0", "cal_coverage", "cal_mpiw",
+        "raw_crps", "raw_wql", "raw_winkler", "raw_fz0", "raw_coverage", "raw_mpiw",
+        "cal_crps_h1", "cal_winkler_h1", "cal_fz0_h1", "cal_coverage_h1",
+        "cal_crps_h5", "cal_winkler_h5", "cal_fz0_h5",
+        "cal_crps_h10", "cal_winkler_h10", "cal_fz0_h10",
+        "left_dq_oos_pass_rate_h1", "left_lr_uc_pass_rate", "left_lr_cc_pass_rate",
+        "left_z2_pass_rate", "left_z2_pass_rate_h1", "left_z2_mean",
+        "cal_fz0_clipped_rate", "raw_fz0_clipped_rate",
+    ]
+
+    def agg_models(reports: dict[int, dict[str, Any]], seeds: list[int], model_list: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for m in model_list:
+            entry: dict[str, Any] = {}
+            for k in metrics:
+                vals = [reports[s]["models"][m][k] for s in seeds if k in reports[s]["models"][m]]
+                if vals:
+                    entry[k] = ms(vals)
+            cal_mcs, raw_mcs, h1_fz0_mcs = [], [], []
+            for s in seeds:
+                r = reports[s]
+                c_cnt = sum(
+                    1
+                    for h in ("h1", "h5", "h10")
+                    for met in ("crps", "wql", "winkler", "fz0")
+                    if m in r["mcs"][h][met]["mcs_names"]
+                )
+                r_cnt = sum(
+                    1
+                    for h in ("h1", "h5", "h10")
+                    for met in ("crps", "wql", "winkler", "fz0")
+                    if m in r["mcs_raw"][h][met]["mcs_names"]
+                )
+                cal_mcs.append(c_cnt)
+                raw_mcs.append(r_cnt)
+                h1_fz0_mcs.append(1 if m in r["mcs"]["h1"]["fz0"]["mcs_names"] else 0)
+            entry["cal_mcs_12"] = ms(cal_mcs)
+            entry["raw_mcs_12"] = ms(raw_mcs)
+            entry["h1_fz0_mcs_hits"] = int(sum(h1_fz0_mcs))
+            entry["n_seeds"] = len(seeds)
+
+            if all(m in reports[s].get("basel_traffic_light", {}) for s in seeds):
+                b_keys = [
+                    "green_zone_share", "amber_zone_share", "red_zone_share",
+                    "mean_multiplier_k", "mean_implied_capital_var", "mean_stressed_es_250bp",
+                ]
+                entry["basel"] = {
+                    bk: ms([reports[s]["basel_traffic_light"][m][bk] for s in seeds])
+                    for bk in b_keys
+                }
+
+            if all(m in reports[s].get("per_fold", {}) for s in seeds):
+                pf: dict[str, Any] = {}
+                for fold_k in ("fold_1_2021", "fold_2_2022", "fold_3_2023"):
+                    pf[fold_k] = {
+                        fk: ms([reports[s]["per_fold"][m][fold_k][fk] for s in seeds])
+                        for fk in ("cal_crps", "cal_winkler", "cal_fz0", "cal_coverage", "dq_h1_pass_rate")
+                    }
+                entry["per_fold"] = pf
+            out[m] = entry
+        return out
+
+    def agg_pairwise(reports: dict[int, dict[str, Any]], seeds: list[int], ref_model: str) -> dict[str, Any]:
+        res: dict[str, Any] = {}
+        comps = sorted(
+            set.intersection(
+                *(set(reports[s]["pairwise_by_reference"][ref_model].keys()) for s in seeds)
+            )
+        )
+        for h in ("h1", "h5", "h10"):
+            res[h] = {}
+            for met in ("crps", "wql", "winkler", "fz0"):
+                res[h][met] = {}
+                for comp in comps:
+                    dm_stats = []
+                    holm_sig = 0
+                    dm_pos_sig = 0
+                    for s in seeds:
+                        pw = reports[s]["pairwise_by_reference"][ref_model][comp][h][met]
+                        dm_val = float(pw["dm_statistic"])
+                        dm_stats.append(dm_val)
+                        if bool(pw.get("dm_reject_holm", False)):
+                            holm_sig += 1
+                            if dm_val > 0:
+                                dm_pos_sig += 1
+                    res[h][met][comp] = {
+                        "dm_stat": ms(dm_stats),
+                        "holm_sig_any": holm_sig,
+                        "holm_sig_pos": dm_pos_sig,
+                        "n_seeds": len(seeds),
+                    }
+        return res
+
+    # s416 CI vs Channel-Mixing architectural screening (N=300, seed 42, 18 models)
+    s416_raw = load_json("artifacts/runs/stage1_oos_s416_ablation_c300_s42/oos_report.json")
+    s416_out: dict[str, Any] = {}
+    for m, md in s416_raw["models"].items():
+        c_cnt = sum(
+            1
+            for h in ("h1", "h5", "h10")
+            for met in ("crps", "wql", "winkler", "fz0")
+            if m in s416_raw["mcs"][h][met]["mcs_names"]
+        )
+        s416_out[m] = {
+            "cal_crps": float(md["cal_crps"]),
+            "cal_wql": float(md["cal_wql"]),
+            "cal_winkler": float(md["cal_winkler"]),
+            "cal_fz0": float(md["cal_fz0"]),
+            "cal_winkler_h1": float(md["cal_winkler_h1"]),
+            "cal_fz0_h1": float(md["cal_fz0_h1"]),
+            "left_dq_h1": float(md["left_dq_oos_pass_rate_h1"]),
+            "cal_mcs_12": int(c_cnt),
+        }
+
+    # N=100 3-seed canonical
+    c100_reports = {
+        s: load_json(f"artifacts/runs/stage1_oos_level3_c100_canonical_s{s}/oos_report.json")
+        for s in SEEDS_3
+    }
+    c100_agg: dict[str, Any] = {}
+    for m in ("patchtst_c100_none", "patchtst_c100_msgca"):
+        c100_agg[m] = {
+            k: ms([c100_reports[s]["models"][m][k] for s in SEEDS_3])
+            for k in ("cal_crps", "cal_winkler", "cal_fz0", "cal_coverage", "left_dq_oos_pass_rate_h1")
+        }
+
+    # Pool lambda ablation (seed 42)
+    pool_ablation: dict[str, Any] = {}
+    for lam_tag in ("l025", "l050", "l075", "l100"):
+        p = Path(f"artifacts/runs/stage1_oos_level3_pool_{lam_tag}/oos_report.json")
+        if p.exists():
+            r = load_json(p)
+            m0 = "patchtst_msgca_v1" if "patchtst_msgca_v1" in r["models"] else next(iter(r["models"].keys()))
+            pool_ablation[lam_tag] = {
+                "model": m0,
+                "cal_crps": float(r["models"][m0]["cal_crps"]),
+                "cal_winkler": float(r["models"][m0]["cal_winkler"]),
+                "cal_fz0": float(r["models"][m0]["cal_fz0"]),
+                "cal_coverage": float(r["models"][m0]["cal_coverage"]),
+                "cal_mpiw": float(r["models"][m0]["cal_mpiw"]),
+                "left_dq_h1": float(r["models"][m0]["left_dq_oos_pass_rate_h1"]),
+            }
+
+    return {
+        "n300_5seed_11models_uniform": agg_models(reports_5, SEEDS_5, models_5),
+        "n300_3seed_20models": agg_models(reports_3, SEEDS_3, models_3),
+        "pairwise_vs_patchtst_5seed_uniform": agg_pairwise(reports_5, SEEDS_5, "patchtst_msgca_v1"),
+        "pairwise_vs_patchtst_3seed": agg_pairwise(reports_3, SEEDS_3, "patchtst_msgca_v1"),
+        "s416_ci_vs_mixing_s42": s416_out,
+        "n100_3seed": c100_agg,
+        "pool_shrink_ablation": pool_ablation,
+    }
+
+
+def _normalize_cost_key(cost_bps: float | str) -> str:
+    val = float(cost_bps)
+    if abs(val - round(val)) < 1e-9:
+        return f"{round(val)}bps"
+    return f"{val:g}bps"
+
+
+def _parse_return_key(key: str) -> tuple[str, str] | None:
+    if key in _IGNORED_NPZ_KEYS:
+        return None
+    m = _RETURN_KEY_RE.match(key)
+    if m is not None:
+        return m.group(1), _normalize_cost_key(m.group(2))
+    if key.endswith("bps"):
+        return None
+    return key, "5bps"
+
+
+def load_daily_net_returns(
+    report_path: str | Path,
+    report: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Load per-strategy, per-cost-bps daily net return series for a Stage 2 run.
+
+    Checks (in priority order):
+    1. Companion ``daily_returns.npz`` in the same directory as ``stage2_report.json``.
+    2. Top-level ``report["daily_net_returns"]`` (nested or flat keyed dict).
+    3. Per-portfolio ``row["daily_net_returns"]`` entries inside ``report["portfolios"]``.
+
+    Returns ``{strategy_name: {cost_key: 1D float64 ndarray}}``. Returns ``{}`` when absent.
+    """
+    rpath = Path(report_path)
+    out: dict[str, dict[str, np.ndarray]] = {}
+
+    npz_path = rpath.parent / "daily_returns.npz"
+    if npz_path.exists():
+        with np.load(npz_path, allow_pickle=False) as npz:
+            for key in npz.files:
+                parsed = _parse_return_key(str(key))
+                if parsed is None:
+                    continue
+                arr = np.asarray(npz[key], dtype=np.float64)
+                if arr.ndim != 1 or arr.size == 0:
+                    continue
+                strat, cost_key = parsed
+                out.setdefault(strat, {})[cost_key] = np.ascontiguousarray(arr, dtype=np.float64)
+
+    if report is not None:
+        dnr = report.get("daily_net_returns")
+        if isinstance(dnr, Mapping):
+            for k, v in dnr.items():
+                if isinstance(v, Mapping):
+                    strat = str(k)
+                    for ck, arr_like in v.items():
+                        ck_s = str(ck)
+                        cost_key = ck_s if ck_s.endswith("bps") else _normalize_cost_key(ck_s)
+                        arr = np.asarray(arr_like, dtype=np.float64)
+                        if arr.ndim == 1 and arr.size > 0:
+                            out.setdefault(strat, {}).setdefault(
+                                cost_key, np.ascontiguousarray(arr, dtype=np.float64)
+                            )
+                else:
+                    parsed = _parse_return_key(str(k))
+                    if parsed is None:
+                        continue
+                    arr = np.asarray(v, dtype=np.float64)
+                    if arr.ndim == 1 and arr.size > 0:
+                        strat, cost_key = parsed
+                        out.setdefault(strat, {}).setdefault(
+                            cost_key, np.ascontiguousarray(arr, dtype=np.float64)
+                        )
+
+        portfolios = report.get("portfolios")
+        if isinstance(portfolios, Sequence):
+            for row in portfolios:
+                if not isinstance(row, Mapping) or "daily_net_returns" not in row:
+                    continue
+                raw = row.get("daily_net_returns")
+                if raw is None:
+                    continue
+                arr = np.asarray(raw, dtype=np.float64)
+                if arr.ndim != 1 or arr.size == 0:
+                    continue
+                strat = str(row["strategy_name"])
+                cost_key = _normalize_cost_key(float(row["cost_bps"]))
+                out.setdefault(strat, {}).setdefault(
+                    cost_key, np.ascontiguousarray(arr, dtype=np.float64)
+                )
+
+    return out
+
+
+def load_rf_daily(
+    report_path: str | Path,
+    report: Mapping[str, Any] | None = None,
+    *,
+    expected_len: int | None = None,
+) -> np.ndarray | None:
+    """Load the daily risk-free rate vector ``rf_daily`` aligned to daily net returns.
+
+    Checks (in priority order):
+    1. ``rf_daily`` array in companion ``daily_returns.npz``.
+    2. Top-level ``report["rf_daily"]`` sequence.
+    3. Constant vector ``report["config"]["risk_free_annual"] / 252.0`` (when ``expected_len`` is given).
+
+    Returns a contiguous 1D ``float64`` array, or ``None`` when no risk-free rate is recorded.
+    """
+    rpath = Path(report_path)
+    npz_path = rpath.parent / "daily_returns.npz"
+    if npz_path.exists():
+        with np.load(npz_path, allow_pickle=False) as npz:
+            if "rf_daily" in npz.files:
+                arr = np.asarray(npz["rf_daily"], dtype=np.float64)
+                if arr.ndim == 1 and arr.size > 0 and np.all(np.isfinite(arr)):
+                    return np.ascontiguousarray(arr, dtype=np.float64)
+
+    if report is not None:
+        raw_rf = report.get("rf_daily")
+        if raw_rf is not None:
+            arr = np.asarray(raw_rf, dtype=np.float64)
+            if arr.ndim == 1 and arr.size > 0 and np.all(np.isfinite(arr)):
+                return np.ascontiguousarray(arr, dtype=np.float64)
+
+        cfg = report.get("config")
+        if isinstance(cfg, Mapping) and expected_len is not None and int(expected_len) > 0:
+            rf_ann = cfg.get("risk_free_annual")
+            if rf_ann is not None and not isinstance(rf_ann, bool):
+                rf_val = float(rf_ann)
+                if math.isfinite(rf_val):
+                    return np.full(
+                        int(expected_len),
+                        rf_val / TRADING_DAYS_PER_YEAR,
+                        dtype=np.float64,
+                    )
+
+    return None
+
+
+def compute_ensemble_daily_returns(per_seed_returns: Sequence[np.ndarray]) -> np.ndarray:
+    """Form the equal-weight ensemble daily return series across seeds.
+
+    Computes ``r_bar[t] = (1 / S) * sum_{s=1}^S r[s, t]`` over matching-length 1D arrays.
+    """
+    if len(per_seed_returns) == 0:
+        raise ValueError("per_seed_returns must be non-empty")
+    arrays = [np.asarray(r, dtype=np.float64) for r in per_seed_returns]
+    for idx, arr in enumerate(arrays):
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError(f"Seed return series {idx} must be a non-empty 1D array, got shape {arr.shape}")
+    expected_len = int(arrays[0].size)
+    for idx, arr in enumerate(arrays[1:], start=1):
+        if int(arr.size) != expected_len:
+            raise ValueError(
+                f"Mismatched daily return lengths across seeds: seed 0 has {expected_len}, seed {idx} has {arr.size}"
+            )
+    stacked = np.stack(arrays, axis=0)
+    if not np.all(np.isfinite(stacked)):
+        raise ValueError("per_seed_returns contains non-finite values")
+    return np.ascontiguousarray(np.mean(stacked, axis=0), dtype=np.float64)
+
+
+def _sample_circular_block_indices(
+    t_len: int,
+    block_len: int,
+    n_boot: int,
+    seed: int,
+) -> tuple[np.ndarray, int]:
+    """Generate circular block-bootstrap start offsets and effective block length."""
+    b_len = min(max(1, int(block_len)), max(1, t_len // 2))
+    n_blocks = math.ceil(t_len / b_len)
+    rng = np.random.default_rng(int(seed))
+    starts = rng.integers(0, t_len, size=(int(n_boot), n_blocks), dtype=np.int64)
+    return starts, b_len
+
+
+def _pair_studentized_bootstrap(
+    ret_a: np.ndarray,
+    ret_b: np.ndarray,
+    *,
+    starts: np.ndarray,
+    block_len: int,
+    annualization: float = TRADING_DAYS_PER_YEAR,
+) -> dict[str, Any]:
+    """Studentized circular block bootstrap (Ledoit & Wolf, 2008, Sec. 3.2) using supplied start offsets.
+
+    Returns observed stats, raw two-sided p-value, and centered studentized bootstrap vector ``t_star``
+    so joint Romano-Wolf stepdown can share identical block resamples across all hypotheses.
+    """
+    a_raw = np.asarray(ret_a, dtype=np.float64)
+    b_raw = np.asarray(ret_b, dtype=np.float64)
+    if a_raw.ndim != 1 or b_raw.ndim != 1 or a_raw.shape != b_raw.shape:
+        raise ValueError(f"ret_a and ret_b must be matching 1D arrays, got {a_raw.shape} vs {b_raw.shape}")
+
+    n_boot, n_blocks = int(starts.shape[0]), int(starts.shape[1])
+    b_len = int(block_len)
+    sqrt_ann = math.sqrt(float(annualization))
+
+    finite = np.isfinite(a_raw) & np.isfinite(b_raw)
+    a = np.ascontiguousarray(a_raw[finite], dtype=np.float64)
+    b = np.ascontiguousarray(b_raw[finite], dtype=np.float64)
+    t_len = int(a.size)
+
+    def _degenerate_result(sr_a: float = 0.0, sr_b: float = 0.0) -> dict[str, Any]:
+        return {
+            "delta_sharpe": float(sr_a - sr_b) if (math.isfinite(sr_a) and math.isfinite(sr_b)) else 0.0,
+            "sharpe_a": float(sr_a) if math.isfinite(sr_a) else 0.0,
+            "sharpe_b": float(sr_b) if math.isfinite(sr_b) else 0.0,
+            "t_obs": 0.0,
+            "t_star": np.zeros(n_boot, dtype=np.float64),
+            "se_daily": 0.0,
+            "p_value": 1.0,
+            "n_obs": t_len,
+            "degenerate": True,
+        }
+
+    if t_len < 4:
+        return _degenerate_result()
+
+    std_a = float(np.std(a, ddof=1))
+    std_b = float(np.std(b, ddof=1))
+    sr_a = sqrt_ann * (float(np.mean(a)) / std_a) if (math.isfinite(std_a) and std_a > 1e-12) else 0.0
+    sr_b = sqrt_ann * (float(np.mean(b)) / std_b) if (math.isfinite(std_b) and std_b > 1e-12) else 0.0
+    if not math.isfinite(std_a) or not math.isfinite(std_b) or std_a <= 1e-12 or std_b <= 1e-12:
+        return _degenerate_result(sr_a, sr_b)
+    if np.allclose(a, b, rtol=0.0, atol=1e-15):
+        return _degenerate_result(sr_a, sr_b)
+
+    delta_obs = float(sr_a - sr_b)
+    if not math.isfinite(delta_obs) or abs(delta_obs) <= 1e-15:
+        return _degenerate_result(sr_a, sr_b)
+
+    v_mat = np.column_stack([a, b, a * a, b * b])  # [T, 4]
+    nu_hat = np.mean(v_mat, axis=0)
+    mu_a, mu_b, gam_a, gam_b = float(nu_hat[0]), float(nu_hat[1]), float(nu_hat[2]), float(nu_hat[3])
+    var_a = gam_a - mu_a * mu_a
+    var_b = gam_b - mu_b * mu_b
+    if var_a <= 1e-24 or var_b <= 1e-24:
+        return _degenerate_result(sr_a, sr_b)
+
+    delta_raw = mu_a / math.sqrt(var_a) - mu_b / math.sqrt(var_b)
+    if not math.isfinite(delta_raw) or abs(delta_raw) <= 1e-15:
+        return _degenerate_result(sr_a, sr_b)
+
+    va_15 = var_a**1.5
+    vb_15 = var_b**1.5
+    grad_f = np.array(
+        [gam_a / va_15, -gam_b / vb_15, -0.5 * mu_a / va_15, 0.5 * mu_b / vb_15],
+        dtype=np.float64,
+    )
+
+    lag_l = min(b_len, t_len - 1)
+    g = (v_mat - nu_hat[None, :]) @ grad_f
+    psi_obs = float(np.dot(g, g)) / float(t_len)
+    for j in range(1, lag_l + 1):
+        w_j = 1.0 - float(j) / float(lag_l + 1)
+        psi_obs += 2.0 * w_j * (float(np.dot(g[j:], g[:-j])) / float(t_len))
+    se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_len))
+    use_studentized = math.isfinite(se_obs) and se_obs > 1e-15
+    t_obs = float(abs(delta_raw) / se_obs) if use_studentized else float(abs(delta_raw))
+
+    t_tilde = float(n_blocks * b_len)
+    offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
+    t_star = np.empty(n_boot, dtype=np.float64)
+
+    for start_i in range(0, n_boot, _BOOT_CHUNK_SIZE):
+        end_i = min(start_i + _BOOT_CHUNK_SIZE, n_boot)
+        starts_c = starts[start_i:end_i]  # [C, K]
+        idx_blk = (starts_c[:, :, None] + offsets) % t_len  # [C, K, b_len]
+        v_blk = v_mat[idx_blk]  # [C, K, b_len, 4]
+        nu_star = np.mean(v_blk, axis=(1, 2))  # [C, 4]
+
+        mu_a_s = nu_star[:, 0]
+        mu_b_s = nu_star[:, 1]
+        gam_a_s = nu_star[:, 2]
+        gam_b_s = nu_star[:, 3]
+        var_a_s = gam_a_s - mu_a_s * mu_a_s
+        var_b_s = gam_b_s - mu_b_s * mu_b_s
+
+        safe_va_s = np.maximum(var_a_s, 1e-24)
+        safe_vb_s = np.maximum(var_b_s, 1e-24)
+        delta_star = mu_a_s / np.sqrt(safe_va_s) - mu_b_s / np.sqrt(safe_vb_s)
+
+        if not use_studentized:
+            valid_u = (var_a_s > 1e-24) & (var_b_s > 1e-24) & np.isfinite(delta_star)
+            t_star[start_i:end_i] = np.where(valid_u, np.abs(delta_star - delta_raw), t_obs)
+            continue
+
+        va_s_15 = safe_va_s**1.5
+        vb_s_15 = safe_vb_s**1.5
+        grad_star = np.column_stack(
+            [
+                gam_a_s / va_s_15,
+                -gam_b_s / vb_s_15,
+                -0.5 * mu_a_s / va_s_15,
+                0.5 * mu_b_s / vb_s_15,
+            ]
+        )
+        block_sums = np.sum(v_blk - nu_star[:, None, None, :], axis=2) / math.sqrt(float(b_len))
+        eta_mk = np.einsum("mkc,mc->mk", block_sums, grad_star)
+        psi_star = np.mean(eta_mk * eta_mk, axis=1)
+        se_star = np.sqrt(np.maximum(psi_star, 0.0) / t_tilde)
+
+        valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
+        t_star[start_i:end_i] = np.where(
+            valid_m,
+            np.abs(delta_star - delta_raw) / np.maximum(se_star, 1e-15),
+            t_obs,
+        )
+
+    exceed = int(np.sum(t_star >= t_obs - 1e-12))
+    pval = float(np.clip((1 + exceed) / (n_boot + 1), 0.0, 1.0))
+    return {
+        "delta_sharpe": delta_obs,
+        "sharpe_a": sr_a,
+        "sharpe_b": sr_b,
+        "t_obs": t_obs,
+        "t_star": t_star,
+        "se_daily": float(se_obs),
+        "p_value": pval,
+        "n_obs": t_len,
+        "degenerate": False,
+    }
+
+
+def compute_empirical_rho_and_mdes(
+    ret_a: np.ndarray,
+    ret_b: np.ndarray,
+    *,
+    alpha: float = 0.05,
+    power: float = 0.80,
+    sr_ref_daily: float = 0.0,
+    annualization: float = TRADING_DAYS_PER_YEAR,
+) -> dict[str, float]:
+    """Empirical return correlation and Memmel (2003) / Jobson-Korkie (1981) 80%-power Sharpe MDES.
+
+    Under local null ``SR_a = SR_b = sr_ref_daily``:
+        ``SE_daily = sqrt((2 * (1 - rho) + sr_ref_daily^2 * (1 - rho^2)) / T)``
+        ``MDES_ann = (z_{1 - alpha/2} + z_{power}) * sqrt(annualization) * SE_daily``
+    """
+    a_raw = np.asarray(ret_a, dtype=np.float64)
+    b_raw = np.asarray(ret_b, dtype=np.float64)
+    if a_raw.ndim != 1 or b_raw.ndim != 1 or a_raw.shape != b_raw.shape:
+        raise ValueError(f"ret_a and ret_b must be matching 1D arrays, got {a_raw.shape} vs {b_raw.shape}")
+    if not (0.0 < alpha < 1.0) or not (0.0 < power < 1.0):
+        raise ValueError(f"alpha and power must lie in (0, 1), got alpha={alpha}, power={power}")
+
+    finite = np.isfinite(a_raw) & np.isfinite(b_raw)
+    a = a_raw[finite]
+    b = b_raw[finite]
+    t_len = int(a.size)
+    if t_len < 2:
+        return {
+            "rho": 0.0,
+            "n_obs": float(t_len),
+            "alpha": float(alpha),
+            "power": float(power),
+            "se_daily": float("inf"),
+            "se_ann": float("inf"),
+            "mdes_daily": float("inf"),
+            "mdes_ann": float("inf"),
+        }
+
+    std_a = float(np.std(a, ddof=1))
+    std_b = float(np.std(b, ddof=1))
+    if std_a <= 1e-12 or std_b <= 1e-12:
+        rho = 0.0
+    else:
+        rho_raw = float(np.corrcoef(a, b)[0, 1])
+        rho = float(np.clip(rho_raw, -1.0, 1.0)) if math.isfinite(rho_raw) else 0.0
+
+    var_term = max(2.0 * (1.0 - rho) + (float(sr_ref_daily) ** 2) * (1.0 - rho * rho), 0.0)
+    se_daily = math.sqrt(var_term / float(t_len))
+    sqrt_ann = math.sqrt(float(annualization))
+    se_ann = se_daily * sqrt_ann
+    z_sum = float(stats.norm.ppf(1.0 - 0.5 * float(alpha)) + stats.norm.ppf(float(power)))
+    mdes_daily = z_sum * se_daily
+    mdes_ann = z_sum * se_ann
+    return {
+        "rho": rho,
+        "n_obs": float(t_len),
+        "alpha": float(alpha),
+        "power": float(power),
+        "se_daily": se_daily,
+        "se_ann": se_ann,
+        "mdes_daily": mdes_daily,
+        "mdes_ann": mdes_ann,
+    }
+
+
+def ledoit_wolf_sharpe_test(
+    ret_a: np.ndarray,
+    ret_b: np.ndarray,
+    *,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = DEFAULT_BOOT_SEED,
+    annualization: float = TRADING_DAYS_PER_YEAR,
+) -> dict[str, float]:
+    """Two-sided studentized circular block-bootstrap Ledoit & Wolf (2008) Sharpe difference test."""
+    if int(n_boot) < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    a_raw = np.asarray(ret_a, dtype=np.float64)
+    b_raw = np.asarray(ret_b, dtype=np.float64)
+    if a_raw.ndim != 1 or b_raw.ndim != 1 or a_raw.shape != b_raw.shape:
+        raise ValueError(f"ret_a and ret_b must be matching 1D arrays, got {a_raw.shape} vs {b_raw.shape}")
+
+    finite = np.isfinite(a_raw) & np.isfinite(b_raw)
+    t_len = int(np.sum(finite))
+    starts, eff_block_len = _sample_circular_block_indices(max(t_len, 2), block_len, int(n_boot), int(seed))
+    res = _pair_studentized_bootstrap(
+        a_raw[finite],
+        b_raw[finite],
+        starts=starts,
+        block_len=eff_block_len,
+        annualization=annualization,
+    )
+    power_stats = compute_empirical_rho_and_mdes(a_raw, b_raw, annualization=annualization)
+    return {
+        "delta_sharpe": float(res["delta_sharpe"]),
+        "sharpe_a": float(res["sharpe_a"]),
+        "sharpe_b": float(res["sharpe_b"]),
+        "t_stat": float(res["t_obs"]),
+        "se_daily": float(res["se_daily"]),
+        "p_value": float(res["p_value"]),
+        "n_obs": float(res["n_obs"]),
+        "n_boot": float(int(n_boot)),
+        "block_len": float(eff_block_len),
+        "rho": float(power_stats["rho"]),
+        "mdes_ann": float(power_stats["mdes_ann"]),
+    }
+
+
+def romano_wolf_stepdown(
+    pairs: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    *,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = DEFAULT_BOOT_SEED,
+    annualization: float = TRADING_DAYS_PER_YEAR,
+) -> dict[str, dict[str, float]]:
+    """Romano & Wolf (2005, 2016) studentized stepdown FWER-adjusted p-values.
+
+    Shares identical circular block-bootstrap indices across all hypotheses in ``pairs`` to capture
+    exact cross-strategy dependence. Guarantees ``p_raw <= p_rw <= 1.0`` and monotone stepdown
+    ordering (if ``t_obs[i] >= t_obs[j]`` then ``p_rw[i] <= p_rw[j]``).
+    """
+    if len(pairs) == 0:
+        return {}
+    if int(n_boot) < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+
+    cleaned: list[tuple[str, np.ndarray, np.ndarray]] = []
+    expected_len: int | None = None
+    for label, a_like, b_like in pairs:
+        a = np.asarray(a_like, dtype=np.float64)
+        b = np.asarray(b_like, dtype=np.float64)
+        if a.ndim != 1 or b.ndim != 1 or a.shape != b.shape:
+            raise ValueError(f"Pair {label!r} must be matching 1D arrays, got {a.shape} vs {b.shape}")
+        if expected_len is None:
+            expected_len = int(a.size)
+        elif int(a.size) != expected_len:
+            raise ValueError(
+                f"All Romano-Wolf pairs must share equal length T; {label!r} has {a.size} != {expected_len}"
+            )
+        cleaned.append((str(label), a, b))
+
+    assert expected_len is not None
+    starts, eff_block_len = _sample_circular_block_indices(
+        max(expected_len, 2), block_len, int(n_boot), int(seed)
+    )
+
+    stats_list: list[dict[str, Any]] = []
+    for label, a, b in cleaned:
+        res = _pair_studentized_bootstrap(
+            a, b, starts=starts, block_len=eff_block_len, annualization=annualization
+        )
+        res["label"] = label
+        stats_list.append(res)
+
+    n_hyp = len(stats_list)
+    order = sorted(range(n_hyp), key=lambda i: (-float(stats_list[i]["t_obs"]), str(stats_list[i]["label"])))
+
+    t_star_sorted = np.stack([stats_list[i]["t_star"] for i in order], axis=0)  # [S, B]
+    running_max = np.empty_like(t_star_sorted)
+    running_max[-1] = t_star_sorted[-1]
+    for j in range(n_hyp - 2, -1, -1):
+        running_max[j] = np.maximum(t_star_sorted[j], running_max[j + 1])
+
+    p_rw_sorted = np.empty(n_hyp, dtype=np.float64)
+    prev_p = 0.0
+    for j, idx in enumerate(order):
+        item = stats_list[idx]
+        if bool(item["degenerate"]):
+            p_tilde = 1.0
+        else:
+            t_obs = float(item["t_obs"])
+            exceed = int(np.sum(running_max[j] >= t_obs - 1e-12))
+            p_tilde = float(np.clip((1 + exceed) / (int(n_boot) + 1), 0.0, 1.0))
+        p_adj = min(max(prev_p, p_tilde, float(item["p_value"])), 1.0)
+        p_rw_sorted[j] = p_adj
+        prev_p = p_adj
+
+    out: dict[str, dict[str, float]] = {}
+    for rank, idx in enumerate(order):
+        item = stats_list[idx]
+        out[str(item["label"])] = {
+            "delta_sharpe": float(item["delta_sharpe"]),
+            "sharpe_a": float(item["sharpe_a"]),
+            "sharpe_b": float(item["sharpe_b"]),
+            "t_stat": float(item["t_obs"]),
+            "se_daily": float(item["se_daily"]),
+            "p_raw": float(item["p_value"]),
+            "p_rw": float(p_rw_sorted[rank]),
+            "step_rank": float(rank + 1),
+            "n_obs": float(item["n_obs"]),
+            "n_boot": float(int(n_boot)),
+            "block_len": float(eff_block_len),
+        }
+    return out
+
+
+def compute_dsr_and_mintrl(
+    returns: np.ndarray,
+    *,
+    sr_benchmark_daily: float = 0.0,
+    n_trials: int = 1,
+    sr_trials_std_daily: float | None = None,
+    confidence: float = 0.95,
+    annualization: float = TRADING_DAYS_PER_YEAR,
+) -> dict[str, float]:
+    """Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR) and Minimum Track Record Length (MinTRL).
+
+    Uses Pearson kurtosis (``kurt = 3.0`` for Gaussian) in the Mertens (2002) variance factor:
+        ``V = 1 - skew * SR_daily + ((kurt - 1) / 4) * SR_daily^2``
+        ``DSR = Phi((SR_daily - SR_0) * sqrt(T - 1) / sqrt(V))``
+        ``MinTRL = 1 + V * (z_{confidence} / (SR_daily - SR_0))^2`` (daily observations; ``inf`` if ``SR <= SR_0``)
+    """
+    r_raw = np.asarray(returns, dtype=np.float64)
+    if r_raw.ndim != 1:
+        raise ValueError(f"returns must be a 1D array, got shape {r_raw.shape}")
+    if not (0.0 < confidence < 1.0):
+        raise ValueError(f"confidence must lie in (0, 1), got {confidence}")
+    if int(n_trials) < 1:
+        raise ValueError(f"n_trials must be >= 1, got {n_trials}")
+
+    r = r_raw[np.isfinite(r_raw)]
+    t_len = int(r.size)
+    sqrt_ann = math.sqrt(float(annualization))
+
+    if t_len < 4:
+        return {
+            "dsr": 0.5,
+            "psr_zero": 0.5,
+            "mintrl_days": float("inf"),
+            "mintrl_years": float("inf"),
+            "sr_daily": 0.0,
+            "sr_annual": 0.0,
+            "sr0_daily": float(sr_benchmark_daily),
+            "sr0_annual": float(sr_benchmark_daily) * sqrt_ann,
+            "skewness": 0.0,
+            "kurtosis_pearson": 3.0,
+            "n_trials": float(int(n_trials)),
+            "n_obs": float(t_len),
+        }
+
+    std_r = float(np.std(r, ddof=1))
+    if not math.isfinite(std_r) or std_r <= 1e-12:
+        return {
+            "dsr": 0.0,
+            "psr_zero": 0.0,
+            "mintrl_days": float("inf"),
+            "mintrl_years": float("inf"),
+            "sr_daily": 0.0,
+            "sr_annual": 0.0,
+            "sr0_daily": float(sr_benchmark_daily),
+            "sr0_annual": float(sr_benchmark_daily) * sqrt_ann,
+            "skewness": 0.0,
+            "kurtosis_pearson": 3.0,
+            "n_trials": float(int(n_trials)),
+            "n_obs": float(t_len),
+        }
+
+    sr_daily = float(np.mean(r)) / std_r
+    skew_raw = float(stats.skew(r, bias=False))
+    kurt_raw = float(stats.kurtosis(r, fisher=False, bias=False))
+    skew = skew_raw if math.isfinite(skew_raw) else 0.0
+    kurt = kurt_raw if (math.isfinite(kurt_raw) and kurt_raw >= 1.0) else 3.0
+
+    if int(n_trials) >= 2 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0:
+        n_f = float(int(n_trials))
+        emc = float(np.euler_gamma)
+        z1 = float(stats.norm.ppf(1.0 - 1.0 / n_f))
+        z2 = float(stats.norm.ppf(1.0 - 1.0 / (n_f * math.e)))
+        sr0_daily = float(sr_trials_std_daily) * ((1.0 - emc) * z1 + emc * z2)
+    else:
+        sr0_daily = float(sr_benchmark_daily)
+
+    var_factor = max(1.0 - skew * sr_daily + 0.25 * (kurt - 1.0) * sr_daily * sr_daily, 1e-12)
+    denom = math.sqrt(var_factor)
+    sqrt_tm1 = math.sqrt(float(t_len - 1))
+
+    dsr = float(stats.norm.cdf(((sr_daily - sr0_daily) * sqrt_tm1) / denom))
+    psr_zero = float(stats.norm.cdf((sr_daily * sqrt_tm1) / denom))
+
+    z_conf = float(stats.norm.ppf(float(confidence)))
+    diff = sr_daily - sr0_daily
+    if diff > 1e-12:
+        mintrl_days = 1.0 + var_factor * ((z_conf / diff) ** 2)
+        mintrl_years = mintrl_days / float(annualization)
+    else:
+        mintrl_days = float("inf")
+        mintrl_years = float("inf")
+
+    return {
+        "dsr": dsr,
+        "psr_zero": psr_zero,
+        "mintrl_days": mintrl_days,
+        "mintrl_years": mintrl_years,
+        "sr_daily": sr_daily,
+        "sr_annual": sr_daily * sqrt_ann,
+        "sr0_daily": sr0_daily,
+        "sr0_annual": sr0_daily * sqrt_ann,
+        "skewness": skew,
+        "kurtosis_pearson": kurt,
+        "n_trials": float(int(n_trials)),
+        "n_obs": float(t_len),
+    }
+
+
+def _json_safe_float(val: float) -> float | None:
+    return float(val) if math.isfinite(val) else None
+
+
+def _pick_strategy(available: Sequence[str], candidates: Sequence[str]) -> str | None:
+    avail_set = set(available)
+    for cand in candidates:
+        if cand in avail_set:
+            return cand
+    return None
+
+
+def compute_cross_group_paired_controls(
+    group_ensemble_returns: Mapping[str, Mapping[str, Mapping[str, np.ndarray]]],
+    *,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    n_boot: int = DEFAULT_N_BOOT,
+    seed: int = DEFAULT_BOOT_SEED,
+    cost_key: str = "5bps",
+) -> dict[str, dict[str, float]]:
+    """Run paired studentized LW bootstrap tests comparing neural+LoRA groups against GARCH-X+LoRA.
+
+    Expects daily **excess** return series (``net_return - rf_daily``) as returned by
+    ``agg_stage2_group(..., return_ensemble_series=True)``.
+    """
+    results: dict[str, dict[str, float]] = {}
+    garch_groups = [g for g in group_ensemble_returns if "garch_x" in g.lower()]
+    if not garch_groups:
+        return results
+
+    for g_name, g_strats in group_ensemble_returns.items():
+        if "garch_x" in g_name.lower():
+            continue
+        g_ref: str | None = None
+        for tag in ("h10_k5", "h5_k10", "h10_k10", "h5_k5"):
+            if tag in g_name:
+                matches = [gg for gg in garch_groups if tag in gg]
+                if matches:
+                    g_ref = matches[0]
+                    break
+        if g_ref is None:
+            continue
+
+        ref_strats = group_ensemble_returns[g_ref]
+        for sname in _CROSS_GROUP_NEURAL_LORA_STRATS:
+            if (
+                sname in g_strats
+                and cost_key in g_strats[sname]
+                and sname in ref_strats
+                and cost_key in ref_strats[sname]
+            ):
+                ret_a = g_strats[sname][cost_key]
+                ret_b = ref_strats[sname][cost_key]
+                if ret_a.shape != ret_b.shape:
+                    continue
+                key = f"{g_name}_vs_{g_ref}__{sname}__{cost_key}"
+                results[key] = ledoit_wolf_sharpe_test(
+                    ret_a,
+                    ret_b,
+                    block_len=block_len,
+                    n_boot=n_boot,
+                    seed=seed,
+                )
+    return results
+
+
+@overload
+def agg_stage2_group(
+    paths: list[str],
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    seed: int = DEFAULT_BOOT_SEED,
+    return_ensemble_series: Literal[False] = False,
+) -> dict[str, Any]: ...
+
+
+@overload
+def agg_stage2_group(
+    paths: list[str],
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    seed: int = DEFAULT_BOOT_SEED,
+    return_ensemble_series: Literal[True],
+) -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]: ...
+
+
+def agg_stage2_group(
+    paths: list[str],
+    *,
+    n_boot: int = DEFAULT_N_BOOT,
+    block_len: int = DEFAULT_BLOCK_LEN,
+    seed: int = DEFAULT_BOOT_SEED,
+    return_ensemble_series: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
+    reports = [load_json(p) for p in paths]
+    per_seed_ret_maps = [load_daily_net_returns(p, r) for p, r in zip(paths, reports, strict=True)]
+    out: dict[str, Any] = {"n_seeds": len(reports), "run_ids": [r["run_id"] for r in reports]}
+
+    # Calibration ladder
+    cal_out: dict[str, Any] = {}
+    for cal_k in ("Cal-0", "Cal-1", "Cal-2", "Cal-3", "Cal-4", "Cal-5"):
+        if all(cal_k in r.get("calibration_ladder", {}) for r in reports):
+            cal_out[cal_k] = {
+                k: ms([float(r["calibration_ladder"][cal_k][k]) for r in reports])
+                for k in (
+                    "joint_coverage", "portfolio_bound_coverage",
+                    "ew_portfolio_bound_coverage", "avg_radius", "avg_joint_radius",
+                )
+                if k in reports[0]["calibration_ladder"][cal_k]
+            }
+    out["calibration_ladder"] = cal_out
+
+    # Active-factor LoRA telemetry (v2.2+)
+    lora_keys = (
+        "n_steps", "n_factor_active_steps", "mean_b_std_fro_norm",
+        "delta_w_fro_norm", "n_lora_bars", "n_cal_warmup_bars",
+        "initial_loss", "final_loss",
+    )
+    if all("lora_summary" in r and isinstance(r["lora_summary"], dict) for r in reports):
+        out["lora_summary"] = {
+            lk: ms([float(r["lora_summary"][lk]) for r in reports])
+            for lk in lora_keys
+            if all(lk in r["lora_summary"] and r["lora_summary"][lk] is not None for r in reports)
+        }
+
+    # Portfolios by (strategy_name, cost_bps)
+    port_out: dict[str, Any] = {}
+    ensemble_returns: dict[str, dict[str, np.ndarray]] = {}
+    ensemble_tests: dict[str, Any] = {}
+    paired_controls: dict[str, Any] = {}
+    strat_names = sorted({p["strategy_name"] for p in reports[0]["portfolios"]})
+    pval_keys = tuple(f"lw_pval_vs_{suffix}" for suffix in BENCHMARK_KEY_SUFFIX.values())
+    p_metrics_base = [
+        "net_annual_return", "net_annual_vol", "net_sharpe", "sortino",
+        "max_drawdown", "calmar", "var_5pct", "cvar_5pct",
+        "avg_one_way_turnover", "avg_n_eff", "avg_leverage_c",
+        "joint_coverage", "portfolio_bound_coverage", "avg_radius", "avg_solver_ms",
+    ]
+    any_ensemble_tested = False
+    any_legacy_fallback = False
+
+    for sname in strat_names:
+        port_out[sname] = {}
+
+    for bps in (0.0, 5.0, 10.0):
+        cost_key = _normalize_cost_key(bps)
+        for sname in strat_names:
+            rows = []
+            for r in reports:
+                m_rows = [
+                    p for p in r["portfolios"]
+                    if p["strategy_name"] == sname and abs(p["cost_bps"] - bps) < 1e-9
+                ]
+                if m_rows:
+                    rows.append(m_rows[0])
+            if not rows:
+                continue
+            entry: dict[str, Any] = {}
+            for k in p_metrics_base:
+                vals = [float(rw[k]) for rw in rows if k in rw and rw[k] is not None]
+                if vals:
+                    entry[k] = ms(vals)
+            for pk in pval_keys:
+                vals = [float(rw[pk]) for rw in rows if pk in rw and rw[pk] is not None]
+                if vals:
+                    entry[f"{pk}_legacy_arithmetic_mean"] = ms(vals)
+            port_out[sname][cost_key] = entry
+
+        cost_ensemble: dict[str, np.ndarray] = {}
+        for sname in strat_names:
+            if all(sname in rmap and cost_key in rmap[sname] for rmap in per_seed_ret_maps):
+                try:
+                    cost_ensemble[sname] = compute_ensemble_daily_returns(
+                        [rmap[sname][cost_key] for rmap in per_seed_ret_maps]
+                    )
+                except ValueError:
+                    continue
+
+        if cost_ensemble:
+            any_ensemble_tested = True
+            sample_len = int(next(iter(cost_ensemble.values())).size)
+            seed_rfs: list[np.ndarray] = []
+            for p_i, r_i in zip(paths, reports, strict=True):
+                rf_i = load_rf_daily(p_i, r_i, expected_len=sample_len)
+                if rf_i is not None:
+                    if int(rf_i.size) != sample_len:
+                        raise ValueError(
+                            f"rf_daily length mismatch in {p_i}: got {rf_i.size}, expected {sample_len}"
+                        )
+                    seed_rfs.append(rf_i)
+
+            if len(seed_rfs) == len(reports):
+                rf_ens: np.ndarray | None = compute_ensemble_daily_returns(seed_rfs)
+                rf_subtracted = bool(np.any(np.abs(rf_ens) > 0.0))
+                rf_annual_mean = float(np.mean(rf_ens) * TRADING_DAYS_PER_YEAR)
+            elif len(seed_rfs) == 0:
+                rf_ens = None
+                rf_subtracted = False
+                rf_annual_mean = 0.0
+            else:
+                raise ValueError(
+                    f"Inconsistent rf_daily availability across seeds in run group {out['run_ids']!r}"
+                )
+
+            cost_excess: dict[str, np.ndarray] = {}
+            for sname, ens_ret in cost_ensemble.items():
+                if rf_ens is not None:
+                    if ens_ret.shape != rf_ens.shape:
+                        raise ValueError(
+                            f"rf_daily shape {rf_ens.shape} != strategy {sname!r} return shape {ens_ret.shape}"
+                        )
+                    exc = np.ascontiguousarray(ens_ret - rf_ens, dtype=np.float64)
+                else:
+                    exc = ens_ret
+                cost_excess[sname] = exc
+                ensemble_returns.setdefault(sname, {})[cost_key] = exc
+
+            family_srs_daily = [
+                float(np.mean(r)) / float(np.std(r, ddof=1))
+                for r in cost_excess.values()
+                if r.size >= 4 and float(np.std(r, ddof=1)) > 1e-12
+            ]
+            n_trials = max(len(family_srs_daily), 1)
+            sr_trials_std_daily = (
+                float(np.std(family_srs_daily, ddof=1)) if len(family_srs_daily) >= 2 else None
+            )
+
+            cost_test_summary: dict[str, Any] = {
+                "method": "ensemble_return_bootstrap",
+                "n_boot": int(n_boot),
+                "block_len": int(block_len),
+                "n_seeds": len(reports),
+                "n_trials": n_trials,
+                "sr_trials_std_daily": sr_trials_std_daily,
+                "rf_subtracted": rf_subtracted,
+                "rf_annual_mean": rf_annual_mean,
+                "dsr_mintrl": {},
+                "vs_benchmarks": {},
+            }
+
+            for sname, exc_ret in cost_excess.items():
+                dm = compute_dsr_and_mintrl(
+                    exc_ret,
+                    n_trials=n_trials,
+                    sr_trials_std_daily=sr_trials_std_daily,
+                )
+                dm_json: dict[str, Any] = {k: _json_safe_float(v) for k, v in dm.items()}
+                cost_test_summary["dsr_mintrl"][sname] = dm_json
+                if sname in port_out and cost_key in port_out[sname]:
+                    port_out[sname][cost_key]["ensemble_dsr"] = dm_json["dsr"]
+                    port_out[sname][cost_key]["ensemble_psr_zero"] = dm_json["psr_zero"]
+                    port_out[sname][cost_key]["ensemble_mintrl_days"] = dm_json["mintrl_days"]
+                    port_out[sname][cost_key]["ensemble_mintrl_years"] = dm_json["mintrl_years"]
+                    port_out[sname][cost_key]["ensemble_sharpe"] = dm_json["sr_annual"]
+                    port_out[sname][cost_key]["rf_subtracted"] = rf_subtracted
+
+            for bench_name in BENCHMARK_STRATEGIES:
+                if bench_name not in cost_excess:
+                    continue
+                bench_ret = cost_excess[bench_name]
+                suffix = BENCHMARK_KEY_SUFFIX[bench_name]
+                pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
+                for sname, exc_ret in cost_excess.items():
+                    if sname == bench_name or exc_ret.shape != bench_ret.shape:
+                        continue
+                    pairs.append((sname, exc_ret, bench_ret))
+                if not pairs:
+                    continue
+
+                rw_res = romano_wolf_stepdown(
+                    pairs,
+                    block_len=block_len,
+                    n_boot=n_boot,
+                    seed=seed,
+                )
+                bench_block: dict[str, Any] = {}
+                for sname, rw_item in rw_res.items():
+                    pwr = compute_empirical_rho_and_mdes(cost_excess[sname], bench_ret)
+                    combined = {
+                        **rw_item,
+                        "rho": float(pwr["rho"]),
+                        "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
+                        "method": "ensemble_return_bootstrap",
+                        "rf_subtracted": rf_subtracted,
+                    }
+                    bench_block[sname] = combined
+                    if sname in port_out and cost_key in port_out[sname]:
+                        port_out[sname][cost_key][f"lw_pval_vs_{suffix}"] = {
+                            "mean": float(rw_item["p_raw"]),
+                            "value": float(rw_item["p_raw"]),
+                            "p_rw": float(rw_item["p_rw"]),
+                            "delta_sharpe": float(rw_item["delta_sharpe"]),
+                            "t_stat": float(rw_item["t_stat"]),
+                            "rho": float(pwr["rho"]),
+                            "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
+                            "method": "ensemble_return_bootstrap",
+                            "rf_subtracted": rf_subtracted,
+                            "n_seeds": len(reports),
+                            "n_obs": int(rw_item["n_obs"]),
+                            "n_boot": int(n_boot),
+                            "block_len": int(rw_item["block_len"]),
+                        }
+                        port_out[sname][cost_key][f"rw_pval_vs_{suffix}"] = float(rw_item["p_rw"])
+                cost_test_summary["vs_benchmarks"][bench_name] = bench_block
+
+            ensemble_tests[cost_key] = cost_test_summary
+
+            cost_paired: dict[str, Any] = {}
+            available_names = sorted(cost_excess.keys())
+            for pair_label, cand_a, cand_b in _PAIRED_CONTROL_SPECS:
+                sa = _pick_strategy(available_names, cand_a)
+                sb = _pick_strategy(available_names, cand_b)
+                if sa is not None and sb is not None and cost_excess[sa].shape == cost_excess[sb].shape:
+                    cost_paired[pair_label] = {
+                        "strategy_a": sa,
+                        "strategy_b": sb,
+                        "rf_subtracted": rf_subtracted,
+                        **ledoit_wolf_sharpe_test(
+                            cost_excess[sa],
+                            cost_excess[sb],
+                            block_len=block_len,
+                            n_boot=n_boot,
+                            seed=seed,
+                        ),
+                    }
+            if cost_paired:
+                paired_controls[cost_key] = cost_paired
+        else:
+            has_legacy_pvals = False
+            for sname in strat_names:
+                if cost_key not in port_out[sname]:
+                    continue
+                entry = port_out[sname][cost_key]
+                for pk in pval_keys:
+                    legacy_key = f"{pk}_legacy_arithmetic_mean"
+                    if legacy_key in entry:
+                        has_legacy_pvals = True
+                        entry[pk] = {
+                            **entry[legacy_key],
+                            "method": "legacy_arithmetic_mean_untested",
+                            "warning": (
+                                "Arithmetic mean of per-seed p-values is invalid for hypothesis testing; "
+                                "re-run with daily_returns.npz for v2.4 ensemble-return testing."
+                            ),
+                        }
+            if has_legacy_pvals:
+                any_legacy_fallback = True
+
+    out["portfolios"] = port_out
+    if any_ensemble_tested and not any_legacy_fallback:
+        out["ensemble_testing_mode"] = "ensemble_return_bootstrap"
+    elif any_ensemble_tested and any_legacy_fallback:
+        out["ensemble_testing_mode"] = "mixed_ensemble_and_legacy_untested"
+    else:
+        out["ensemble_testing_mode"] = "legacy_arithmetic_mean_untested"
+        out["ensemble_testing_warning"] = (
+            "Missing daily_returns.npz / daily_net_returns; falling back to legacy_arithmetic_mean_untested "
+            "(arithmetic p-value averaging across seeds is invalid for hypothesis testing)."
+        )
+        warnings.warn(
+            f"Run group {out['run_ids']!r} lacks daily_returns.npz / daily_net_returns; "
+            "labeling p-values as legacy_arithmetic_mean_untested.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if ensemble_tests:
+        out["ensemble_tests"] = ensemble_tests
+    if paired_controls:
+        out["paired_controls"] = paired_controls
+
+    # Per-seed win counts (Port-5 vs Port-4, Port-3 vs classical baselines at 5 bps)
+    wins: dict[str, int] = {}
+    if "Port-5" in strat_names and "Port-4" in strat_names:
+        wins["port5_gt_port4_5bps"] = sum(
+            1
+            for r in reports
+            if next(p for p in r["portfolios"] if p["strategy_name"] == "Port-5" and abs(p["cost_bps"] - 5.0) < 1e-9)["net_sharpe"]
+            > next(p for p in r["portfolios"] if p["strategy_name"] == "Port-4" and abs(p["cost_bps"] - 5.0) < 1e-9)["net_sharpe"]
+        )
+    if "Port-3" in strat_names and "equal_weight_1_n" in strat_names:
+        for base in ("equal_weight_1_n", "gjr_garch_risk_parity", "ewma20_risk_parity", "ledoit_wolf_min_var", "ledoit_wolf_min_var_capped", "hist_min_cvar", "hist_min_cvar_capped"):
+            if base in strat_names:
+                wins[f"port3_gt_{base}_5bps"] = sum(
+                    1
+                    for r in reports
+                    if next(p for p in r["portfolios"] if p["strategy_name"] == "Port-3" and abs(p["cost_bps"] - 5.0) < 1e-9)["net_sharpe"]
+                    > next(p for p in r["portfolios"] if p["strategy_name"] == base and abs(p["cost_bps"] - 5.0) < 1e-9)["net_sharpe"]
+                )
+    out["seed_wins"] = wins
+
+    # Per-fold returns at 5 bps
+    pf_out: dict[str, Any] = {}
+    yearly_strats = (
+        "Port-0", "Port-3", "Port-3b_funnel", "Port-3c_funnel_cal5", "Port-4", "Port-5",
+        "equal_weight_1_n", "gjr_garch_risk_parity", "ewma20_risk_parity",
+        "ledoit_wolf_min_var", "ledoit_wolf_min_var_capped",
+        "hist_min_cvar", "hist_min_cvar_capped",
+    )
+    for fold_idx, year in ((1, "2021"), (2, "2022"), (3, "2023")):
+        pf_out[year] = {}
+        for sname in yearly_strats:
+            rets, dds, srs = [], [], []
+            for r in reports:
+                fkeys = [fk for fk in r["folds"] if f"fold_{fold_idx}" in fk]
+                if not fkeys:
+                    continue
+                fdict = r["folds"][fkeys[0]]
+                m_rows = [
+                    p for p in fdict["portfolios"]
+                    if p["strategy_name"] == sname and abs(p["cost_bps"] - 5.0) < 1e-9
+                ]
+                if m_rows:
+                    rets.append(float(m_rows[0]["net_annual_return"]))
+                    dds.append(float(m_rows[0]["max_drawdown"]))
+                    srs.append(float(m_rows[0]["net_sharpe"]))
+            if rets:
+                pf_out[year][sname] = {"ret": ms(rets), "maxdd": ms(dds), "sharpe": ms(srs)}
+    out["per_year_5bps"] = pf_out
+    if return_ensemble_series:
+        return out, ensemble_returns
+    return out
+
+
+def extract_stage2() -> dict[str, Any]:
+    groups = {
+        # v2.2 OpenReview Matrix (36 runs @ 52f9fa1)
+        # Block A: Matched all-4 upstream models at headline (h=10, K=5, λ=0.90)
+        "v22_patchtst_msgca_h10_k5": [f"artifacts/runs/stage2_v22_patchtst_msgca_h10_ewma90_k5_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_timemixer_msgca_h10_k5": [f"artifacts/runs/stage2_v22_timemixer_msgca_h10_ewma90_k5_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_patchtst_direct_h10_k5": [f"artifacts/runs/stage2_v22_patchtst_direct_h10_ewma90_k5_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_garch_x_h10_k5_s42": ["artifacts/runs/stage2_v22_garch_x_h10_ewma90_k5_s42/stage2_report.json"],
+        # Block B: K=10 & h=5 regimes
+        "v22_patchtst_msgca_h10_k10": [f"artifacts/runs/stage2_v22_patchtst_msgca_h10_ewma90_k10_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_patchtst_msgca_h5_k10": [f"artifacts/runs/stage2_v22_patchtst_msgca_h5_ewma90_k10_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_timemixer_msgca_h5_k5": [f"artifacts/runs/stage2_v22_timemixer_msgca_h5_ewma90_k5_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v22_garch_x_h5_k10_s42": ["artifacts/runs/stage2_v22_garch_x_h5_ewma90_k10_s42/stage2_report.json"],
+        # Block C: Stress tests (seed 42)
+        "v22_patchtst_msgca_h10_k5_rf003_s42": ["artifacts/runs/stage2_v22_patchtst_msgca_h10_ewma90_k5_rf003_s42/stage2_report.json"],
+        "v22_patchtst_msgca_h10_k5_wmax010_s42": ["artifacts/runs/stage2_v22_patchtst_msgca_h10_ewma90_k5_wmax010_s42/stage2_report.json"],
+        "v22_patchtst_msgca_h10_k5_shrunkmu_s42": ["artifacts/runs/stage2_v22_patchtst_msgca_h10_ewma90_k5_shrunkmu_s42/stage2_report.json"],
+        "v22_patchtst_msgca_h5_ewma0_k10_s42": ["artifacts/runs/stage2_v22_patchtst_msgca_h5_ewma0_k10_s42/stage2_report.json"],
+        # Retained v2.0 / v2.1 sensitivity grids (EWMA λ=0.0/0.75/0.94, joint_radius, scale_sigmah)
+        "v21_ewma75_k10_s42": ["artifacts/runs/stage2_v21_ablation_ewma75_k10_s42/stage2_report.json"],
+        "v21_ewma94_k10_s42": ["artifacts/runs/stage2_v21_ablation_ewma94_k10_s42/stage2_report.json"],
+        "v20_patchtst_msgca_h5_risk_only": [f"artifacts/runs/stage2_v2_patchtst_msgca_h5_risk_only_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v20_patchtst_msgca_h10_risk_only": [f"artifacts/runs/stage2_v2_patchtst_msgca_h10_risk_only_s{s}/stage2_report.json" for s in SEEDS_5],
+        "v20_ablation_joint_radius_s42": ["artifacts/runs/stage2_v2_ablation_joint_radius_s42/stage2_report.json"],
+        "v20_ablation_scale_sigmah_s42": ["artifacts/runs/stage2_v2_ablation_scale_sigmah_s42/stage2_report.json"],
+    }
+    stage2_out: dict[str, Any] = {}
+    group_ensemble_series: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    for k, v in groups.items():
+        agg_res, ens_series = agg_stage2_group(v, return_ensemble_series=True)
+        stage2_out[k] = agg_res
+        if ens_series:
+            group_ensemble_series[k] = ens_series
+
+    cross_paired = compute_cross_group_paired_controls(group_ensemble_series)
+    if cross_paired:
+        stage2_out["cross_group_paired_controls"] = cross_paired
+    return stage2_out
+
+
+def fmt_p(val: float | None, *, method: str | None = None) -> str:
+    if val is None:
+        return "—"
+    if method == "legacy_arithmetic_mean_untested":
+        return f"{val:.3f}*"
+    return f"{val:.3f}"
+
+
+def build_markdown_summary(pack: dict[str, Any]) -> str:
+    lines: list[str] = [
+        "# Verified Programmatic Evidence Pack (`main @ 52f9fa1`, `v2.2-openreview-verified`)",
+        "",
+        "> Generated strictly from frozen JSON artifacts. ZERO hand-transcribed numbers.",
+        "",
+        "## 1. Stage 1 Uniform 11-Model 5-Seed Benchmark (`N = 300`, 30 Holm tests/metric across ALL 5 seeds)",
+        "",
+        "| Model Key | CAL CRPS | CAL WQL | CAL Winkler | CAL FZ0 | DQ h=1 (%) | Z2 h=1 (%) | Z2 all (%) | Basel Cap | CAL MCS (/12) | RAW MCS (/12) | h1 FZ0 MCS |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    s1_5 = pack["stage1"]["n300_5seed_11models_uniform"]
+    for m, d in sorted(s1_5.items(), key=lambda kv: kv[1]["cal_crps"]["mean"]):
+        b_cap = f"{d['basel']['mean_implied_capital_var']['mean']:.4f}" if "basel" in d else "—"
+        lines.append(
+            f"| `{m}` | {d['cal_crps']['mean']:.6f} ± {d['cal_crps']['std']:.6f} | "
+            f"{d['cal_wql']['mean']:.6f} | {d['cal_winkler']['mean']:.5f} ± {d['cal_winkler']['std']:.5f} | "
+            f"{d['cal_fz0']['mean']:.5f} ± {d['cal_fz0']['std']:.5f} | "
+            f"{100*d['left_dq_oos_pass_rate_h1']['mean']:.2f} ± {100*d['left_dq_oos_pass_rate_h1']['std']:.2f} | "
+            f"{100*d['left_z2_pass_rate_h1']['mean']:.2f} | {100*d['left_z2_pass_rate']['mean']:.2f} | {b_cap} | "
+            f"{d['cal_mcs_12']['mean']:.2f} | {d['raw_mcs_12']['mean']:.2f} | {d['h1_fz0_mcs_hits']}/5 |"
+        )
+
+    lines += [
+        "",
+        "## 2. Stage 1 Uniform 11-Model Pairwise DM vs `patchtst_msgca_v1` (5 Seeds, 30 Holm tests)",
+        "",
+        "| Competitor | h=1 CRPS DM (sig+) | h=1 Winkler DM (sig+) | h=1 FZ0 DM (sig+) | h=10 FZ0 DM (sig+) |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    pw5 = pack["stage1"]["pairwise_vs_patchtst_5seed_uniform"]
+    for comp in sorted(pw5["h1"]["crps"].keys()):
+        c1 = pw5["h1"]["crps"][comp]
+        w1 = pw5["h1"]["winkler"][comp]
+        f1 = pw5["h1"]["fz0"][comp]
+        f10 = pw5["h10"]["fz0"][comp]
+        lines.append(
+            f"| `{comp}` | {c1['dm_stat']['mean']:+.2f} ({c1['holm_sig_pos']}/5) | "
+            f"{w1['dm_stat']['mean']:+.2f} ({w1['holm_sig_pos']}/5) | "
+            f"{f1['dm_stat']['mean']:+.2f} ({f1['holm_sig_pos']}/5) | "
+            f"{f10['dm_stat']['mean']:+.2f} ({f10['holm_sig_pos']}/5) |"
+        )
+
+    lines += [
+        "",
+        "## 3. Stage 1 Full 20-Model 3-Seed Ablation Matrix (`N = 300`, seeds `42, 123, 456`)",
+        "",
+        "| Model Key | CAL CRPS | CAL Winkler | CAL FZ0 | h1 Winkler | h1 FZ0 | h10 FZ0 | DQ h=1 (%) | Z2 all (%) | Basel Cap | CAL MCS (/12) | h1 FZ0 MCS |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    s1_3 = pack["stage1"]["n300_3seed_20models"]
+    for m, d in sorted(s1_3.items(), key=lambda kv: kv[1]["cal_crps"]["mean"]):
+        b_cap = f"{d['basel']['mean_implied_capital_var']['mean']:.4f}" if "basel" in d else "—"
+        lines.append(
+            f"| `{m}` | {d['cal_crps']['mean']:.6f} ± {d['cal_crps']['std']:.6f} | "
+            f"{d['cal_winkler']['mean']:.5f} | {d['cal_fz0']['mean']:.5f} | "
+            f"{d['cal_winkler_h1']['mean']:.5f} | {d['cal_fz0_h1']['mean']:.5f} | {d['cal_fz0_h10']['mean']:.5f} | "
+            f"{100*d['left_dq_oos_pass_rate_h1']['mean']:.2f} | {100*d['left_z2_pass_rate']['mean']:.2f} | "
+            f"{b_cap} | {d['cal_mcs_12']['mean']:.2f} | {d['h1_fz0_mcs_hits']}/3 |"
+        )
+
+    lines += [
+        "",
+        "## 4. Stage 1 Preliminary Architectural Screening: CI vs Channel-Mixing (`s416`, `N=300`, seed 42)",
+        "",
+        "| Model Key | CAL CRPS | CAL Winkler | CAL FZ0 | h1 Winkler | h1 FZ0 | DQ h=1 (%) | CAL MCS (/12) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    s416 = pack["stage1"]["s416_ci_vs_mixing_s42"]
+    for m, d in sorted(s416.items(), key=lambda kv: kv[1]["cal_crps"]):
+        lines.append(
+            f"| `{m}` | {d['cal_crps']:.6f} | {d['cal_winkler']:.5f} | {d['cal_fz0']:.5f} | "
+            f"{d['cal_winkler_h1']:.5f} | {d['cal_fz0_h1']:.5f} | {100*d['left_dq_h1']:.2f} | {d['cal_mcs_12']}/12 |"
+        )
+
+    lines += [
+        "",
+        "## 5. Stage 1 Per-Fold Regime Breakdown (Uniform 5-Seed Mean)",
+        "",
+        "| Model | 2021 CRPS / Wink / FZ0 / DQ% | 2022 CRPS / Wink / FZ0 / DQ% | 2023 CRPS / Wink / FZ0 / DQ% |",
+        "| :--- | :---: | :---: | :---: |",
+    ]
+    for m in ("patchtst_msgca_v1", "timemixer_msgca_v1", "patchtst_direct_v1", "garch_x_frozen", "gjr_garch_frozen", "lgbm_qr_multimodal"):
+        if m in s1_5 and "per_fold" in s1_5[m]:
+            cols = []
+            for fk in ("fold_1_2021", "fold_2_2022", "fold_3_2023"):
+                f = s1_5[m]["per_fold"][fk]
+                cols.append(f"{f['cal_crps']['mean']:.5f} / {f['cal_winkler']['mean']:.4f} / {f['cal_fz0']['mean']:.3f} / {100*f['dq_h1_pass_rate']['mean']:.1f}%")
+            lines.append(f"| `{m}` | " + " | ".join(cols) + " |")
+
+    lines += [
+        "",
+        "## 6. Stage 2 `v2.2` Calibration Ladder (`PatchTST-MSGCA`, `h=10, λ=0.90, K=5`, 5 Seeds, `N=299`)",
+        "",
+        "| Calibrator | Joint Coverage | Port Bound Cov (Worst) | EW Port Bound Cov | Avg Radius |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    cal = pack["stage2"]["v22_patchtst_msgca_h10_k5"]["calibration_ladder"]
+    for ck, cd in cal.items():
+        ewc = f"{cd['ew_portfolio_bound_coverage']['mean']:.3f}" if "ew_portfolio_bound_coverage" in cd else "—"
+        lines.append(
+            f"| `{ck}` | {cd['joint_coverage']['mean']:.3f} ± {cd['joint_coverage']['std']:.3f} | "
+            f"{cd['portfolio_bound_coverage']['mean']:.3f} | {ewc} | {cd['avg_radius']['mean']:.2f} |"
+        )
+
+    lines += [
+        "",
+        "## 7. Stage 2 `v2.2` Complete Headline Table (`PatchTST-MSGCA`, `h=10, K=5, λ=0.90`, 5 Seeds, `5 bps`)",
+        "",
+        "| Strategy | Net Ret | Net Vol | Sharpe (5 bps) | Sharpe (10 bps) | MaxDD | CVaR 5% | TO | N_eff | LevC | PortBoundCov | pEW | pLW | pLWC |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    g_head = pack["stage2"]["v22_patchtst_msgca_h10_k5"]
+    head_order = [
+        "Port-0", "Port-1", "Port-2", "Port-3", "Port-3b_funnel", "Port-3c_funnel_cal5", "Port-4", "Port-5",
+        "equal_weight_1_n", "gjr_garch_risk_parity", "ewma20_risk_parity",
+        "ledoit_wolf_min_var", "ledoit_wolf_min_var_capped", "hist_min_cvar", "hist_min_cvar_capped",
+    ]
+    for sname in head_order:
+        p5 = g_head["portfolios"][sname]["5bps"]
+        p10 = g_head["portfolios"][sname]["10bps"]
+        pbc = f"{p5['portfolio_bound_coverage']['mean']:.3f}" if "portfolio_bound_coverage" in p5 else "—"
+        pew = (
+            fmt_p(p5["lw_pval_vs_ew"]["mean"], method=p5["lw_pval_vs_ew"].get("method"))
+            if "lw_pval_vs_ew" in p5
+            else "—"
+        )
+        plw = (
+            fmt_p(p5["lw_pval_vs_lw_minvar"]["mean"], method=p5["lw_pval_vs_lw_minvar"].get("method"))
+            if "lw_pval_vs_lw_minvar" in p5
+            else "—"
+        )
+        plwc = (
+            fmt_p(
+                p5["lw_pval_vs_lw_minvar_capped"]["mean"],
+                method=p5["lw_pval_vs_lw_minvar_capped"].get("method"),
+            )
+            if "lw_pval_vs_lw_minvar_capped" in p5
+            else "—"
+        )
+        lines.append(
+            f"| `{sname}` | {100*p5['net_annual_return']['mean']:+.2f}% | {100*p5['net_annual_vol']['mean']:.2f}% | "
+            f"{p5['net_sharpe']['mean']:+.3f} ± {p5['net_sharpe']['std']:.3f} | {p10['net_sharpe']['mean']:+.3f} | "
+            f"{100*p5['max_drawdown']['mean']:.2f}% | {100*p5['cvar_5pct']['mean']:.2f}% | "
+            f"{100*p5['avg_one_way_turnover']['mean']:.1f}% | {p5['avg_n_eff']['mean']:.1f} | "
+            f"{p5['avg_leverage_c']['mean']:.2f} | {pbc} | {pew} | {plw} | {plwc} |"
+        )
+
+    lines += [
+        "",
+        "## 8. Stage 2 `v2.2` Matched All-4 Upstream Models at Headline `(h=10, K=5, λ=0.90)` + Block B & Stress Tests (`5 bps`)",
+        "",
+        "| Run Group | Strategy | Net Ret | Net Vol | Sharpe (5 bps) | Sharpe (10 bps) | MaxDD | CVaR 5% | TO | LevC | pEW | pLW | pLWC |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    rows_v22 = [
+        ("v22_patchtst_msgca_h10_k5", "Port-3"),
+        ("v22_patchtst_msgca_h10_k5", "Port-4"),
+        ("v22_patchtst_msgca_h10_k5", "Port-5"),
+        ("v22_timemixer_msgca_h10_k5", "Port-3"),
+        ("v22_timemixer_msgca_h10_k5", "Port-4"),
+        ("v22_timemixer_msgca_h10_k5", "Port-5"),
+        ("v22_patchtst_direct_h10_k5", "Port-3"),
+        ("v22_patchtst_direct_h10_k5", "Port-4"),
+        ("v22_patchtst_direct_h10_k5", "Port-5"),
+        ("v22_garch_x_h10_k5_s42", "Port-3"),
+        ("v22_garch_x_h10_k5_s42", "Port-4"),
+        ("v22_garch_x_h10_k5_s42", "Port-5"),
+        ("v22_patchtst_msgca_h10_k10", "Port-3"),
+        ("v22_patchtst_msgca_h10_k10", "Port-4"),
+        ("v22_patchtst_msgca_h10_k10", "Port-5"),
+        ("v22_patchtst_msgca_h5_k10", "Port-3"),
+        ("v22_patchtst_msgca_h5_k10", "Port-3b_funnel"),
+        ("v22_patchtst_msgca_h5_k10", "Port-3c_funnel_cal5"),
+        ("v22_patchtst_msgca_h5_k10", "Port-4"),
+        ("v22_patchtst_msgca_h5_k10", "Port-5"),
+        ("v22_timemixer_msgca_h5_k5", "Port-3"),
+        ("v22_timemixer_msgca_h5_k5", "Port-4"),
+        ("v22_timemixer_msgca_h5_k5", "Port-5"),
+        ("v22_garch_x_h5_k10_s42", "Port-3"),
+        ("v22_garch_x_h5_k10_s42", "Port-4"),
+        ("v22_garch_x_h5_k10_s42", "Port-5"),
+        ("v22_patchtst_msgca_h10_k5_rf003_s42", "Port-3"),
+        ("v22_patchtst_msgca_h10_k5_rf003_s42", "equal_weight_1_n"),
+        ("v22_patchtst_msgca_h10_k5_rf003_s42", "Port-5"),
+        ("v22_patchtst_msgca_h10_k5_wmax010_s42", "Port-3"),
+        ("v22_patchtst_msgca_h10_k5_wmax010_s42", "Port-5"),
+        ("v22_patchtst_msgca_h10_k5_shrunkmu_s42", "Port-3"),
+        ("v22_patchtst_msgca_h10_k5_shrunkmu_s42", "Port-4"),
+        ("v22_patchtst_msgca_h10_k5_shrunkmu_s42", "Port-5"),
+        ("v22_patchtst_msgca_h5_ewma0_k10_s42", "Port-3"),
+        ("v22_patchtst_msgca_h5_ewma0_k10_s42", "Port-4"),
+        ("v22_patchtst_msgca_h5_ewma0_k10_s42", "Port-5"),
+        ("v21_ewma75_k10_s42", "Port-3"),
+        ("v21_ewma94_k10_s42", "Port-3"),
+        ("v20_patchtst_msgca_h5_risk_only", "Port-3"),
+        ("v20_patchtst_msgca_h10_risk_only", "Port-3"),
+        ("v20_ablation_joint_radius_s42", "Port-4"),
+        ("v20_ablation_scale_sigmah_s42", "Port-3"),
+    ]
+    for gname, sname in rows_v22:
+        g = pack["stage2"][gname]
+        if sname not in g["portfolios"]:
+            continue
+        p5 = g["portfolios"][sname]["5bps"]
+        p10 = g["portfolios"][sname]["10bps"]
+        pew = (
+            fmt_p(p5["lw_pval_vs_ew"]["mean"], method=p5["lw_pval_vs_ew"].get("method"))
+            if "lw_pval_vs_ew" in p5
+            else "—"
+        )
+        plw = (
+            fmt_p(p5["lw_pval_vs_lw_minvar"]["mean"], method=p5["lw_pval_vs_lw_minvar"].get("method"))
+            if "lw_pval_vs_lw_minvar" in p5
+            else "—"
+        )
+        plwc = (
+            fmt_p(
+                p5["lw_pval_vs_lw_minvar_capped"]["mean"],
+                method=p5["lw_pval_vs_lw_minvar_capped"].get("method"),
+            )
+            if "lw_pval_vs_lw_minvar_capped" in p5
+            else "—"
+        )
+        lines.append(
+            f"| `{gname}` (n={g['n_seeds']}) | `{sname}` | "
+            f"{100*p5['net_annual_return']['mean']:+.2f}% | {100*p5['net_annual_vol']['mean']:.2f}% | "
+            f"{p5['net_sharpe']['mean']:+.3f} ± {p5['net_sharpe']['std']:.3f} | {p10['net_sharpe']['mean']:+.3f} | "
+            f"{100*p5['max_drawdown']['mean']:.2f}% | {100*p5['cvar_5pct']['mean']:.2f}% | "
+            f"{100*p5['avg_one_way_turnover']['mean']:.1f}% | {p5['avg_leverage_c']['mean']:.2f} | "
+            f"{pew} | {plw} | {plwc} |"
+        )
+
+    lines += [
+        "",
+        "## 9. Active-Factor `Port-5` Woodbury LoRA Telemetry (`v2.2`)",
+        "",
+        "| Run Group | n_steps | n_factor_active | mean `||B_t||_F` | `ΔW_F` | Port-4 Sharpe | Port-5 Sharpe | Port-5 > Port-4 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    lora_groups = [
+        "v22_patchtst_msgca_h10_k5", "v22_timemixer_msgca_h10_k5", "v22_patchtst_direct_h10_k5",
+        "v22_garch_x_h10_k5_s42", "v22_patchtst_msgca_h10_k10", "v22_patchtst_msgca_h5_k10",
+        "v22_timemixer_msgca_h5_k5", "v22_garch_x_h5_k10_s42", "v22_patchtst_msgca_h10_k5_shrunkmu_s42",
+    ]
+    for gname in lora_groups:
+        g = pack["stage2"][gname]
+        ls = g.get("lora_summary", {})
+        if not ls or "Port-5" not in g["portfolios"]:
+            continue
+        p4s = g["portfolios"]["Port-4"]["5bps"]["net_sharpe"]["mean"]
+        p5s = g["portfolios"]["Port-5"]["5bps"]["net_sharpe"]["mean"]
+        w54 = g["seed_wins"].get("port5_gt_port4_5bps", 0)
+        lines.append(
+            f"| `{gname}` | {ls['n_steps']['mean']:.1f} | {ls['n_factor_active_steps']['mean']:.1f} | "
+            f"{ls['mean_b_std_fro_norm']['mean']:.2f} | {ls['delta_w_fro_norm']['mean']:.3f} | "
+            f"{p4s:+.3f} | {p5s:+.3f} | {w54}/{g['n_seeds']} |"
+        )
+
+    lines += [
+        "",
+        "## 10. Stage 2 `v2.2` Per-Year Returns (`v22_patchtst_msgca_h10_k5`, 5 bps, 5 Seeds)",
+        "",
+        "| Strategy | 2021 Return (MaxDD) | 2022 Return (MaxDD) | 2023 Return (MaxDD) |",
+        "| :--- | :---: | :---: | :---: |",
+    ]
+    py = pack["stage2"]["v22_patchtst_msgca_h10_k5"]["per_year_5bps"]
+    for sname in (
+        "Port-0", "Port-3", "Port-4", "Port-5",
+        "equal_weight_1_n", "gjr_garch_risk_parity", "ewma20_risk_parity",
+        "ledoit_wolf_min_var", "ledoit_wolf_min_var_capped", "hist_min_cvar", "hist_min_cvar_capped",
+    ):
+        cols = [
+            f"{100*py[y][sname]['ret']['mean']:+.2f}% ({100*py[y][sname]['maxdd']['mean']:.1f}%)"
+            for y in ("2021", "2022", "2023")
+        ]
+        lines.append(f"| `{sname}` | " + " | ".join(cols) + " |")
+
+    lines += [
+        "",
+        "## 11. Stage 1 `N=100` Scaling (3 Seeds) & Pool-Shrinkage Ablation (seed 42)",
+        "",
+        "| Model (`N=100`, 3 seeds) | CAL CRPS | CAL Winkler | CAL FZ0 | CAL Coverage | DQ h=1 (%) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for m, d in pack["stage1"]["n100_3seed"].items():
+        lines.append(
+            f"| `{m}` | {d['cal_crps']['mean']:.6f} ± {d['cal_crps']['std']:.6f} | "
+            f"{d['cal_winkler']['mean']:.5f} ± {d['cal_winkler']['std']:.5f} | "
+            f"{d['cal_fz0']['mean']:.5f} ± {d['cal_fz0']['std']:.5f} | "
+            f"{100*d['cal_coverage']['mean']:.2f}% | {100*d['left_dq_oos_pass_rate_h1']['mean']:.2f}% |"
+        )
+    lines += [
+        "",
+        "| `λ_pool` (seed 42, `patchtst_msgca_v1`) | CAL CRPS | CAL Winkler | CAL FZ0 | Coverage | MPIW | DQ h=1 (%) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for tag, d in pack["stage1"]["pool_shrink_ablation"].items():
+        lines.append(
+            f"| `{tag}` | {d['cal_crps']:.6f} | {d['cal_winkler']:.5f} | {d['cal_fz0']:.5f} | "
+            f"{100*d['cal_coverage']:.2f}% | {d['cal_mpiw']:.5f} | {100*d['left_dq_h1']:.2f}% |"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    out_dir = Path("paper/diplom_v3_ru")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pack = {
+        "dataset_stats": load_json("artifacts/runs/level3_dataset_stats/stats.json"),
+        "stage1": extract_stage1(),
+        "stage2": extract_stage2(),
+    }
+    (out_dir / "evidence_pack.json").write_text(
+        json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    md = build_markdown_summary(pack)
+    (out_dir / "evidence_tables.md").write_text(md, encoding="utf-8")
+    print(f"Wrote {out_dir / 'evidence_pack.json'} and {out_dir / 'evidence_tables.md'} ({len(md.splitlines())} lines)")
+
+
+if __name__ == "__main__":
+    main()
