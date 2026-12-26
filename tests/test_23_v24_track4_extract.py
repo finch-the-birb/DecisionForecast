@@ -401,3 +401,98 @@ def test_agg_stage2_group_v24_ensemble_and_v22_legacy_fallback(tmp_path: Path) -
     assert p3_leg["method"] == "legacy_arithmetic_mean_untested"
     assert math.isclose(p3_leg["mean"], 0.42, abs_tol=1e-12)
     assert t4.fmt_p(p3_leg["mean"], method=p3_leg["method"]) == "0.420*"
+
+
+def test_agg_stage2_group_subtracts_rf_daily_and_config_fallback(tmp_path: Path) -> None:
+    rng = np.random.default_rng(777)
+    t_len = 504
+    # Realistic rising 2022-2023 T-bill rate (0% -> 5.5%/yr)
+    rf_daily = np.linspace(0.0, 0.055 / 252.0, t_len)
+    # Construct zero-excess-mean standardized noise, scaled to low-vol (8%) vs high-vol (20%)
+    z = rng.standard_normal(t_len)
+    z = (z - z.mean()) / z.std(ddof=1)
+    exc_low = (0.08 / math.sqrt(252.0)) * z
+    exc_high = (0.20 / math.sqrt(252.0)) * z
+    # Both have identical TRUE excess Sharpe (0.0), so raw returns have huge positive low-vol bias!
+    raw_ew = exc_high + rf_daily
+    raw_p3 = exc_low + rf_daily
+    raw_p3_lora = exc_low * 1.0 + 0.0004 + rf_daily
+
+    # Case A: rf_daily stored in daily_returns.npz
+    paths_npz: list[str] = []
+    for s in (42, 123):
+        r_dir = tmp_path / f"rf_npz_s{s}"
+        r_dir.mkdir()
+        strats = {
+            "equal_weight_1_n": raw_ew,
+            "Port-3": raw_p3,
+            "Port-3+LoRA": raw_p3_lora,
+        }
+        report = _make_synthetic_stage2_report(f"rf_npz_s{s}", strats, cost_bps=5.0)
+        rp = r_dir / "stage2_report.json"
+        rp.write_text(json.dumps(report), encoding="utf-8")
+        np.savez(
+            r_dir / "daily_returns.npz",
+            rf_daily=rf_daily,
+            **{f"{k}__5bps": v for k, v in strats.items()},
+        )
+        paths_npz.append(str(rp))
+
+    agg_rf, ens_excess = t4.agg_stage2_group(
+        paths_npz, n_boot=300, block_len=10, seed=42, return_ensemble_series=True
+    )
+    meta = agg_rf["ensemble_tests"]["5bps"]
+    assert meta["rf_subtracted"] is True
+    assert math.isclose(meta["rf_annual_mean"], float(np.mean(rf_daily) * 252.0), rel_tol=1e-12)
+    # Excess series returned matches raw - rf_daily exactly
+    np.testing.assert_allclose(ens_excess["Port-3"]["5bps"], exc_low, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(ens_excess["equal_weight_1_n"]["5bps"], exc_high, rtol=0.0, atol=1e-15)
+    # Without rf bias, Port-3 vs EW excess Sharpe difference is ~0 (NOT +0.24 from raw returns!)
+    p3_vs_ew = agg_rf["portfolios"]["Port-3"]["5bps"]["lw_pval_vs_ew"]
+    assert p3_vs_ew["rf_subtracted"] is True
+    assert abs(p3_vs_ew["delta_sharpe"]) < 1e-10
+    assert p3_vs_ew["mean"] == 1.0
+    assert agg_rf["portfolios"]["Port-3"]["5bps"]["ensemble_sharpe"] == pytest.approx(0.0, abs=1e-10)
+    # DSR/MinTRL & paired control match manual excess-return call exactly
+    manual_paired = t4.ledoit_wolf_sharpe_test(
+        raw_p3_lora - rf_daily, raw_p3 - rf_daily, block_len=10, n_boot=300, seed=42
+    )
+    paired_out = agg_rf["paired_controls"]["5bps"]["port3_lora_vs_port3"]
+    assert math.isclose(paired_out["delta_sharpe"], manual_paired["delta_sharpe"], abs_tol=1e-12)
+    assert math.isclose(paired_out["p_value"], manual_paired["p_value"], abs_tol=1e-12)
+
+    # Case B: fallback to report["config"]["risk_free_annual"] when rf_daily absent from npz
+    paths_cfg: list[str] = []
+    rf_ann = 0.03
+    rf_const = np.full(t_len, rf_ann / 252.0)
+    for s in (42, 123):
+        r_dir = tmp_path / f"rf_cfg_s{s}"
+        r_dir.mkdir()
+        strats = {"equal_weight_1_n": exc_high + rf_const, "Port-3": exc_low + rf_const}
+        report = _make_synthetic_stage2_report(f"rf_cfg_s{s}", strats, cost_bps=5.0)
+        report["config"] = {"risk_free_annual": rf_ann}
+        rp = r_dir / "stage2_report.json"
+        rp.write_text(json.dumps(report), encoding="utf-8")
+        np.savez(r_dir / "daily_returns.npz", **{f"{k}__5bps": v for k, v in strats.items()})
+        paths_cfg.append(str(rp))
+
+    agg_cfg = t4.agg_stage2_group(paths_cfg, n_boot=200, block_len=10, seed=42)
+    assert agg_cfg["ensemble_tests"]["5bps"]["rf_subtracted"] is True
+    assert math.isclose(agg_cfg["ensemble_tests"]["5bps"]["rf_annual_mean"], rf_ann, rel_tol=1e-12)
+    assert abs(agg_cfg["portfolios"]["Port-3"]["5bps"]["lw_pval_vs_ew"]["delta_sharpe"]) < 1e-10
+    assert abs(agg_cfg["portfolios"]["Port-3"]["5bps"]["ensemble_sharpe"]) < 1e-10
+
+    # Case C: mismatched rf_daily length raises ValueError loudly
+    bad_dir = tmp_path / "rf_bad"
+    bad_dir.mkdir()
+    bad_strats = {"equal_weight_1_n": raw_ew, "Port-3": raw_p3}
+    bad_rp = bad_dir / "stage2_report.json"
+    bad_rp.write_text(json.dumps(_make_synthetic_stage2_report("rf_bad", bad_strats)), encoding="utf-8")
+    np.savez(
+        bad_dir / "daily_returns.npz",
+        rf_daily=rf_daily[:-5],
+        **{f"{k}__5bps": v for k, v in bad_strats.items()},
+    )
+    with pytest.raises(ValueError, match="rf_daily length mismatch"):
+        t4.agg_stage2_group([str(bad_rp)], n_boot=100, block_len=10, seed=42)
+
