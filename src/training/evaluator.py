@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
@@ -261,8 +262,14 @@ def _calibrate_test_split(
     sc_gamma = bool(cal_cfg.get("scale_gamma_by_horizon", True))
     sc_mode = cast(ScoreScaleMode, str(cal_cfg.get("score_scale_mode", "sigma")).strip().lower())
     tail = cast(TailShiftMode, str(cal_cfg.get("tail_mode", "endpoint_only")).strip().lower())
-    vp, vt, vv = val2_t["preds"].numpy(), val2_t["targets"].numpy(), val2_t["valid_mask"].numpy()
-    tp, tt, tv = test_t["preds"].numpy(), test_t["targets"].numpy(), test_t["valid_mask"].numpy()
+    vp, vt_raw, vv = val2_t["preds"].numpy(), val2_t["targets"].numpy(), val2_t["valid_mask"].numpy()
+    tp, tt_raw, tv = test_t["preds"].numpy(), test_t["targets"].numpy(), test_t["valid_mask"].numpy()
+    vp_tvm = val2_t.get("target_valid_mask")
+    tp_tvm = test_t.get("target_valid_mask")
+    vt_mask = vp_tvm.numpy() if (vp_tvm is not None and vp_tvm.shape == val2_t["targets"].shape) else (vv[..., None] & np.isfinite(vt_raw))
+    tt_mask = tp_tvm.numpy() if (tp_tvm is not None and tp_tvm.shape == test_t["targets"].shape) else (tv[..., None] & np.isfinite(tt_raw))
+    vt = np.where(vt_mask, vt_raw, np.nan)
+    tt = np.where(tt_mask, tt_raw, np.nan)
     v_sig, t_sig = val2_t.get("sigma_panel", val2_t["sigma_h"]), test_t.get("sigma_panel", test_t["sigma_h"])
 
     if mode == "raw":
@@ -282,9 +289,7 @@ def _calibrate_test_split(
             scale_test=t_sig.numpy() if eff == "sigma" else None, tail_mode=tail,
         )
     assert cal_res.quantiles_cal is not None
-    tp_eval_mask = test_t.get("target_valid_mask")
-    score_tv = tp_eval_mask.numpy() if (tp_eval_mask is not None and tp_eval_mask.shape == test_t["targets"].shape) else tv
-    cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, tt, quantiles=quantiles, alpha=alpha, valid_mask=score_tv)
+    cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, tt, quantiles=quantiles, alpha=alpha, valid_mask=tt_mask)
     return cal_res, {**{f"cal_{k}": float(v) for k, v in cal_scores.items()}, **{f"aci_{k}": float(v) for k, v in cal_res.summary.items()}}
 
 

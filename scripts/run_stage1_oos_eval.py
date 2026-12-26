@@ -411,6 +411,8 @@ def _load_model_folds(
         test_tvm = _extract_bundle_target_valid_mask(test_data, test_valid, test_targets)
         val2_valid_eff = val2_valid & np.any(val2_tvm, axis=-1)
         test_valid_eff = test_valid & np.any(test_tvm, axis=-1)
+        val2_targets = np.where(val2_tvm, val2_targets, np.nan)
+        test_targets = np.where(test_tvm, test_targets, np.nan)
 
         msg_vol_raw = test_data.get("msg_vol", test_data.get("msg_vol_test"))
         msg_vol_test = (

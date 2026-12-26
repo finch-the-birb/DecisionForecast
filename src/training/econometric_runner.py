@@ -668,7 +668,9 @@ def run_stage1_econometric_fold(
         val1_scores = evaluate_stage1_scores(val1_preds, val1_targets, quantiles=taus, alpha=float(alpha), valid_mask=val1_tvm)
         val2_scores = evaluate_stage1_scores(val2_preds, val2_targets, quantiles=taus, alpha=float(alpha), valid_mask=val2_tvm)
         test_raw = evaluate_stage1_scores(test_preds, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_tvm)
-        cal_res = calibrate_panel_asymmetric_cqr_aci(val2_preds, val2_targets, test_preds, test_targets, quantiles=taus, alpha=float(alpha), gamma=float(gamma), window_size=int(window_size), valid_cal=val2_valid, valid_test=test_valid)
+        val2_targets_cal = np.where(val2_tvm, val2_targets, np.nan)
+        test_targets_cal = np.where(test_tvm, test_targets, np.nan)
+        cal_res = calibrate_panel_asymmetric_cqr_aci(val2_preds, val2_targets_cal, test_preds, test_targets_cal, quantiles=taus, alpha=float(alpha), gamma=float(gamma), window_size=int(window_size), valid_cal=val2_valid, valid_test=test_valid)
         assert cal_res.quantiles_cal is not None
         cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_tvm)
 

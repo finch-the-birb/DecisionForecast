@@ -36,7 +36,11 @@ from src.training.econometric_runner import (
     run_stage1_econometric_fold,
 )
 from src.training.engine import train_one_epoch
-from src.training.evaluator import _score_split_tensors, predict_forecaster_split
+from src.training.evaluator import (
+    _calibrate_test_split,
+    _score_split_tensors,
+    predict_forecaster_split,
+)
 
 
 def _make_panel(
@@ -301,6 +305,37 @@ def test_b5_oos_eval_date_idx_end_idx_target_mask_and_mc_default(tmp_path: Path)
     assert bool(f0.val2_valid[3, 1]) is False
     assert bool(f0.test_valid[1, 0]) is True
     assert bool(f0.test_valid[2, 0]) is False
+    # Zero-filled targets where target_valid_mask is False must be masked to NaN before FoldPredictions.
+    assert np.isnan(f0.val2_targets[2, 1, 4:]).all()
+    assert np.isfinite(f0.val2_targets[2, 1, :4]).all()
+    assert np.isnan(f0.val2_targets[3, 1, :]).all()
+    assert np.isnan(f0.test_targets[1, 0, 5:]).all()
+    assert np.isfinite(f0.test_targets[1, 0, :5]).all()
+    assert np.isnan(f0.test_targets[2, 0, :]).all()
+
+    # Verify _calibrate_test_split masks zero-filled tvm=False horizons to NaN (without mutating bundle targets).
+    z_q = np.linspace(-0.02, 0.02, n_q, dtype=np.float64)
+    q_cal = torch.from_numpy(np.broadcast_to(z_q, (8, 2, n_h, n_q)).copy())
+    y_cal = torch.zeros((8, 2, n_h), dtype=torch.float64)
+    sig_cal = torch.full((8, 2, n_h), 0.01, dtype=torch.float64)
+    v_cal = torch.ones((8, 2), dtype=torch.bool)
+    tvm_cal = torch.ones((8, 2, n_h), dtype=torch.bool)
+    tvm_cal[6:, 1, 4:] = False
+    y_cal_fake = y_cal.clone()
+    y_cal_fake[~tvm_cal] = 0.0  # Fake zero-filled targets (as emitted by SynchronizedPanelDataset)
+    y_cal_alt = y_cal.clone()
+    y_cal_alt[~tvm_cal] = 99.0  # Distinct invalid values that must have zero effect when masked to NaN
+    b_zero = {"preds": q_cal, "targets": y_cal_fake, "valid_mask": v_cal, "target_valid_mask": tvm_cal, "sigma_panel": sig_cal, "sigma_h": sig_cal}
+    b_alt = {"preds": q_cal, "targets": y_cal_alt, "valid_mask": v_cal, "target_valid_mask": tvm_cal, "sigma_panel": sig_cal, "sigma_h": sig_cal}
+    cfg_cal = {"mode": "asymmetric_cqr_aci", "alpha": 0.10, "gamma": 0.0, "window_size": 8, "score_scale_mode": "sigma", "tail_mode": "flat"}
+    res_z, m_z = _calibrate_test_split(b_zero, b_zero, quantiles=STAGE1_QUANTILES, cal_cfg=cfg_cal)
+    res_a, m_a = _calibrate_test_split(b_alt, b_alt, quantiles=STAGE1_QUANTILES, cal_cfg=cfg_cal)
+    assert res_z.quantiles_cal is not None and res_a.quantiles_cal is not None
+    np.testing.assert_allclose(res_z.quantiles_cal, res_a.quantiles_cal, atol=1e-12, rtol=0.0)
+    assert m_z["cal_crps"] == pytest.approx(m_a["cal_crps"], abs=1e-12)
+    # Bundle targets tensor itself must remain untouched.
+    assert float(b_zero["targets"][6, 1, 5].item()) == 0.0
+    assert float(b_alt["targets"][6, 1, 5].item()) == 99.0
 
     # Direct check of legacy fallback helper.
     fb = run_stage1_oos_eval._extract_bundle_target_valid_mask(
