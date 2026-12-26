@@ -284,7 +284,7 @@ def audit_stitched_oos_model(
         "n_oos_days": float(t_oos), "n_tickers": float(n_tickers), "n_active_tickers": float(int(np.sum(np.sum(vm, axis=0) >= 2))),
         **{f"raw_{k}": float(v) for k, v in raw_s.items()}, **{f"cal_{k}": float(v) for k, v in cal_s.items()},
     }
-    rate_keys = ("left_lr_uc_pass_rate", "right_lr_uc_pass_rate", "left_lr_cc_pass_rate", "right_lr_cc_pass_rate", "left_dq_oos_pass_rate", "right_dq_oos_pass_rate", "left_z2_pass_rate")
+    rate_keys = ("left_lr_uc_pass_rate", "right_lr_uc_pass_rate", "left_lr_cc_pass_rate", "right_lr_cc_pass_rate", "left_dq_oos_pass_rate", "right_dq_oos_pass_rate", "left_z2_pass_rate", "left_z2_boot_pass_rate")
     accum: dict[str, list[float]] = {k: [] for k in rate_keys}
     z2_means: list[float] = []
 
@@ -310,8 +310,9 @@ def audit_stitched_oos_model(
             counts["right_lr_cc_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="cc", beta=beta, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
             counts["left_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(lh, horizon=h_int, test_type="dq", beta=beta, forecast_var=lk, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
             counts["right_dq_oos_pass_rate"] += int(float(_et.non_overlapping_hmp_test(rh, horizon=h_int, test_type="dq", beta=beta, forecast_var=uk, n_mc=mc_samples, seed=ts, combination_mode=combination_mode)["p_value"]) >= _PASS_RATE_ALPHA)
-            z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode, fold_boundaries=mk_bounds, seed=ts)
+            z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode, fold_boundaries=mk_bounds, n_boot=mc_samples, seed=ts)
             counts["left_z2_pass_rate"] += int(float(z2_l["p_value"]) >= _PASS_RATE_ALPHA)
+            counts["left_z2_boot_pass_rate"] += int(float(z2_l["z2_boot_pvalue"]) >= _PASS_RATE_ALPHA)
             if math.isfinite(z2_st := float(z2_l["statistic"])):
                 z2_h.append(z2_st)
 
