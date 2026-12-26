@@ -279,10 +279,10 @@ def audit_stitched_oos_model(
     fold_boundaries = _derive_fold_boundaries(stitched, t_oos)
     beta = 0.5 * float(alpha)
     low_i = _find_quantile_index(taus, beta)
-    mask_full = np.broadcast_to(vm[..., None], targets.shape)
+    mask_full = vm[..., None] & np.isfinite(targets)
 
-    raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
-    cal_s = _sc.evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=vm)
+    raw_s = _sc.evaluate_stage1_scores(raw_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=mask_full)
+    cal_s = _sc.evaluate_stage1_scores(cal_p, targets, quantiles=taus.tolist(), alpha=alpha, anchor_horizons=anchor_horizons, valid_mask=mask_full)
 
     raw_es_flat = _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta, pareto_tail=False)
     raw_es_par = _sc.trapezoidal_es(raw_p, taus.tolist(), beta=beta, pareto_tail=True)
@@ -419,8 +419,9 @@ def compute_per_fold_oos_breakdown(
         m_folds: dict[str, dict[str, float]] = {}
         for fid in (int(x) for x in np.unique(fids)):
             rm = fids == fid
-            cal_s = _sc.evaluate_stage1_scores(cal_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
-            raw_s = _sc.evaluate_stage1_scores(raw_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=vm[rm])
+            mask_rm = vm[rm, :, None] & np.isfinite(targets[rm])
+            cal_s = _sc.evaluate_stage1_scores(cal_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=mask_rm)
+            raw_s = _sc.evaluate_stage1_scores(raw_p[rm], targets[rm], quantiles=taus.tolist(), alpha=alpha, anchor_horizons=(1,), valid_mask=mask_rm)
             dq_ok, n_ev = 0, 0
             for k in range(raw_p.shape[1]):
                 mk = vm[rm, k] & np.isfinite(targets[rm, k, 0]) & np.isfinite(lc[rm, k, 0])
@@ -505,9 +506,9 @@ def _loss_cubes(preds: np.ndarray, targets: np.ndarray, vm: np.ndarray, lower: n
     u = targets[..., None] - preds
     pin_2x = 2.0 * np.mean(np.maximum(taus * u, (taus - 1.0) * u), axis=-1)
     wql = np.empty_like(pin_2x)
-    has_v = bool(np.any(vm))
     for hi in range(targets.shape[2]):
-        scale = max(float(np.mean(np.abs(targets[:, :, hi])[vm])) if has_v else 0.0, 1e-8)
+        m_hi = vm & np.isfinite(targets[:, :, hi])
+        scale = max(float(np.mean(np.abs(targets[:, :, hi])[m_hi])) if bool(np.any(m_hi)) else 0.0, 1e-8)
         wql[:, :, hi] = pin_2x[:, :, hi] / scale
     return {
         "fz0": _sc.patton_fz0_loss(targets, lower, -es, beta=beta),

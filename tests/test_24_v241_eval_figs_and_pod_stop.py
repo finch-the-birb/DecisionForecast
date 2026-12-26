@@ -422,3 +422,79 @@ def test_b8_build_ood_53c1_manifest_and_check(tmp_path: Path) -> None:
 
     if (MAIN_OOD_DIR / "manifest_ood_53c1.json").is_file() and (MAIN_OOD_DIR / "exit_taxonomy_53c1.json").is_file():
         assert ood_manifest.main(["--out-dir", str(MAIN_OOD_DIR), "--check"]) == 0
+
+
+def test_partial_horizon_nan_predelisting_seam_in_oos_pipeline() -> None:
+    """Pre-delisting rows with valid_eff=True and partial-horizon NaN targets must never poison OOS metrics or WQL."""
+    rng = np.random.default_rng(314)
+    taus = np.asarray(STAGE1_QUANTILES, dtype=np.float64)
+    z_q = stats.norm.ppf(taus)
+    t_oos, n_k, n_h = 60, 2, 10
+    preds = (0.015 * z_q)[None, None, None, :] + np.zeros((t_oos, n_k, n_h, 1))
+    targets = rng.normal(0.0, 0.015, size=(t_oos, n_k, n_h))
+    # Simulate ticker 1 pre-delisting: valid_eff=True, h=1..4 finite, h=5..10 NaN on last 15 bars
+    targets[-15:, 1, 4:] = np.nan
+    # Also simulate ticker 1 having NaN at h=1 on last bar with valid_eff=True
+    targets[-1:, 1, 0] = np.nan
+    vm = np.ones((t_oos, n_k), dtype=bool)
+    fids = np.repeat(np.array([1, 2, 3], dtype=np.int64), 20)
+    stitched = {
+        "raw_preds": preds,
+        "cal_preds": preds * 1.05,
+        "targets": targets,
+        "valid_mask": vm,
+        "fold_ids": fids,
+        "fold_boundaries": np.array([0, 20, 40, 60], dtype=np.int64),
+    }
+
+    audit = op.audit_stitched_oos_model(
+        stitched, quantiles=STAGE1_QUANTILES, alpha=0.10, anchor_horizons=(1, 5, 10),
+        mc_samples=60, seed=5,
+    )
+    for key in (
+        "raw_crps", "cal_crps", "raw_wql", "cal_wql", "raw_winkler", "cal_winkler",
+        "raw_fz0", "cal_fz0", "raw_fzg", "cal_fzg", "raw_es_pareto", "cal_es_pareto",
+        "raw_crps_h1", "cal_crps_h5", "cal_crps_h10", "cal_wql_h5", "cal_wql_h10",
+    ):
+        assert math.isfinite(audit[key]), f"{key} is not finite: {audit[key]}"
+
+    per_fold = op.compute_per_fold_oos_breakdown(
+        {"m1": stitched}, quantiles=STAGE1_QUANTILES, alpha=0.10, mc_samples=40, seed=5,
+    )
+    for f_metrics in per_fold["m1"].values():
+        for mk in ("cal_crps", "raw_crps", "cal_winkler", "raw_winkler", "cal_fz0", "raw_fz0"):
+            assert math.isfinite(f_metrics[mk]), f"per_fold {mk} not finite: {f_metrics[mk]}"
+
+    # _loss_cubes must scale WQL strictly over finite targets for each horizon
+    low_i = int(np.argmin(np.abs(taus - 0.05)))
+    hi_i = int(np.argmin(np.abs(taus - 0.95)))
+    es_cal = sc.trapezoidal_es(stitched["cal_preds"], STAGE1_QUANTILES, beta=0.05)
+    cubes = op._loss_cubes(
+        stitched["cal_preds"], targets, vm,
+        stitched["cal_preds"][..., low_i], stitched["cal_preds"][..., hi_i], es_cal, taus, 0.10,
+    )
+    for hi in (0, 4, 9):
+        fin_mask = vm & np.isfinite(targets[:, :, hi])
+        assert np.all(np.isfinite(cubes["wql"][:, :, hi][fin_mask]))
+        assert np.all(np.isnan(cubes["wql"][:, :, hi][~fin_mask]))
+
+    # compare_stitched_oos_models must not raise ValueError("No valid days shared across models")
+    rep = op.compare_stitched_oos_models(
+        {"m1": stitched, "m2": {**stitched, "cal_preds": preds * 1.15}},
+        reference_model="m1", mc_samples=40, n_boot=40, seed=5,
+    )
+    assert math.isfinite(rep["models"]["m1"]["cal_wql_h10"])
+    assert math.isfinite(rep["pairwise"]["m2"]["h10"]["wql"]["dm_statistic"])
+
+    # Also verify online ACI loop forwards q_med_r cleanly under extreme negative eta
+    t_c, t_t = 30, 10
+    q_c = np.broadcast_to((0.08 * z_q)[None, None, None, :], (t_c, 1, 1, len(taus))).copy()
+    q_t = np.broadcast_to((0.08 * z_q)[None, None, None, :], (t_t, 1, 1, len(taus))).copy()
+    y_c = np.zeros((t_c, 1, 1), dtype=np.float64)
+    y_t = np.zeros((t_t, 1, 1), dtype=np.float64)
+    res_aci = cqr.calibrate_panel_asymmetric_cqr_aci(
+        q_c, y_c, q_t, y_t, quantiles=STAGE1_QUANTILES, alpha=0.10, gamma=0.05, window_size=30,
+    )
+    assert np.all(res_aci.lower_cal <= -1e-6 + 1e-12)
+    assert np.all(res_aci.upper_cal >= 1e-6 - 1e-12)
+
