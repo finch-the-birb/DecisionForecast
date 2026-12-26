@@ -41,6 +41,9 @@ from src.training.builder import (
 )
 from src.training.engine import fit_reference_exo_scaler
 from src.training.evaluator import (
+    _extract_h_repr_cpu,
+    _extract_origin_news_cpu,
+    _extract_target_valid_mask_cpu,
     _masked_cs_mean,
     forward_stage1_batch,
     resolve_amp_bf16,
@@ -69,7 +72,7 @@ def predict_split_with_target_mask(
     *,
     amp_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Run eval inference returning causal ``valid_mask`` [T, N] and 2D ``target_valid_mask`` [T, N, H]."""
+    """Run eval inference returning causal ``valid_mask`` [T, N], 2D ``target_valid_mask`` [T, N, H], and optional ``h_repr``/news metadata."""
     forecaster.eval()
     use_bf16 = resolve_amp_bf16(device, amp_bf16)
     store = resolve_loader_text_store(loader)
@@ -80,19 +83,21 @@ def predict_split_with_target_mask(
     val_l: list[torch.Tensor] = []
     tval_l: list[torch.Tensor] = []
     didx_l: list[torch.Tensor] = []
+    hr_l: list[torch.Tensor] = []
     msg_l: list[torch.Tensor] = []
+    mc_l: list[torch.Tensor] = []
+    dhn_l: list[torch.Tensor] = []
     has_msg = True
+    has_mc = True
+    has_hr = True
 
     for batch in loader:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
             out, y_t, v_m, sc_s, x_text = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
-        v_p = v_m.unsqueeze(1) if v_m.ndim == 1 else v_m
+        is_panel = v_m.ndim == 2
+        v_p = v_m.unsqueeze(1) if not is_panel else v_m
         y_p = y_t.unsqueeze(1) if y_t.ndim == 2 else y_t
-        if "target_valid_mask" in batch:
-            tv_raw = batch["target_valid_mask"].to(device="cpu", dtype=torch.bool)
-            tv_p = tv_raw.unsqueeze(1) if tv_raw.ndim == 2 else tv_raw
-        else:
-            tv_p = v_p.detach().cpu().unsqueeze(-1).expand_as(y_p.detach().cpu()) & torch.isfinite(y_p.detach().cpu())
+        tv_p = _extract_target_valid_mask_cpu(batch, v_p, y_p)
         preds_l.append((out.q_hat.unsqueeze(1) if out.q_hat.ndim == 3 else out.q_hat).detach().float().cpu())
         sig_h_l.append((out.sigma_h.unsqueeze(1) if out.sigma_h.ndim == 2 else out.sigma_h).detach().float().cpu())
         sig_p_l.append((sc_s.unsqueeze(1) if sc_s.ndim == 2 else sc_s).detach().float().cpu())
@@ -100,12 +105,25 @@ def predict_split_with_target_mask(
         val_l.append(v_p.detach().cpu())
         tval_l.append(tv_p)
         if "date_idx" in batch:
-            didx_l.append(batch["date_idx"].detach().to(device="cpu", dtype=torch.int64))
+            didx_l.append(batch["date_idx"].detach().to(device="cpu", dtype=torch.int64).reshape(-1))
+        if has_hr:
+            hr_cpu = _extract_h_repr_cpu(out, is_panel=is_panel)
+            if hr_cpu is not None:
+                hr_l.append(hr_cpu)
+            else:
+                has_hr = False
         if x_text is not None and has_msg:
             xt_p = x_text.unsqueeze(1) if x_text.ndim == 3 else x_text
             msg_l.append(_masked_cs_mean(xt_p[:, :, -1, -1], v_p))
         else:
             has_msg = False
+        if has_mc:
+            news_pair = _extract_origin_news_cpu(batch, store, x_text)
+            if news_pair is not None:
+                mc_l.append(news_pair[0])
+                dhn_l.append(news_pair[1])
+            else:
+                has_mc = False
 
     if not preds_l:
         raise ValueError("Evaluation DataLoader yielded zero batches")
@@ -119,8 +137,13 @@ def predict_split_with_target_mask(
     }
     if didx_l:
         payload["date_idx"] = torch.cat(didx_l, dim=0)
+    if has_hr and hr_l:
+        payload["h_repr"] = torch.cat(hr_l, dim=0)
     if has_msg and msg_l:
         payload["msg_vol"] = torch.cat(msg_l, dim=0)
+    if has_mc and mc_l:
+        payload["msg_count"] = torch.cat(mc_l, dim=0)
+        payload["day_has_news"] = torch.cat(dhn_l, dim=0)
     return payload
 
 

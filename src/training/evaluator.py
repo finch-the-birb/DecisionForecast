@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
@@ -20,7 +21,7 @@ from src.data.indexed_text_bags import IndexedTextBagStore
 from src.evaluation.asymmetric_cqr_aci import CALIBRATION_MODES, AsymmetricCQRACIResult, ScoreScaleMode, TailShiftMode, calibrate_panel_asymmetric_cqr_aci, calibrate_panel_raw_passthrough, calibrate_panel_static_split_cqr  # isort: skip
 from src.evaluation.stage1_scoring import evaluate_stage1_scores
 
-from src.models.quantile_losses import STAGE1_QUANTILES, ScaleNormalizedTrapezoidalCRPSLoss  # isort: skip
+from src.models.quantile_losses import STAGE1_QUANTILES, ScaleNormalizedCRPSWinklerLoss  # isort: skip
 from src.stage1 import IdentityFusion as _IdentityFusion
 from src.stage1 import Stage1Forecaster, Stage1Output
 from src.training.builder import cfg_section_to_dict, resolve_cfg_quantiles
@@ -93,40 +94,129 @@ def _masked_cs_mean(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Ten
     return torch.where(cnt > 0, torch.where(mask, vals, torch.zeros_like(vals)).sum(dim=1) / cnt.clamp_min(1).float(), torch.zeros(vals.size(0)))
 
 
+def _extract_target_valid_mask_cpu(
+    batch: Mapping[str, Any], v_p: torch.Tensor, y_p: torch.Tensor,
+) -> torch.Tensor:
+    v_cpu = v_p.detach().to(device="cpu", dtype=torch.bool)
+    y_cpu = y_p.detach().to(device="cpu")
+    if "target_valid_mask" in batch:
+        tv_raw = batch["target_valid_mask"].detach().to(device="cpu", dtype=torch.bool)
+        tv_p = tv_raw.unsqueeze(1) if tv_raw.ndim == 2 else tv_raw
+        if tv_p.shape == y_cpu.shape:
+            return tv_p & v_cpu.unsqueeze(-1)
+    return v_cpu.unsqueeze(-1).expand_as(y_cpu) & torch.isfinite(y_cpu)
+
+
+def _extract_h_repr_cpu(out: Stage1Output, is_panel: bool) -> torch.Tensor | None:
+    hr = getattr(out, "h_repr", None)
+    if hr is None and isinstance(out.diagnostics, Mapping):
+        hr = out.diagnostics.get("h_repr")
+    if not isinstance(hr, torch.Tensor):
+        return None
+    hr_p = hr.unsqueeze(1) if (not is_panel and hr.ndim == 2) else hr
+    return hr_p.detach().float().cpu()
+
+
+def _extract_origin_news_cpu(
+    batch: Mapping[str, Any],
+    store: IndexedTextBagStore | None,
+    x_text: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return per-ticker ``(msg_count [B, N] float32, day_has_news [B, N] bool)`` at ``t_origin``."""
+    if "msg_count" in batch:
+        mc_raw = batch["msg_count"].detach().to(device="cpu", dtype=torch.float32)
+        if mc_raw.ndim == 3:
+            mc = mc_raw[:, :, -1]
+        elif mc_raw.ndim == 2:
+            mc = mc_raw[:, -1].unsqueeze(1)
+        elif mc_raw.ndim == 1:
+            mc = mc_raw.unsqueeze(1)
+        else:
+            return None
+        return mc, mc > 0.0
+    if store is not None and "date_idx" in batch:
+        didx = batch["date_idx"].detach().to(device="cpu", dtype=torch.int64).reshape(-1)
+        t_orig = (didx - 1).clamp(min=0, max=int(store.cell_to_slot.size(0)) - 1)
+        slots = store.cell_to_slot.detach().cpu()[t_orig]
+        has_slot = slots >= 0
+        safe_slots = slots.clamp_min(0)
+        mc = torch.where(
+            has_slot,
+            store.slot_msg_count.detach().cpu()[safe_slots].to(dtype=torch.float32),
+            torch.zeros_like(safe_slots, dtype=torch.float32),
+        )
+        return mc, mc > 0.0
+    if x_text is not None:
+        xt_p = x_text.unsqueeze(1) if x_text.ndim == 3 else x_text
+        mc = xt_p[:, :, -1, -1].detach().to(device="cpu", dtype=torch.float32)
+        return mc, mc > 0.0
+    return None
+
+
 @torch.no_grad()
 def predict_forecaster_split(
     forecaster: Stage1Forecaster, loader: DataLoader[Any], device: torch.device,
     *, text_bag_store: IndexedTextBagStore | None = None, amp_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Predict ``[T, N, H, Q]`` quantiles and ``[T, N, H]`` ``sigma_h`` on an eval split."""
+    """Predict ``[T, N, H, Q]`` quantiles, ``[T, N, H]`` ``sigma_h``, 2D ``target_valid_mask``, and optional ``h_repr``/news metadata."""
     forecaster.eval()
     use_bf16 = resolve_amp_bf16(device, amp_bf16)
     store = text_bag_store if text_bag_store is not None else resolve_loader_text_store(loader)
-    preds_l, sig_h_l, sig_p_l, tgt_l, val_l, msg_l = [], [], [], [], [], []
+    preds_l, sig_h_l, sig_p_l, tgt_l, val_l, tval_l, didx_l, hr_l, msg_l, mc_l, dhn_l = (
+        [], [], [], [], [], [], [], [], [], [], [],
+    )
     has_msg = True
+    has_mc = True
+    has_hr = True
     for batch in loader:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
             out, y_t, v_m, sc_s, x_text = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
-        v_p = v_m.unsqueeze(1) if v_m.ndim == 1 else v_m
+        is_panel = v_m.ndim == 2
+        v_p = v_m.unsqueeze(1) if not is_panel else v_m
+        y_p = y_t.unsqueeze(1) if y_t.ndim == 2 else y_t
+        tv_p = _extract_target_valid_mask_cpu(batch, v_p, y_p)
         preds_l.append((out.q_hat.unsqueeze(1) if out.q_hat.ndim == 3 else out.q_hat).detach().float().cpu())
         sig_h_l.append((out.sigma_h.unsqueeze(1) if out.sigma_h.ndim == 2 else out.sigma_h).detach().float().cpu())
         sig_p_l.append((sc_s.unsqueeze(1) if sc_s.ndim == 2 else sc_s).detach().float().cpu())
-        tgt_l.append((y_t.unsqueeze(1) if y_t.ndim == 2 else y_t).detach().float().cpu())
+        tgt_l.append(y_p.detach().float().cpu())
         val_l.append(v_p.detach().cpu())
+        tval_l.append(tv_p)
+        if "date_idx" in batch:
+            didx_l.append(batch["date_idx"].detach().to(device="cpu", dtype=torch.int64).reshape(-1))
+        if has_hr:
+            hr_cpu = _extract_h_repr_cpu(out, is_panel=is_panel)
+            if hr_cpu is not None:
+                hr_l.append(hr_cpu)
+            else:
+                has_hr = False
         if x_text is not None and has_msg:
             xt_p = x_text.unsqueeze(1) if x_text.ndim == 3 else x_text
             msg_l.append(_masked_cs_mean(xt_p[:, :, -1, -1], v_p))
         else:
             has_msg = False
+        if has_mc:
+            news_pair = _extract_origin_news_cpu(batch, store, x_text)
+            if news_pair is not None:
+                mc_l.append(news_pair[0])
+                dhn_l.append(news_pair[1])
+            else:
+                has_mc = False
     if not preds_l:
         raise ValueError("Evaluation DataLoader yielded zero batches")
     payload: dict[str, torch.Tensor] = {
         "preds": torch.cat(preds_l, dim=0), "sigma_h": torch.cat(sig_h_l, dim=0),
         "sigma_panel": torch.cat(sig_p_l, dim=0), "targets": torch.cat(tgt_l, dim=0),
-        "valid_mask": torch.cat(val_l, dim=0),
+        "valid_mask": torch.cat(val_l, dim=0), "target_valid_mask": torch.cat(tval_l, dim=0),
     }
+    if didx_l:
+        payload["date_idx"] = torch.cat(didx_l, dim=0)
+    if has_hr and hr_l:
+        payload["h_repr"] = torch.cat(hr_l, dim=0)
     if has_msg and msg_l:
         payload["msg_vol"] = torch.cat(msg_l, dim=0)
+    if has_mc and mc_l:
+        payload["msg_count"] = torch.cat(mc_l, dim=0)
+        payload["day_has_news"] = torch.cat(dhn_l, dim=0)
     return payload
 
 
@@ -135,13 +225,19 @@ def _score_split_tensors(
     tensors: Mapping[str, torch.Tensor], criterion: nn.Module, device: torch.device,
     *, quantiles: Sequence[float], alpha: float,
 ) -> dict[str, float]:
+    vm = tensors["valid_mask"]
+    tvm = tensors.get("target_valid_mask")
+    eval_mask = tvm if (tvm is not None and tvm.shape == tensors["targets"].shape) else vm
+    crit_mask = eval_mask if isinstance(criterion, ScaleNormalizedCRPSWinklerLoss) else vm
     loss_val, loss_metrics = criterion(
         tensors["preds"].to(device), tensors["targets"].to(device),
-        valid_mask=tensors["valid_mask"].to(device), scale_sigma=tensors["sigma_panel"].to(device),
+        valid_mask=crit_mask.to(device), scale_sigma=tensors["sigma_panel"].to(device),
     )
-    crps_fn = ScaleNormalizedTrapezoidalCRPSLoss(quantiles=quantiles, lambda_cross=0.0, tail_weight=0.0, sigma_floor=1e-4, use_huber=False)
-    crps_val, _ = crps_fn(tensors["preds"], tensors["targets"], valid_mask=tensors["valid_mask"], scale_sigma=tensors["sigma_panel"])
-    scores = evaluate_stage1_scores(tensors["preds"].numpy(), tensors["targets"].numpy(), quantiles=quantiles, alpha=alpha, valid_mask=tensors["valid_mask"].numpy())
+    crps_fn = ScaleNormalizedCRPSWinklerLoss(
+        quantiles=quantiles, lambda_winkler=0.0, lambda_sym_tail=0.0, lambda_cross=0.0, sigma_floor=1e-4, use_huber=False,
+    )
+    crps_val, _ = crps_fn(tensors["preds"], tensors["targets"], valid_mask=eval_mask, scale_sigma=tensors["sigma_panel"])
+    scores = evaluate_stage1_scores(tensors["preds"].numpy(), tensors["targets"].numpy(), quantiles=quantiles, alpha=alpha, valid_mask=eval_mask.numpy())
     exact_loss = float(loss_val.detach().cpu().item())
     return {"loss": exact_loss, "loss_total": exact_loss, "crps_norm": float(crps_val.detach().item()), **{str(k): float(v) for k, v in loss_metrics.items()}, **scores}
 
@@ -166,8 +262,14 @@ def _calibrate_test_split(
     sc_gamma = bool(cal_cfg.get("scale_gamma_by_horizon", True))
     sc_mode = cast(ScoreScaleMode, str(cal_cfg.get("score_scale_mode", "sigma")).strip().lower())
     tail = cast(TailShiftMode, str(cal_cfg.get("tail_mode", "endpoint_only")).strip().lower())
-    vp, vt, vv = val2_t["preds"].numpy(), val2_t["targets"].numpy(), val2_t["valid_mask"].numpy()
-    tp, tt, tv = test_t["preds"].numpy(), test_t["targets"].numpy(), test_t["valid_mask"].numpy()
+    vp, vt_raw, vv = val2_t["preds"].numpy(), val2_t["targets"].numpy(), val2_t["valid_mask"].numpy()
+    tp, tt_raw, tv = test_t["preds"].numpy(), test_t["targets"].numpy(), test_t["valid_mask"].numpy()
+    vp_tvm = val2_t.get("target_valid_mask")
+    tp_tvm = test_t.get("target_valid_mask")
+    vt_mask = vp_tvm.numpy() if (vp_tvm is not None and vp_tvm.shape == val2_t["targets"].shape) else (vv[..., None] & np.isfinite(vt_raw))
+    tt_mask = tp_tvm.numpy() if (tp_tvm is not None and tp_tvm.shape == test_t["targets"].shape) else (tv[..., None] & np.isfinite(tt_raw))
+    vt = np.where(vt_mask, vt_raw, np.nan)
+    tt = np.where(tt_mask, tt_raw, np.nan)
     v_sig, t_sig = val2_t.get("sigma_panel", val2_t["sigma_h"]), test_t.get("sigma_panel", test_t["sigma_h"])
 
     if mode == "raw":
@@ -187,7 +289,7 @@ def _calibrate_test_split(
             scale_test=t_sig.numpy() if eff == "sigma" else None, tail_mode=tail,
         )
     assert cal_res.quantiles_cal is not None
-    cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, tt, quantiles=quantiles, alpha=alpha, valid_mask=tv)
+    cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, tt, quantiles=quantiles, alpha=alpha, valid_mask=tt_mask)
     return cal_res, {**{f"cal_{k}": float(v) for k, v in cal_scores.items()}, **{f"aci_{k}": float(v) for k, v in cal_res.summary.items()}}
 
 
