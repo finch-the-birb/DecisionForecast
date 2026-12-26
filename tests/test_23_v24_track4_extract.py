@@ -133,10 +133,14 @@ def test_load_daily_net_returns_npz_and_json_fallbacks(tmp_path: Path) -> None:
             "Port-3+LoRA@10bps": r_p3 * 1.1,
             "dates": np.arange(20),
             "tickers": np.array(["AAPL", "MSFT"]),
+            "rf_daily": np.full(20, 0.0001),
+            "strategy_keys": np.array(["Port-3__5bps", "equal_weight_1_n__5bps"]),
+            "n_days": np.array(20),
         },
     )
     loaded = t4.load_daily_net_returns(report_path, report=None)
-    assert "dates" not in loaded and "tickers" not in loaded
+    for ignored in ("dates", "tickers", "rf_daily", "strategy_keys", "n_days"):
+        assert ignored not in loaded
     np.testing.assert_allclose(loaded["Port-3"]["5bps"], r_p3)
     np.testing.assert_allclose(loaded["equal_weight_1_n"]["5bps"], r_ew)
     np.testing.assert_allclose(loaded["Port-3+LoRA"]["10bps"], r_p3 * 1.1)
