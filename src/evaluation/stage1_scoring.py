@@ -47,8 +47,16 @@ def _find_quantile_index(taus: np.ndarray, level: float, tol: float = 1e-6) -> i
     return idx
 
 
-def trapezoidal_es(q_preds: np.ndarray, quantiles: Sequence[float] = STAGE1_QUANTILES, *, beta: float = 0.05) -> np.ndarray:
-    """Composite trapezoidal Expected Shortfall magnitude ``ES_beta`` over ``tau_j <= beta``."""
+def trapezoidal_es(
+    q_preds: np.ndarray, quantiles: Sequence[float] = STAGE1_QUANTILES, *,
+    beta: float = 0.05, pareto_tail: bool = False,
+) -> np.ndarray:
+    """Composite trapezoidal Expected Shortfall magnitude ``ES_beta`` over ``tau_j <= beta``.
+
+    When ``pareto_tail=True``, replaces the flat rectangle on ``(0, tau_1]`` with a
+    closed-form Pareto power-law left-tail integral fitted from the lowest two tail nodes
+    (tail index ``xi`` clipped to ``[0.0, 0.50]`` to guarantee finite variance).
+    """
     if not (0.0 < beta < 1.0):
         raise ValueError(f"beta must lie in (0, 1), got {beta}")
     taus = _validate_quantiles(quantiles)
@@ -59,7 +67,16 @@ def trapezoidal_es(q_preds: np.ndarray, quantiles: Sequence[float] = STAGE1_QUAN
     if tail_idx.size == 0:
         raise ValueError(f"No quantile nodes <= beta={beta} in {taus.tolist()}")
     t_tail, q_tail = taus[tail_idx], q_arr[..., tail_idx]
-    integral = t_tail[0] * q_tail[..., 0]
+    if pareto_tail and t_tail.size >= 2 and t_tail[1] > t_tail[0]:
+        loss_1 = -q_tail[..., 0]
+        loss_2 = -q_tail[..., 1]
+        valid_p = (loss_1 > loss_2) & (loss_2 > 0.0)
+        log_dt = float(np.log(t_tail[1] / t_tail[0]))
+        ratio = np.where(valid_p, loss_1 / np.where(valid_p, loss_2, 1.0), 1.0)
+        xi = np.where(valid_p, np.clip(np.log(np.maximum(ratio, 1.0)) / log_dt, 0.0, 0.50), 0.0)
+        integral = (t_tail[0] * q_tail[..., 0]) / (1.0 - xi)
+    else:
+        integral = t_tail[0] * q_tail[..., 0]
     if t_tail.size > 1:
         integral = integral + np.sum(0.5 * np.diff(t_tail) * (q_tail[..., :-1] + q_tail[..., 1:]), axis=-1)
     return np.asarray(-(1.0 / float(beta)) * integral, dtype=np.float64)
@@ -117,11 +134,31 @@ def patton_fz0_loss(target: np.ndarray, var_q: np.ndarray, neg_es: np.ndarray, *
     """Patton et al. (2019) Eq. (6) zero-homogeneous joint (VaR, ES) loss ``L_FZ0``."""
     if not (0.0 < beta < 1.0) or eps <= 0.0:
         raise ValueError(f"Invalid beta={beta} or eps={eps}")
-    y_arr, v_arr = np.asarray(target, dtype=np.float64), np.asarray(var_q, dtype=np.float64)
-    e_arr = np.minimum(np.asarray(neg_es, dtype=np.float64), -float(eps))
+    y_arr = np.asarray(target, dtype=np.float64)
+    v_safe = np.minimum(np.asarray(var_q, dtype=np.float64), -float(eps))
+    e_safe = np.minimum(np.asarray(neg_es, dtype=np.float64), v_safe)
+    np.broadcast_shapes(y_arr.shape, v_safe.shape, e_safe.shape)
+    hit = (y_arr <= v_safe).astype(np.float64)
+    return np.asarray(-(1.0 / (float(beta) * e_safe)) * hit * (v_safe - y_arr) + (v_safe / e_safe) + np.log(-e_safe) - 1.0, dtype=np.float64)
+
+
+def patton_fzg_loss(target: np.ndarray, var_q: np.ndarray, neg_es: np.ndarray, *, beta: float = 0.05) -> np.ndarray:
+    """Dimitriadis & Bayer (2019) strictly consistent real-line joint (VaR, ES) loss with logistic ``G_2(z) = exp(z) / (1 + exp(z))``.
+
+    Valid on all ``(var_q, neg_es)`` in ``R^2`` without requiring a negative-cone restriction.
+    """
+    if not (0.0 < beta < 1.0):
+        raise ValueError(f"Invalid beta={beta}")
+    y_arr = np.asarray(target, dtype=np.float64)
+    v_arr = np.asarray(var_q, dtype=np.float64)
+    e_arr = np.asarray(neg_es, dtype=np.float64)
     np.broadcast_shapes(y_arr.shape, v_arr.shape, e_arr.shape)
     hit = (y_arr <= v_arr).astype(np.float64)
-    return np.asarray(-(1.0 / (float(beta) * e_arr)) * hit * (v_arr - y_arr) + (v_arr / e_arr) + np.log(-e_arr) - 1.0, dtype=np.float64)
+    # G_2(z) = sigmoid(z) = exp(z) / (1 + exp(z)), antiderivative calG_2(z) = log(1 + exp(z))
+    g2 = np.where(e_arr >= 0.0, 1.0 / (1.0 + np.exp(-np.minimum(e_arr, 700.0))), np.exp(np.maximum(e_arr, -700.0)) / (1.0 + np.exp(np.maximum(e_arr, -700.0))))
+    cal_g2 = np.logaddexp(0.0, e_arr)
+    b = float(beta)
+    return np.asarray((g2 / b) * (hit * (v_arr - y_arr) + b * (e_arr - v_arr)) - cal_g2, dtype=np.float64)
 
 
 def evaluate_stage1_scores(
