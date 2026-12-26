@@ -118,15 +118,40 @@ def _compute_summary(
     return summary
 
 
-def _guard_negative_eta_left(eta_l: float, q_low_raw: float, es_raw: float | None) -> float:
+def _left_tail_es_shift_coef(
+    tail_mode: TailShiftMode, taus: tuple[float, ...] | None = None, idx_low: int | None = None,
+) -> float:
+    """Linear coefficient ``c`` such that ``ES_cal ≈ ES_raw + c * eta_left`` for negative ``eta_left``."""
+    if tail_mode in ("flat", "proportional"):
+        return 1.0
+    if taus is None or idx_low is None:
+        return 0.5 if tail_mode == "left_tail_smooth" else 0.15
+    tau_arr = np.asarray(taus[: idx_low + 1], dtype=np.float64)
+    beta = max(float(taus[idx_low]), 1e-8)
+    if tail_mode == "left_tail_smooth":
+        w_left = tau_arr / beta
+    else:  # endpoint_only
+        w_left = np.zeros_like(tau_arr)
+        w_left[-1] = 1.0
+    num = float(tau_arr[0] * w_left[0])
+    if tau_arr.size > 1:
+        num += float(np.sum(0.5 * (w_left[:-1] + w_left[1:]) * np.diff(tau_arr)))
+    return max(float(num / beta), 1e-8)
+
+
+def _guard_negative_eta_left(
+    eta_l: float, q_low_raw: float, es_raw: float | None, *,
+    tail_mode: TailShiftMode = "flat", es_shift_coef: float | None = None,
+) -> float:
     if not np.isfinite(eta_l) or not np.isfinite(q_low_raw):
         return eta_l
     lower_ceil = -1e-4
     min_eta, needs_guard = q_low_raw - lower_ceil, (q_low_raw - eta_l) > lower_ceil
     if es_raw is not None and np.isfinite(es_raw):
+        c = _left_tail_es_shift_coef(tail_mode) if es_shift_coef is None else max(float(es_shift_coef), 1e-8)
         es_floor = min(es_raw, max(1e-4, 0.05 * es_raw)) if es_raw > 0.0 else 1e-4
-        min_eta = max(min_eta, es_floor - es_raw)
-        if (es_raw + eta_l) < es_floor:
+        if (es_raw + c * eta_l) < es_floor:
+            min_eta = max(min_eta, (es_floor - es_raw) / c)
             needs_guard = True
     return max(eta_l, min_eta) if needs_guard else eta_l
 
@@ -215,13 +240,34 @@ def _resolve_panel_scales(
     )
 
 
+def _resolve_end_idx_all(
+    cal_end_idx: np.ndarray | None, test_end_idx: np.ndarray | None, *, t_cal: int, t_test: int,
+) -> np.ndarray | None:
+    if cal_end_idx is None and test_end_idx is None:
+        return None
+    if cal_end_idx is None or test_end_idx is None:
+        raise ValueError("cal_end_idx and test_end_idx must both be provided or both be None")
+    c_arr, t_arr = np.asarray(cal_end_idx), np.asarray(test_end_idx)
+    if c_arr.shape != (t_cal,) or t_arr.shape != (t_test,):
+        raise ValueError(f"Expected cal_end_idx ({t_cal},) and test_end_idx ({t_test},), got {c_arr.shape} and {t_arr.shape}")
+    if not (np.issubdtype(c_arr.dtype, np.integer) and np.issubdtype(t_arr.dtype, np.integer)):
+        raise ValueError("cal_end_idx and test_end_idx must be integer arrays")
+    all_idx = np.concatenate((c_arr.astype(np.int64), t_arr.astype(np.int64)), axis=0)
+    if all_idx.size > 1 and np.any(np.diff(all_idx) < 0):
+        raise ValueError("Concatenated (cal_end_idx, test_end_idx) must be monotonically non-decreasing")
+    return all_idx
+
+
 def _guard_and_bound_point(
-    ql_r: float, qh_r: float, eta_l: float, eta_r: float, es_g: float | None,
+    ql_r: float, qh_r: float, eta_l: float, eta_r: float, es_g: float | None, *,
+    tail_mode: TailShiftMode = "flat", es_shift_coef: float | None = None,
 ) -> tuple[float, float, float, bool, bool]:
     rl0, ru0 = ql_r - eta_l, qh_r + eta_r
     is_inv = bool(np.isfinite(rl0) and np.isfinite(ru0) and rl0 > ru0)
-    is_neg_es = bool(es_g is not None and np.isfinite(es_g) and np.isfinite(eta_l) and (es_g + eta_l <= 0.0))
-    eta_l = _guard_negative_eta_left(eta_l, ql_r, es_g)
+    c_eff = _left_tail_es_shift_coef(tail_mode) if es_shift_coef is None else max(float(es_shift_coef), 1e-8)
+    es_delta = (c_eff * eta_l) if (np.isfinite(eta_l) and eta_l < 0.0) else eta_l
+    is_neg_es = bool(es_g is not None and np.isfinite(es_g) and np.isfinite(eta_l) and (es_g + es_delta <= 0.0))
+    eta_l = _guard_negative_eta_left(eta_l, ql_r, es_g, tail_mode=tail_mode, es_shift_coef=c_eff)
     rl, ru = ql_r - eta_l, qh_r + eta_r
     if np.isfinite(rl) and np.isfinite(ru) and rl > ru:
         mid = 0.5 * (rl + ru)
@@ -236,12 +282,15 @@ def _calibrate_panel_horizon_core(
     es_raw_test: np.ndarray | None, scale_gamma_by_horizon: bool,
     s_cal: np.ndarray | None, s_test: np.ndarray | None,
     pool_shrink_lambda: float = 0.0, non_overlapping_blocks: bool = False,
+    tail_mode: TailShiftMode = "flat", es_shift_coef: float | None = None,
+    cal_end_idx: np.ndarray | None = None, test_end_idx: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
     alpha_min, alpha_max = float(alpha_bounds[0]), float(alpha_bounds[1])
     if horizon < 1 or not (0.0 < alpha < 1.0) or gamma < 0.0 or window_size < 1 or not (0.0 < alpha_min <= alpha_max < 1.0):
         raise ValueError("Invalid calibration hyperparameters")
     t_cal, n_tickers = ql_cal.shape
     t_test, t_total = ql_test.shape[0], t_cal + ql_test.shape[0]
+    end_idx_all = _resolve_end_idx_all(cal_end_idx, test_end_idx, t_cal=t_cal, t_test=t_test)
     ql_all, qh_all = np.concatenate((ql_cal, ql_test), axis=0), np.concatenate((qh_cal, qh_test), axis=0)
     y_all, v_all = np.concatenate((y_cal, y_test), axis=0), np.concatenate((v_cal, v_test), axis=0)
     s_all = np.concatenate((s_cal, s_test), axis=0) if (s_cal is not None and s_test is not None) else None
@@ -256,27 +305,37 @@ def _calibrate_panel_horizon_core(
 
     gamma_eff = float(gamma) / float(horizon) if scale_gamma_by_horizon else float(gamma)
     target_tail, lam = 0.5 * float(alpha), float(pool_shrink_lambda)
+    c_es = _left_tail_es_shift_coef(tail_mode) if es_shift_coef is None else max(float(es_shift_coef), 1e-8)
     p_alpha = float(np.clip(target_tail, alpha_min, alpha_max))
     a_left, a_right = np.full(n_tickers, p_alpha, dtype=np.float64), np.full(n_tickers, p_alpha, dtype=np.float64)
     raw_el, raw_er, has_buf = np.zeros(n_tickers, dtype=np.float64), np.zeros(n_tickers, dtype=np.float64), np.zeros(n_tickers, dtype=bool)
+    prev_matured_end = -1
 
     for g in range(0 if gamma_eff > 0.0 else t_cal, t_total):
-        lag = g - horizon
-        if gamma_eff > 0.0 and lag >= 0:
-            for k in range(n_tickers):
-                if valid_score[lag, k]:
-                    ll, ul, yl = lower_all[lag, k], upper_all[lag, k], y_all[lag, k]
-                    if np.isfinite(ll) and np.isfinite(ul) and np.isfinite(yl):
-                        a_left[k] = float(np.clip(a_left[k] + gamma_eff * (target_tail - (1.0 if yl < ll else 0.0)), alpha_min, alpha_max))
-                        a_right[k] = float(np.clip(a_right[k] + gamma_eff * (target_tail - (1.0 if yl > ul else 0.0)), alpha_min, alpha_max))
+        if end_idx_all is None:
+            matured_end = g - horizon
+        else:
+            # Target at origin_end_idx uses prices up to origin_end_idx + horizon - 1;
+            # at forecast origin current_end_idx, prices are observed up to current_end_idx - 1.
+            # Thus maturity holds iff origin_end_idx + horizon <= current_end_idx.
+            matured_end = min(g - 1, int(np.searchsorted(end_idx_all, int(end_idx_all[g]) - horizon, side="right")) - 1)
+        if gamma_eff > 0.0 and matured_end >= 0:
+            for j in range(prev_matured_end + 1, matured_end + 1):
+                for k in range(n_tickers):
+                    if valid_score[j, k]:
+                        ll, ul, yl = lower_all[j, k], upper_all[j, k], y_all[j, k]
+                        if np.isfinite(ll) and np.isfinite(ul) and np.isfinite(yl):
+                            a_left[k] = float(np.clip(a_left[k] + gamma_eff * (target_tail - (1.0 if yl < ll else 0.0)), alpha_min, alpha_max))
+                            a_right[k] = float(np.clip(a_right[k] + gamma_eff * (target_tail - (1.0 if yl > ul else 0.0)), alpha_min, alpha_max))
+            prev_matured_end = max(prev_matured_end, matured_end)
         pool_l: list[np.ndarray] = []
         pool_r: list[np.ndarray] = []
-        if lag >= 0:
-            ws = max(0, lag - window_size + 1)
+        if matured_end >= 0:
+            ws = max(0, matured_end - window_size + 1)
             for k in range(n_tickers):
-                wm = valid_score[ws : lag + 1, k]
+                wm = valid_score[ws : matured_end + 1, k]
                 if np.any(wm):
-                    bl, br = e_left_all[ws : lag + 1, k][wm], e_right_all[ws : lag + 1, k][wm]
+                    bl, br = e_left_all[ws : matured_end + 1, k][wm], e_right_all[ws : matured_end + 1, k][wm]
                     if non_overlapping_blocks and bl.size >= 2:
                         bl, br = bl[::-horizon][::-1], br[::-horizon][::-1]
                     raw_el[k], raw_er[k], has_buf[k] = finite_sample_conformal_quantile(bl, float(a_left[k])), finite_sample_conformal_quantile(br, float(a_right[k])), True
@@ -287,8 +346,13 @@ def _calibrate_panel_horizon_core(
                     raw_el[k] = raw_er[k] = 0.0
                     has_buf[k] = False
             if lam > 0.0 and pool_l:
-                raw_el[:] = (1.0 - lam) * raw_el + lam * finite_sample_conformal_quantile(np.concatenate(pool_l), p_alpha)
-                raw_er[:] = (1.0 - lam) * raw_er + lam * finite_sample_conformal_quantile(np.concatenate(pool_r), p_alpha)
+                sorted_pl = np.sort(np.concatenate(pool_l))
+                sorted_pr = np.sort(np.concatenate(pool_r))
+                ml, mr = int(sorted_pl.size), int(sorted_pr.size)
+                il = np.clip(np.ceil((1.0 - a_left) * (ml + 1)).astype(np.int64) - 1, 0, ml - 1)
+                ir = np.clip(np.ceil((1.0 - a_right) * (mr + 1)).astype(np.int64) - 1, 0, mr - 1)
+                raw_el[:] = (1.0 - lam) * raw_el + lam * sorted_pl[il]
+                raw_er[:] = (1.0 - lam) * raw_er + lam * sorted_pr[ir]
         else:
             raw_el.fill(0.0)
             raw_er.fill(0.0)
@@ -302,14 +366,15 @@ def _calibrate_panel_horizon_core(
                 ti = g - t_cal
                 es_g = float(es_raw_test[ti, k]) if es_raw_test is not None else None
                 lower_all[g, k], upper_all[g, k], eta_l, pre_inv_test[ti, k], pre_neg_es_test[ti, k] = _guard_and_bound_point(
-                    float(ql_all[g, k]), float(qh_all[g, k]), eta_l, eta_r, es_g
+                    float(ql_all[g, k]), float(qh_all[g, k]), eta_l, eta_r, es_g, tail_mode=tail_mode, es_shift_coef=c_es,
                 )
                 elt[ti, k], ert[ti, k], alt[ti, k], art[ti, k] = eta_l, eta_r, a_left[k], a_right[k]
             else:
                 rl, ru = ql_all[g, k] - eta_l, qh_all[g, k] + eta_r
                 lower_all[g, k], upper_all[g, k] = (0.5 * (rl + ru), 0.5 * (rl + ru)) if (np.isfinite(rl) and np.isfinite(ru) and rl > ru) else (rl, ru)
 
-    return lower_all[t_cal:], upper_all[t_cal:], elt, ert, alt, art, (es_raw_test + elt if es_raw_test is not None else None), pre_inv_test, pre_neg_es_test, gamma_eff
+    es_cal_out = (es_raw_test + np.where(elt < 0.0, c_es * elt, elt)) if es_raw_test is not None else None
+    return lower_all[t_cal:], upper_all[t_cal:], elt, ert, alt, art, es_cal_out, pre_inv_test, pre_neg_es_test, gamma_eff
 
 
 def _calibrate_series_core(
@@ -320,8 +385,10 @@ def _calibrate_series_core(
     valid_cal: np.ndarray | None = None, valid_test: np.ndarray | None = None,
     scale_gamma_by_horizon: bool = True, score_scale_mode: ScoreScaleMode = "none",
     scale_cal: np.ndarray | None = None, scale_test: np.ndarray | None = None, scale_floor: float = 1e-4,
+    tail_mode: TailShiftMode = "flat",
+    cal_end_idx: np.ndarray | None = None, test_end_idx: np.ndarray | None = None,
 ) -> tuple[AsymmetricCQRACIResult, np.ndarray, np.ndarray]:
-    _validate_modes(score_scale_mode, scale_floor)
+    _validate_modes(score_scale_mode, scale_floor, tail_mode)
     ql_cal, qh_cal, y_cal_arr = np.asarray(q_low_cal, dtype=np.float64), np.asarray(q_high_cal, dtype=np.float64), np.asarray(y_cal, dtype=np.float64)
     ql_test, qh_test, y_test_arr = np.asarray(q_low_test, dtype=np.float64), np.asarray(q_high_test, dtype=np.float64), np.asarray(y_test, dtype=np.float64)
     if not (ql_cal.ndim == qh_cal.ndim == y_cal_arr.ndim == ql_test.ndim == qh_test.ndim == y_test_arr.ndim == 1):
@@ -349,6 +416,7 @@ def _calibrate_series_core(
         horizon=horizon, alpha=alpha, gamma=gamma, window_size=window_size, alpha_bounds=alpha_bounds,
         es_raw_test=es_raw_arr[:, None] if es_raw_arr is not None else None,
         scale_gamma_by_horizon=scale_gamma_by_horizon, s_cal=sc_2d, s_test=st_2d,
+        tail_mode=tail_mode, cal_end_idx=cal_end_idx, test_end_idx=test_end_idx,
     )
     lt, ut, elt, ert, alt, art = lt2[:, 0], ut2[:, 0], el2[:, 0], er2[:, 0], al2[:, 0], ar2[:, 0]
     es_cal = esc2[:, 0] if esc2 is not None else None
@@ -379,6 +447,8 @@ def calibrate_series_asymmetric_cqr_aci(
     valid_cal: np.ndarray | None = None, valid_test: np.ndarray | None = None,
     scale_gamma_by_horizon: bool = True, score_scale_mode: ScoreScaleMode = "none",
     scale_cal: np.ndarray | None = None, scale_test: np.ndarray | None = None, scale_floor: float = 1e-4,
+    tail_mode: TailShiftMode = "flat",
+    cal_end_idx: np.ndarray | None = None, test_end_idx: np.ndarray | None = None,
 ) -> AsymmetricCQRACIResult:
     """Calibrate one univariate 1D quantile forecast series with h-lagged asymmetric CQR+ACI."""
     return _calibrate_series_core(
@@ -387,6 +457,7 @@ def calibrate_series_asymmetric_cqr_aci(
         es_raw_test=es_raw_test, valid_cal=valid_cal, valid_test=valid_test,
         scale_gamma_by_horizon=scale_gamma_by_horizon, score_scale_mode=score_scale_mode,
         scale_cal=scale_cal, scale_test=scale_test, scale_floor=scale_floor,
+        tail_mode=tail_mode, cal_end_idx=cal_end_idx, test_end_idx=test_end_idx,
     )[0]
 
 
@@ -404,17 +475,52 @@ def _validate_panel_inputs(
     return q, y, v
 
 
+def _compress_interior_toward_median(
+    quantiles_cal: np.ndarray, q_raw: np.ndarray, taus: tuple[float, ...],
+    idx_low: int, idx_high: int, lower_t: np.ndarray, upper_t: np.ndarray,
+    eta_left: np.ndarray, eta_right: np.ndarray,
+) -> None:
+    """Monotone affine compression of interior quantiles toward q_0.50 when narrowing (eta < 0)."""
+    tau_arr = np.asarray(taus, dtype=np.float64)
+    med_m = np.flatnonzero(np.isclose(tau_arr, 0.50, rtol=0.0, atol=1e-9))
+    med_idx = int(med_m[0]) if med_m.size > 0 else int(np.argmin(np.abs(tau_arr - 0.50)))
+    if not (idx_low < med_idx < idx_high):
+        return
+    q_med = q_raw[..., med_idx]
+    if med_idx > idx_low + 1:
+        span_l = q_med - q_raw[..., idx_low]
+        new_span_l = np.maximum(q_med - lower_t, 0.0)
+        frac_l = np.clip((q_med[..., None] - q_raw[..., idx_low + 1 : med_idx]) / np.maximum(span_l[..., None], 1e-12), 0.0, 1.0)
+        comp_l = q_med[..., None] - new_span_l[..., None] * frac_l
+        quantiles_cal[..., idx_low + 1 : med_idx] = np.where(
+            (eta_left < 0.0)[..., None],
+            np.where(span_l[..., None] > 1e-12, comp_l, q_med[..., None]),
+            quantiles_cal[..., idx_low + 1 : med_idx],
+        )
+    if idx_high > med_idx + 1:
+        span_r = q_raw[..., idx_high] - q_med
+        new_span_r = np.maximum(upper_t - q_med, 0.0)
+        frac_r = np.clip((q_raw[..., med_idx + 1 : idx_high] - q_med[..., None]) / np.maximum(span_r[..., None], 1e-12), 0.0, 1.0)
+        comp_r = q_med[..., None] + new_span_r[..., None] * frac_r
+        quantiles_cal[..., med_idx + 1 : idx_high] = np.where(
+            (eta_right < 0.0)[..., None],
+            np.where(span_r[..., None] > 1e-12, comp_r, q_med[..., None]),
+            quantiles_cal[..., med_idx + 1 : idx_high],
+        )
+
+
 def _apply_tail_calibration_shifts(
     q_raw: np.ndarray, taus: tuple[float, ...], idx_low: int, idx_high: int,
     eta_left: np.ndarray, eta_right: np.ndarray, *, alpha: float, tail_mode: TailShiftMode = "flat",
 ) -> np.ndarray:
     quantiles_cal = q_raw.copy()
+    lower_t, upper_t = q_raw[..., idx_low] - eta_left, q_raw[..., idx_high] + eta_right
     if tail_mode == "flat":
         tau_arr = np.asarray(taus, dtype=np.float64)
         quantiles_cal[..., tau_arr <= (alpha / 2.0 + 1e-9)] -= eta_left[..., None]
         quantiles_cal[..., tau_arr >= (1.0 - alpha / 2.0 - 1e-9)] += eta_right[..., None]
+        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
         return quantiles_cal
-    lower_t, upper_t = q_raw[..., idx_low] - eta_left, q_raw[..., idx_high] + eta_right
     quantiles_cal[..., idx_low], quantiles_cal[..., idx_high] = lower_t, upper_t
     if tail_mode in ("endpoint_only", "left_tail_smooth"):
         if tail_mode == "left_tail_smooth":
@@ -426,6 +532,7 @@ def _apply_tail_calibration_shifts(
             quantiles_cal[..., :idx_low] = np.minimum(quantiles_cal[..., :idx_low], lower_t[..., None])
         if idx_high + 1 < q_raw.shape[-1]:
             quantiles_cal[..., idx_high + 1 :] = np.maximum(q_raw[..., idx_high + 1 :], upper_t[..., None])
+        _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
         return quantiles_cal
     med_m = np.flatnonzero(np.isclose(np.asarray(taus, dtype=np.float64), 0.50, rtol=0.0, atol=1e-9))
     q_med = q_raw[..., int(med_m[0])] if med_m.size > 0 else 0.5 * (q_raw[..., idx_low] + q_raw[..., idx_high])
@@ -437,6 +544,7 @@ def _apply_tail_calibration_shifts(
         gap_r = np.maximum(q_raw[..., idx_high + 1 :] - q_raw[..., idx_high : idx_high + 1], 0.0)
         ratio_r = np.clip((upper_t - q_med) / np.maximum(q_raw[..., idx_high] - q_med, 1e-6), 0.25, 4.0)
         quantiles_cal[..., idx_high + 1 :] = upper_t[..., None] + ratio_r[..., None] * gap_r
+    _compress_interior_toward_median(quantiles_cal, q_raw, taus, idx_low, idx_high, lower_t, upper_t, eta_left, eta_right)
     return quantiles_cal
 
 
@@ -555,12 +663,14 @@ def calibrate_panel_static_split_cqr(
     lower_cal, upper_cal = np.empty((t_test, n_tickers, n_horizons), dtype=np.float64), np.empty((t_test, n_tickers, n_horizons), dtype=np.float64)
     pre_inv, pre_neg_es = np.zeros((t_test, n_tickers, n_horizons), dtype=bool), np.zeros((t_test, n_tickers, n_horizons), dtype=bool)
 
+    es_coef = _left_tail_es_shift_coef(tail_mode, taus, idx_low)
     for t in range(t_test):
         for k in range(n_tickers):
             for h_idx in range(n_horizons):
                 lower_cal[t, k, h_idx], upper_cal[t, k, h_idx], eta_left[t, k, h_idx], pre_inv[t, k, h_idx], pre_neg_es[t, k, h_idx] = _guard_and_bound_point(
                     float(q_test_arr[t, k, h_idx, idx_low]), float(q_test_arr[t, k, h_idx, idx_high]),
                     float(eta_left[t, k, h_idx]), float(eta_right[t, k, h_idx]), float(es_raw[t, k, h_idx]),
+                    tail_mode=tail_mode, es_shift_coef=es_coef,
                 )
 
     a_traj = np.full((t_test, n_tickers, n_horizons), alpha_tail, dtype=np.float64)
@@ -583,6 +693,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     scale_cal: np.ndarray | None = None, scale_test: np.ndarray | None = None,
     scale_floor: float = 1e-4, tail_mode: TailShiftMode = "flat",
     pool_shrink_lambda: float = 0.0, non_overlapping_blocks: bool = False,
+    cal_end_idx: np.ndarray | None = None, test_end_idx: np.ndarray | None = None,
 ) -> AsymmetricCQRACIResult:
     """Calibrate a panel ``[T, N, H, Q]`` with causal h-lagged Asymmetric CQR+ACI and optional panel shrinkage."""
     lam, taus = _validate_modes(score_scale_mode, scale_floor, tail_mode, pool_shrink_lambda), _validate_quantiles(quantiles)
@@ -593,6 +704,7 @@ def calibrate_panel_asymmetric_cqr_aci(
     t_test, n_tickers, n_horizons, n_q = q_test_arr.shape
     q_cal_arr, y_cal_arr, v_cal = _validate_panel_inputs(q_cal, y_cal, valid_cal, n_q=n_q, expected_nh=(n_tickers, n_horizons), valid_name="valid_cal")
     s_cal_3d, s_test_3d = _resolve_panel_scales(q_cal_arr, q_test_arr, idx_low, idx_high, score_scale_mode, scale_cal, scale_test, scale_floor)
+    es_coef = _left_tail_es_shift_coef(tail_mode, taus, idx_low)
 
     es_raw, shape_3d = _trapezoidal_left_tail_es(q_test_arr, taus, beta=alpha / 2.0), (t_test, n_tickers, n_horizons)
     lower_cal, upper_cal = np.empty(shape_3d, dtype=np.float64), np.empty(shape_3d, dtype=np.float64)
@@ -610,6 +722,8 @@ def calibrate_panel_asymmetric_cqr_aci(
             s_cal=s_cal_3d[:, :, h_idx] if s_cal_3d is not None else None,
             s_test=s_test_3d[:, :, h_idx] if s_test_3d is not None else None,
             pool_shrink_lambda=lam, non_overlapping_blocks=bool(non_overlapping_blocks),
+            tail_mode=tail_mode, es_shift_coef=es_coef,
+            cal_end_idx=cal_end_idx, test_end_idx=test_end_idx,
         )
         assert esc is not None
         lower_cal[:, :, h_idx], upper_cal[:, :, h_idx], eta_left[:, :, h_idx], eta_right[:, :, h_idx] = lt, ut, el, er
