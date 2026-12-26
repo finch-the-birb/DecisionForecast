@@ -114,6 +114,9 @@ def test_t3_empty_batch_zero_touch_and_ogm_ge_compat() -> None:
     # Empty text batch preserves zero-touch finite gradients
     x_text_empty = torch.zeros(bsz, seq_len, 17)
     out_empty = forecaster(x_endo, x_exo, x_text=x_text_empty, revin_mu=mu, revin_sigma=sig)
+    assert isinstance(out_empty.diagnostics.get("h_repr"), torch.Tensor)
+    assert out_empty.diagnostics["h_repr"].shape == (bsz, forecaster.backbone.d_repr)
+    assert not out_empty.diagnostics["h_repr"].requires_grad
     loss_empty = pinball_loss(out_empty.q_hat, y_target, quantiles=STAGE1_QUANTILES)
     loss_empty.backward()
     for name, p in forecaster.fusion.named_parameters():
@@ -284,6 +287,9 @@ def test_hydra_track06_configs_and_panel_fwd_bwd(
     )
     assert out.q_hat.shape == (bsz, k_assets, horizon, len(STAGE1_QUANTILES))
     assert out.sigma_h.shape == (bsz, k_assets, horizon)
+    assert isinstance(out.diagnostics.get("h_repr"), torch.Tensor)
+    assert out.diagnostics["h_repr"].shape == (bsz, k_assets, forecaster.backbone.d_repr)
+    assert not out.diagnostics["h_repr"].requires_grad
     assert torch.isfinite(out.q_hat).all() and torch.isfinite(out.sigma_h).all()
     loss = pinball_loss(out.q_hat[valid_mask], y_target[valid_mask], quantiles=STAGE1_QUANTILES)
     loss.backward()

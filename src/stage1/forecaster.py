@@ -228,6 +228,7 @@ class Stage1Forecaster(nn.Module):
             q_hat = chernozhukov_sort_eval_only(q_hat)
 
         diagnostics: dict[str, Any] = dict(fusion_state.diagnostics)
+        diagnostics["h_repr"] = h_repr.detach()
         if self.text_aggregator is not None:
             get_txt_diag = getattr(self.text_aggregator, "get_text_diagnostics", None)
             if callable(get_txt_diag):
@@ -327,6 +328,8 @@ class Stage1Forecaster(nn.Module):
                 gjr_cum_sigma=kw_flat["gjr_cum_sigma"], resolved_valid=resolved_valid, apply_eval_sort=eval_sort,
             )
         panel_diag: dict[str, Any] = dict(out_flat.diagnostics)
+        if isinstance(panel_diag.get("h_repr"), torch.Tensor):
+            panel_diag["h_repr"] = panel_diag["h_repr"].reshape(b_dates, k_assets, -1)
         bp = panel_diag.get("branch_preds")
         if isinstance(bp, dict):
             panel_diag["branch_preds"] = {
