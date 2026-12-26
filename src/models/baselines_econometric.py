@@ -16,7 +16,35 @@ from typing import Self
 import numpy as np
 from scipy import optimize, stats  # type: ignore[import-untyped]
 
+from src.features.orthogonal_basis import (
+    EXO_IDX_DOWNSIDE_SEMIVAR_20D,
+    EXO_IDX_NEG_RET_EWMA_VOL,
+    EXO_IDX_VIX_LOG_DELTA,
+    EXO_IDX_VIX_LOG_LEVEL,
+    EXO_IDX_VIX_SMA20_RATIO,
+)
 from src.models.quantile_losses import STAGE1_QUANTILES, _validate_quantiles
+
+ASYM_HAR_V2_FEATURE_DIM: int = 12
+
+
+def _check_gjr_skewt_params(
+    omega: float, alpha: float, gamma: float, beta: float, eta: float, lam: float,
+) -> tuple[bool, bool]:
+    """Validate GJR-GARCH Skew-t parameters; return ``(is_valid, persistence_clipped)``."""
+    persistence = alpha + 0.5 * gamma + beta
+    pers_bad = not (0.0 <= persistence < 0.999)
+    valid = (
+        bool(np.isfinite((omega, alpha, gamma, beta, eta, lam)).all())
+        and omega >= -1e-8
+        and alpha >= -1e-6
+        and beta >= -1e-6
+        and (alpha + min(gamma, 0.0)) >= -1e-5
+        and not pers_bad
+        and eta > 2.2
+        and abs(lam) < 0.95
+    )
+    return valid, pers_bad
 
 
 @dataclass
@@ -106,9 +134,10 @@ class QRRidgeBaseline:
             u = y_rep - (x_flat @ w + b[None, :])
             abs_u, asym = np.abs(u), np.abs(taus_row - (u < 0.0))
             huber = np.where(abs_u <= self.delta, 0.5 * (u * u) * inv_delta, abs_u - 0.5 * self.delta)
-            total_loss = float(np.sum(asym * huber) * inv_elems) + 0.5 * self.l2_alpha * float(np.sum(w * w))
+            eff_l2 = self.l2_alpha / float(n_outputs)
+            total_loss = float(np.sum(asym * huber) * inv_elems) + 0.5 * eff_l2 * float(np.sum(w * w))
             grad_preds = -(asym * np.clip(u * inv_delta, -1.0, 1.0)) * inv_elems
-            return total_loss, np.concatenate([(x_flat.T @ grad_preds + self.l2_alpha * w).ravel(), np.sum(grad_preds, axis=0)])
+            return total_loss, np.concatenate([(x_flat.T @ grad_preds + eff_l2 * w).ravel(), np.sum(grad_preds, axis=0)])
 
         init_params = np.zeros((n_features + 1) * n_outputs, dtype=np.float64)
         init_params[n_features * n_outputs :] = np.quantile(y_arr, self._taus, axis=0).T.ravel()
@@ -161,15 +190,10 @@ class GJRGARCHSkewTBaseline:
             omega = float(res.params["omega"]) / 10000.0
             alpha, gamma, beta = float(res.params["alpha[1]"]), float(res.params["gamma[1]"]), float(res.params["beta[1]"])
             eta, lam = float(res.params["eta"]), float(res.params["lambda"])
-            persistence = alpha + 0.5 * gamma + beta
-            if not (0.0 <= persistence < 0.999):
+            params_ok, pers_bad = _check_gjr_skewt_params(omega, alpha, gamma, beta, eta, lam)
+            if pers_bad:
                 self.telemetry.stationarity_clips += 1
-            if (
-                not np.isfinite((omega, alpha, gamma, beta, eta, lam)).all()
-                or omega < -1e-8 or alpha < -1e-6 or beta < -1e-6
-                or (alpha + min(gamma, 0.0)) < -1e-5 or not (0.0 <= persistence < 0.999)
-                or eta <= 2.1 or abs(lam) >= 0.99
-            ):
+            if not params_ok:
                 logger.warning("GJRGARCHSkewTBaseline parameter guard tripped; using empirical fallback.")
                 self.telemetry.fallback_sqrt_h_count += 1
                 return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
@@ -182,8 +206,14 @@ class GJRGARCHSkewTBaseline:
                 return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
             z_q = np.asarray(am.distribution.ppf(list(self.quantiles), [eta, lam]), dtype=np.float64)
-            mu_cum, sigma_cum = np.cumsum(mean_proj), np.sqrt(np.cumsum(np.maximum(raw_var_proj, 1e-12)))
-            sigma_cap = 10.0 * np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64)) * max(std_r, 1e-4)
+            std_ref = max(std_r, 1e-4)
+            var_cap = (10.0 * std_ref) ** 2
+            var_safe = np.clip(raw_var_proj, 1e-12, var_cap)
+            mu_cum, sigma_cum = np.cumsum(mean_proj), np.sqrt(np.cumsum(var_safe))
+            sigma_cap = 10.0 * np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64)) * std_ref
+            if not (np.isfinite(z_q).all() and float(np.max(np.abs(z_q))) <= 50.0):
+                self.telemetry.fallback_sqrt_h_count += 1
+                return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
             q_hat = mu_cum[:, None] + sigma_cum[:, None] * z_q[None, :]
             if not (np.isfinite(q_hat).all() and (sigma_cum > 0.0).all() and (sigma_cum <= sigma_cap).all()):
                 self.telemetry.fallback_sqrt_h_count += 1
@@ -198,16 +228,38 @@ class GJRGARCHSkewTBaseline:
             return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
 
 
-def _filter_garch_x_var(r: np.ndarray, x: np.ndarray, mu: float, om: float, al: float, ga: float, be: float, d1: float, d2: float, h0: float) -> np.ndarray:
-    n, h_cur = int(r.shape[0]), max(float(h0), 1e-12)
-    h = np.empty(n, dtype=np.float64)
-    h[0] = h_cur
-    for t in range(1, n):
-        rp = float(r[t - 1])
-        ep = rp - mu
-        h_cur = max(om + (al + ga * (1.0 if rp < 0.0 else 0.0)) * (ep * ep) + be * h_cur + d1 * float(x[t - 1, 0]) + d2 * float(x[t - 1, 1]), 1e-12)
-        h[t] = h_cur
-    return h
+def _filter_garch_x_var(
+    r: np.ndarray, x: np.ndarray, mu: float, om: float, al: float, ga: float, be: float, d1: float, d2: float, h0: float,
+    *, h_max: float | None = None,
+) -> np.ndarray:
+    """Fast vectorized-forcing, variance-clipped GJR-GARCH-X variance filter."""
+    n = int(r.shape[0])
+    v_floor = 1e-12
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    h0_clean = float(h0) if np.isfinite(h0) else v_floor
+    h_cap = float(h_max) if (h_max is not None and np.isfinite(h_max) and h_max > v_floor) else max(1e4 * max(h0_clean, 1e-4), 1e2)
+    h_cur = float(min(max(h0_clean, v_floor), h_cap))
+    if n == 1:
+        return np.array([h_cur], dtype=np.float64)
+    r_prev = r[:-1]
+    ep = r_prev - mu
+    arch_coeff = np.where(r_prev < 0.0, al + ga, al)
+    forcing = om + arch_coeff * (ep * ep) + d1 * x[:-1, 0] + d2 * x[:-1, 1]
+    np.nan_to_num(forcing, copy=False, nan=v_floor, posinf=h_cap, neginf=0.0)
+    be_f = float(be)
+    h_list = [h_cur]
+    append = h_list.append
+    for ut in forcing.tolist():
+        nxt = be_f * h_cur + ut
+        if nxt < v_floor:
+            h_cur = v_floor
+        elif nxt > h_cap:
+            h_cur = h_cap
+        else:
+            h_cur = nxt
+        append(h_cur)
+    return np.asarray(h_list, dtype=np.float64)
 
 
 class GJRGARCHXSkewTBaseline:
@@ -258,7 +310,9 @@ class GJRGARCHXSkewTBaseline:
         init = np.array([float(np.mean(r_s)), 0.05, 0.04, 0.08, 0.80, 0.03, 0.03], dtype=np.float64)
 
         def _qml(th: np.ndarray) -> float:
-            hs = _filter_garch_x_var(r_s, x_s, float(th[0]), float(th[1]), float(th[2]), float(th[3]), float(th[4]), float(th[5]), float(th[6]), 1.0)
+            hs = _filter_garch_x_var(r_s, x_s, float(th[0]), float(th[1]), float(th[2]), float(th[3]), float(th[4]), float(th[5]), float(th[6]), 1.0, h_max=1e4)
+            if not np.isfinite(hs).all():
+                return 1e6
             return 0.5 * float(np.mean(np.log(hs) + ((r_s - float(th[0])) ** 2) / hs)) + 100.0 * max(0.0, float(th[2]) + 0.5 * float(th[3]) + float(th[4]) - 0.995) ** 2
 
         try:
@@ -275,7 +329,7 @@ class GJRGARCHXSkewTBaseline:
                 self.telemetry.stationarity_clips += 1
             mu, omega = mu_s * s_r, max(om_s * v0, 1e-12)
             d1, d2 = max(td1 * (v0 / float(x_scale[0])), 0.0), max(td2 * (v0 / float(x_scale[1])), 0.0)
-            h_tr = _filter_garch_x_var(r, x, mu, omega, al, ga, be, d1, d2, v0)
+            h_tr = _filter_garch_x_var(r, x, mu, omega, al, ga, be, d1, d2, v0, h_max=max(1e4 * v0, 1.0))
             z_tr = np.clip((r - mu) / np.sqrt(np.maximum(h_tr, 1e-12)), -15.0, 15.0)
             z_tr = (z_tr - float(np.mean(z_tr))) / max(float(np.std(z_tr)), 1e-6)
             z_q = np.quantile(z_tr, self._taus)
@@ -306,13 +360,14 @@ class GJRGARCHXSkewTBaseline:
         if r.size == 0:
             return self._fallback_.copy()
         mu, omega, al, ga, be, d1, d2, v0, std_tr, c0, phi0, c1, phi1 = self._params_
-        h_hist = _filter_garch_x_var(r, x, mu, omega, al, ga, be, d1, d2, v0)
+        h_cap = max(1e4 * max(v0, 1e-8), 1.0)
+        h_hist = _filter_garch_x_var(r, x, mu, omega, al, ga, be, d1, d2, v0, h_max=h_cap)
         rl, hl, x0, x1 = float(r[-1]), float(h_hist[-1]), float(x[-1, 0]), float(x[-1, 1])
         pers, var_proj = min(al + 0.5 * ga + be, 0.995), np.empty(self.horizon, dtype=np.float64)
-        var_proj[0] = max(omega + (al + ga * (1.0 if rl < 0.0 else 0.0)) * ((rl - mu) ** 2) + be * hl + d1 * x0 + d2 * x1, 1e-12)
+        var_proj[0] = float(np.clip(omega + (al + ga * (1.0 if rl < 0.0 else 0.0)) * ((rl - mu) ** 2) + be * hl + d1 * x0 + d2 * x1, 1e-12, h_cap))
         for s in range(1, self.horizon):
             x0, x1 = max(c0 + phi0 * x0, 0.0), max(c1 + phi1 * x1, 0.0)
-            var_proj[s] = max(omega + pers * var_proj[s - 1] + d1 * x0 + d2 * x1, 1e-12)
+            var_proj[s] = float(np.clip(omega + pers * var_proj[s - 1] + d1 * x0 + d2 * x1, 1e-12, h_cap))
 
         steps, sig_cum = np.arange(1, self.horizon + 1, dtype=np.float64), np.sqrt(np.cumsum(var_proj))
         std_ref = max(std_tr, float(np.std(r)) if r.size > 1 else std_tr, 1e-4)
@@ -327,8 +382,168 @@ class GJRGARCHXSkewTBaseline:
         return self.fit(returns_1d, exo_var_2d).predict(returns_1d, exo_var_2d)
 
 
+def build_asym_har_v2_features(endo_panel: np.ndarray, exo_scaled: np.ndarray, indices: np.ndarray, lookback: int) -> np.ndarray:
+    """Build causal 12D HAR/PK/GK/VIX feature tensor ``[T_idx, N, 12]`` matching ``AsymHARScaleHead``."""
+    t_len, n_tickers = int(indices.shape[0]), int(endo_panel.shape[1])
+    d_endo, d_exo = int(endo_panel.shape[2]), int(exo_scaled.shape[2])
+    out = np.empty((t_len, n_tickers, ASYM_HAR_V2_FEATURE_DIM), dtype=np.float64)
+    w5, w22 = min(int(lookback), 5), min(int(lookback), 22)
+    for i, raw_end in enumerate(indices):
+        end_idx = int(raw_end)
+        we = np.nan_to_num(endo_panel[end_idx - lookback : end_idx], nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64)
+        xt = np.nan_to_num(exo_scaled[end_idx - 1], nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64)
+        ret = we[:, :, 0]
+        sigma_t = np.maximum(np.std(ret, axis=0, ddof=0), 1e-6)
+        r_mean = np.mean(ret, axis=0, keepdims=True)
+        r_norm = np.clip((ret - r_mean) / sigma_t[None, :], -10.0, 10.0)
+        ln_sigma = np.clip(np.log(sigma_t), -12.0, 2.0)
+        if lookback >= 4:
+            std_short = np.maximum(np.std(r_norm[-min(5, max(2, lookback // 4)) :], axis=0, ddof=0), 1e-6)
+            std_long = np.maximum(np.std(r_norm, axis=0, ddof=0), 1e-6)
+            log_vol_ratio = np.clip(np.log(std_short / std_long), -6.0, 6.0)
+        else:
+            log_vol_ratio = np.zeros(n_tickers, dtype=np.float64)
+        r_last = r_norm[-1]
+        pos_shock = np.clip(np.maximum(r_last, 0.0), 0.0, 10.0)
+        neg_shock = np.clip(np.maximum(-r_last, 0.0), 0.0, 10.0)
+        if d_endo >= 2:
+            pk_last = np.clip(np.maximum(we[-1, :, 1], 0.0) / sigma_t, 0.0, 10.0)
+            log_pk = np.clip(np.log((pk_last + 1e-4) / (1.0 + 1e-4)), -10.0, 10.0)
+        else:
+            log_pk = np.zeros(n_tickers, dtype=np.float64)
+        if d_endo >= 3:
+            gk_last = np.clip(np.maximum(we[-1, :, 2], 0.0) / sigma_t, 0.0, 10.0)
+            log_gk = np.clip(np.log((gk_last + 1e-4) / (1.0 + 1e-4)), -10.0, 10.0)
+        else:
+            log_gk = np.zeros(n_tickers, dtype=np.float64)
+        har_short = np.clip(0.5 * np.log(np.mean(r_norm[-w5:] ** 2, axis=0) + 1e-6), -10.0, 10.0)
+        har_med = np.clip(0.5 * np.log(np.mean(r_norm[-w22:] ** 2, axis=0) + 1e-6), -10.0, 10.0)
+        downside_exo = (
+            np.clip(0.5 * (xt[:, EXO_IDX_DOWNSIDE_SEMIVAR_20D] + xt[:, EXO_IDX_NEG_RET_EWMA_VOL]), -10.0, 10.0)
+            if d_exo > EXO_IDX_NEG_RET_EWMA_VOL else np.zeros(n_tickers, dtype=np.float64)
+        )
+        vix_level = np.clip(xt[:, EXO_IDX_VIX_LOG_LEVEL], -10.0, 10.0) if d_exo > EXO_IDX_VIX_LOG_LEVEL else np.zeros(n_tickers, dtype=np.float64)
+        vix_delta = np.clip(xt[:, EXO_IDX_VIX_LOG_DELTA], -10.0, 10.0) if d_exo > EXO_IDX_VIX_LOG_DELTA else np.zeros(n_tickers, dtype=np.float64)
+        vix_term = np.clip(xt[:, EXO_IDX_VIX_SMA20_RATIO], -10.0, 10.0) if d_exo > EXO_IDX_VIX_SMA20_RATIO else np.zeros(n_tickers, dtype=np.float64)
+        out[i] = np.clip(np.column_stack([ln_sigma, log_vol_ratio, pos_shock, neg_shock, log_pk, log_gk, har_short, har_med, downside_exo, vix_level, vix_delta, vix_term]), -12.0, 12.0)
+    return out
+
+
+class AsymHARSkewTBaseline:
+    """Corsi (2009) asymmetric Log-HAR-RV volatility forecaster with Skew-t innovations over 12D features."""
+
+    def __init__(self, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, l2_alpha: float = 1.0, min_samples: int = 30) -> None:
+        if horizon < 1 or l2_alpha < 0.0 or min_samples < 2:
+            raise ValueError("Invalid AsymHARSkewTBaseline hyperparameters")
+        self.horizon, self.quantiles = int(horizon), _validate_quantiles(quantiles)
+        self.n_quantiles, self._taus = len(self.quantiles), np.asarray(self.quantiles, dtype=np.float64)
+        self.l2_alpha, self.min_samples = float(l2_alpha), int(min_samples)
+        self._n_features_: int | None = None
+        self._mu_h_: np.ndarray | None = None
+        self._coef_h_: np.ndarray | None = None
+        self._intercept_h_: np.ndarray | None = None
+        self._z_q_h_: np.ndarray | None = None
+
+    def _fit_skewt_quantiles(self, z_tr: np.ndarray) -> np.ndarray:
+        z_clean = np.clip(np.nan_to_num(z_tr, nan=0.0, posinf=15.0, neginf=-15.0), -15.0, 15.0)
+        z_std = float(np.std(z_clean))
+        if z_clean.size < 20 or not np.isfinite(z_std) or z_std < 1e-6:
+            return np.asarray(stats.norm.ppf(self._taus), dtype=np.float64)
+        z_n = (z_clean - float(np.mean(z_clean))) / z_std
+        z_q = np.quantile(z_n, self._taus)
+        if z_n.size > 20_000:
+            idx = np.linspace(0, z_n.size - 1, 20_000, dtype=np.int64)
+            z_mle = z_n[idx]
+        else:
+            z_mle = z_n
+        with contextlib.suppress(ImportError, ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError):
+            from arch.univariate import SkewStudent  # type: ignore[import-untyped]
+
+            dist, ones = SkewStudent(), np.ones_like(z_mle)
+            sk = optimize.minimize(
+                lambda p: -float(dist.loglikelihood([float(p[0]), float(p[1])], z_mle, ones, individual=False)),
+                np.array([8.0, -0.05], dtype=np.float64), method="L-BFGS-B", bounds=[(2.2, 100.0), (-0.95, 0.95)], options={"maxiter": 35},
+            )
+            cand_zq = np.asarray(dist.ppf(list(self.quantiles), [float(sk.x[0]), float(sk.x[1])]), dtype=np.float64)
+            if np.isfinite(cand_zq).all() and float(np.max(np.abs(cand_zq))) <= 50.0:
+                z_q = cand_zq
+        return np.sort(z_q)
+
+    def fit(self, x_train: np.ndarray, y_train: np.ndarray, sigma_ewma_train: np.ndarray) -> Self:
+        x_num = np.nan_to_num(np.asarray(x_train, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if x_num.ndim != 2 or x_num.shape[0] < 1:
+            raise ValueError(f"Expected 2D non-empty x_train [M, D], got {x_num.shape}")
+        m_rows, n_feat = int(x_num.shape[0]), int(x_num.shape[1])
+        y_arr = np.asarray(y_train, dtype=np.float64)
+        y_arr = y_arr[:, None] if (y_arr.ndim == 1 and self.horizon == 1) else y_arr
+        sig = np.asarray(sigma_ewma_train, dtype=np.float64).reshape(-1)
+        if y_arr.shape != (m_rows, self.horizon) or not np.isfinite(y_arr).all():
+            raise ValueError(f"Expected finite y_train shape {(m_rows, self.horizon)}, got {y_arr.shape}")
+        if sig.shape != (m_rows,) or not np.isfinite(sig).all():
+            raise ValueError(f"Expected finite 1D sigma_ewma_train of length {m_rows}, got {sig.shape}")
+
+        base_scale = np.maximum(sig, 1e-6)[:, None] * np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))[None, :]
+        z_raw = np.clip(y_arr / base_scale, -25.0, 25.0)
+        mu_h = np.zeros(self.horizon, dtype=np.float64)
+        coef_h = np.zeros((self.horizon, n_feat), dtype=np.float64)
+        intercept_h = np.zeros(self.horizon, dtype=np.float64)
+        z_q_h = np.empty((self.horizon, self.n_quantiles), dtype=np.float64)
+
+        x_aug = np.column_stack([x_num, np.ones(m_rows, dtype=np.float64)])
+        xtx = x_aug.T @ x_aug
+        reg = np.eye(n_feat + 1, dtype=np.float64) * self.l2_alpha
+        reg[-1, -1] = 0.0
+        a_mat = xtx + reg
+
+        for h in range(self.horizon):
+            zh = z_raw[:, h]
+            if m_rows < self.min_samples or float(np.std(zh)) < 1e-8:
+                z_q_h[h] = np.sort(np.asarray(stats.norm.ppf(self._taus), dtype=np.float64))
+                continue
+            mu_val = float(np.clip(np.mean(zh), -0.25, 0.25))
+            eh = zh - mu_val
+            target_log = np.log(np.clip(np.abs(eh), 1e-3, 15.0))
+            try:
+                beta = np.linalg.solve(a_mat, x_aug.T @ target_log)
+            except np.linalg.LinAlgError:
+                beta = np.zeros(n_feat + 1, dtype=np.float64)
+            if not np.isfinite(beta).all():
+                beta = np.zeros(n_feat + 1, dtype=np.float64)
+            log_m = np.clip(x_aug @ beta, -2.0, 2.0)
+            mult = np.exp(log_m)
+            z_resid = eh / np.maximum(mult, 1e-6)
+            cal_c = float(np.clip(np.std(z_resid), 0.25, 4.0))
+            log_c = float(np.log(cal_c))
+            mu_h[h] = mu_val
+            coef_h[h] = beta[:n_feat]
+            intercept_h[h] = float(beta[-1]) + log_c
+            log_m_cal = np.clip(x_num @ coef_h[h] + intercept_h[h], -2.0, 2.0)
+            z_q_h[h] = self._fit_skewt_quantiles(eh / np.exp(log_m_cal))
+
+        self._n_features_ = n_feat
+        self._mu_h_, self._coef_h_, self._intercept_h_, self._z_q_h_ = mu_h, coef_h, intercept_h, z_q_h
+        return self
+
+    def predict(self, x_eval: np.ndarray, sigma_ewma_eval: np.ndarray) -> np.ndarray:
+        if self._n_features_ is None or self._mu_h_ is None or self._coef_h_ is None or self._intercept_h_ is None or self._z_q_h_ is None:
+            raise RuntimeError("AsymHARSkewTBaseline must be fitted before predict()")
+        x_num = np.nan_to_num(np.asarray(x_eval, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if x_num.ndim != 2 or x_num.shape[0] < 1 or x_num.shape[1] != self._n_features_:
+            raise ValueError(f"Expected 2D non-empty x_eval [M, {self._n_features_}], got {x_num.shape}")
+        m_rows, sig = int(x_num.shape[0]), np.asarray(sigma_ewma_eval, dtype=np.float64).reshape(-1)
+        if sig.shape != (m_rows,) or not np.isfinite(sig).all():
+            raise ValueError(f"Expected finite 1D sigma_ewma_eval of length {m_rows}, got {sig.shape}")
+        base_scale = np.maximum(sig, 1e-6)[:, None] * np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))[None, :]
+        log_m = np.clip(x_num @ self._coef_h_.T + self._intercept_h_[None, :], -2.0, 2.0)
+        sig_hat = base_scale * np.exp(log_m)
+        mu_hat = base_scale * self._mu_h_[None, :]
+        q_hat = np.sort(np.nan_to_num(mu_hat[:, :, None] + sig_hat[:, :, None] * self._z_q_h_[None, :, :], nan=0.0, posinf=0.0, neginf=0.0), axis=-1)  # [M, H, Q]
+        assert q_hat.shape == (m_rows, self.horizon, self.n_quantiles) and np.isfinite(q_hat).all()
+        return q_hat
+
+
 class CAViaRASBaseline:
-    """Engle & Manganelli (2004) Asymmetric Slope CAViaR baseline [Eq. 5]."""
+    """Engle & Manganelli (2004) Asymmetric Slope CAViaR baseline with direct-h quantile estimation."""
 
     def __init__(self, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES) -> None:
         if horizon < 1:
@@ -338,11 +553,17 @@ class CAViaRASBaseline:
 
     @staticmethod
     def _caviar_as_recursion(b0: float, b1: float, b2: float, b3: float, q_init: float, r_pos: np.ndarray, r_neg: np.ndarray) -> np.ndarray:
-        q_seq, q_prev = np.empty(r_pos.size, dtype=np.float64), q_init
-        for idx in range(r_pos.size):
-            q_prev = b0 + b1 * q_prev + b2 * r_pos[idx] + b3 * r_neg[idx]
-            q_seq[idx] = q_prev
-        return q_seq
+        n = int(r_pos.size)
+        q_prev = float(q_init)
+        b0_f, b1_f, b2_f, b3_f = float(b0), float(b1), float(b2), float(b3)
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
+        forcing = b0_f + b2_f * r_pos + b3_f * r_neg
+        out = [0.0] * n
+        for idx, ft in enumerate(forcing.tolist()):
+            q_prev = b1_f * q_prev + ft
+            out[idx] = q_prev
+        return np.asarray(out, dtype=np.float64)
 
     @staticmethod
     def fit_single_params(tau: float, r_pos: np.ndarray, r_neg: np.ndarray, y_target: np.ndarray, q_init: float, std_r: float) -> tuple[float, float, float, float]:
@@ -370,24 +591,59 @@ class CAViaRASBaseline:
             best_th = nm_th
         return float(best_th[0]), float(best_th[1]), float(best_th[2]), float(best_th[3])
 
-    def _fit_single_quantile(self, clean_rets: np.ndarray, tau: float, r_pos: np.ndarray, r_neg: np.ndarray, y_target: np.ndarray, q_init: float, std_r: float) -> float:
-        b0, b1, b2, b3 = self.fit_single_params(tau, r_pos, r_neg, y_target, q_init, std_r)
+    @staticmethod
+    def _direct_h_targets(clean_rets: np.ndarray, h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Build aligned ``(r_pos, r_neg, y_cum_h)`` for direct-h CAViaR regression."""
+        n = int(clean_rets.size)
+        if n <= h:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        csum = np.empty(n + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(clean_rets, out=csum[1:])
+        y_h = csum[h + 1 :] - csum[1 : n - h + 1]
+        r_lag = clean_rets[: n - h]
+        return np.maximum(r_lag, 0.0), np.maximum(-r_lag, 0.0), y_h
+
+    def _fit_single_quantile_direct_h(
+        self, r_pos_all: np.ndarray, r_neg_all: np.ndarray, h: int, tau: float,
+        r_pos: np.ndarray, r_neg: np.ndarray, y_target: np.ndarray, q_init: float, std_h: float,
+    ) -> float:
+        b0, b1, b2, b3 = self.fit_single_params(tau, r_pos, r_neg, y_target, q_init, std_h)
         q_hist = self._caviar_as_recursion(b0, b1, b2, b3, q_init, r_pos, r_neg)
-        lr = float(clean_rets[-1])
-        q_next = b0 + b1 * float(q_hist[-1]) + b2 * max(lr, 0.0) + b3 * max(-lr, 0.0)
-        return float(q_next) if np.isfinite(q_next) else q_init
+        q_cur = float(q_hist[-1])
+        # Propagate causally across the latest h observations up to forecast origin T-1.
+        start_j = int(r_pos_all.size) - h
+        for j in range(start_j, int(r_pos_all.size)):
+            q_cur = b0 + b1 * q_cur + b2 * float(r_pos_all[j]) + b3 * float(r_neg_all[j])
+        return float(q_cur) if np.isfinite(q_cur) else q_init
 
     def fit_predict(self, returns_1d: np.ndarray) -> np.ndarray:
         clean_rets = _clean_returns_1d(returns_1d)
         std_r = float(np.std(clean_rets)) if clean_rets.size > 1 else 0.0
+        fallback = _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
         if clean_rets.size < 30 or np.allclose(clean_rets, clean_rets[0]) or not np.isfinite(std_r) or std_r < 1e-8:
-            return _empirical_sqrt_h_fallback(clean_rets, self.horizon, self._taus)
-        r_pos, r_neg, y_target = np.maximum(clean_rets[:-1], 0.0), np.maximum(-clean_rets[:-1], 0.0), clean_rets[1:]
-        warmup_q = np.quantile(clean_rets[: min(50, max(10, clean_rets.size // 4))], self._taus)
-        q1 = np.array([self._fit_single_quantile(clean_rets, tau, r_pos, r_neg, y_target, float(warmup_q[i]), std_r) for i, tau in enumerate(self.quantiles)], dtype=np.float64)
-        sorted_q = np.sort(np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))[:, None] * q1[None, :], axis=-1)  # [H, Q]
+            return fallback
+        r_pos_all, r_neg_all = np.maximum(clean_rets, 0.0), np.maximum(-clean_rets, 0.0)
+        q_mat = np.empty((self.horizon, self.n_quantiles), dtype=np.float64)
+        for h_idx in range(self.horizon):
+            h = h_idx + 1
+            rp_h, rn_h, y_h = self._direct_h_targets(clean_rets, h)
+            std_h = float(np.std(y_h)) if y_h.size > 1 else 0.0
+            if y_h.size < 30 or np.allclose(y_h, y_h[0]) or not np.isfinite(std_h) or std_h < 1e-8:
+                q_mat[h_idx] = fallback[h_idx]
+                continue
+            warmup_q = np.quantile(y_h[: min(50, max(10, y_h.size // 4))], self._taus)
+            for qi, tau in enumerate(self.quantiles):
+                q_mat[h_idx, qi] = self._fit_single_quantile_direct_h(
+                    r_pos_all, r_neg_all, h, float(tau), rp_h, rn_h, y_h, float(warmup_q[qi]), std_h,
+                )
+        sorted_q = np.sort(np.nan_to_num(q_mat, nan=0.0, posinf=0.0, neginf=0.0), axis=-1)  # [H, Q]
         assert sorted_q.shape == (self.horizon, self.n_quantiles) and np.isfinite(sorted_q).all()
         return sorted_q
 
 
-__all__ = ["CAViaRASBaseline", "GJRGARCHSkewTBaseline", "GJRGARCHTelemetry", "GJRGARCHXSkewTBaseline", "QRRidgeBaseline", "_clean_returns_1d", "_empirical_sqrt_h_fallback"]
+__all__ = [
+    "ASYM_HAR_V2_FEATURE_DIM", "AsymHARSkewTBaseline", "CAViaRASBaseline", "GJRGARCHSkewTBaseline",
+    "GJRGARCHTelemetry", "GJRGARCHXSkewTBaseline", "QRRidgeBaseline", "_check_gjr_skewt_params",
+    "_clean_returns_1d", "_empirical_sqrt_h_fallback", "build_asym_har_v2_features",
+]
