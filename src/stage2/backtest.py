@@ -17,10 +17,12 @@ Sign convention for tail risk metrics:
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import math
 import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal, cast, overload
 
 import numpy as np
@@ -61,6 +63,7 @@ from src.stage2.socp_solver import (
     SOCPMode,
     SOCPSolveResult,
     SolverBackend,
+    compute_leverage_dial,
     project_simplex,
     solve_historical_min_cvar_simplex,
     solve_min_variance_simplex,
@@ -70,6 +73,499 @@ from src.stage2.socp_solver import (
 
 _TRADING_DAYS_PER_YEAR: float = 252.0
 _SQRT_252: float = math.sqrt(_TRADING_DAYS_PER_YEAR)
+_EULER_GAMMA: float = 0.5772156649015329
+
+# Approximate FRED DGS3MO monthly average annualized yields (in decimal, e.g. 0.045 = 4.5%) for 2021-2023.
+_DEFAULT_TBILL_MONTHLY_ANNUAL_2021_2023: dict[tuple[int, int], float] = {
+    (2021, 1): 0.0008, (2021, 2): 0.0004, (2021, 3): 0.0003, (2021, 4): 0.0002,
+    (2021, 5): 0.0002, (2021, 6): 0.0004, (2021, 7): 0.0005, (2021, 8): 0.0005,
+    (2021, 9): 0.0004, (2021, 10): 0.0005, (2021, 11): 0.0005, (2021, 12): 0.0006,
+    (2022, 1): 0.0015, (2022, 2): 0.0033, (2022, 3): 0.0045, (2022, 4): 0.0076,
+    (2022, 5): 0.0099, (2022, 6): 0.0154, (2022, 7): 0.0230, (2022, 8): 0.0272,
+    (2022, 9): 0.0322, (2022, 10): 0.0387, (2022, 11): 0.0432, (2022, 12): 0.0436,
+    (2023, 1): 0.0469, (2023, 2): 0.0479, (2023, 3): 0.0486, (2023, 4): 0.0507,
+    (2023, 5): 0.0531, (2023, 6): 0.0542, (2023, 7): 0.0549, (2023, 8): 0.0556,
+    (2023, 9): 0.0556, (2023, 10): 0.0560, (2023, 11): 0.0552, (2023, 12): 0.0544,
+}
+
+
+def get_default_tbill_rf_daily(
+    n_days: int,
+    *,
+    start_year: int = 2021,
+    dates: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Return approximate historical 2021-2023 US 3M T-bill daily simple risk-free rate vector ``[n_days]``."""
+    n_int = int(n_days)
+    if n_int < 0:
+        raise ValueError(f"n_days must be >= 0, got {n_days}")
+    if n_int == 0:
+        return np.empty(0, dtype=np.float64)
+
+    ordered_keys = sorted(_DEFAULT_TBILL_MONTHLY_ANNUAL_2021_2023.keys())
+    if dates is not None:
+        if len(dates) != n_int:
+            raise ValueError(f"len(dates)={len(dates)} does not match n_days={n_int}")
+        ann = np.empty(n_int, dtype=np.float64)
+        for i, d_str in enumerate(dates):
+            parts = str(d_str).strip()[:10].split("-")
+            ym = (int(parts[0]), int(parts[1])) if len(parts) >= 2 else (start_year, 1)
+            if ym < ordered_keys[0]:
+                ym = ordered_keys[0]
+            elif ym > ordered_keys[-1]:
+                ym = ordered_keys[-1]
+            ann[i] = _DEFAULT_TBILL_MONTHLY_ANNUAL_2021_2023[ym]
+    else:
+        start_ym = (int(start_year), 1)
+        sub_keys = [k for k in ordered_keys if k >= start_ym] or ordered_keys
+        n_months = len(sub_keys)
+        month_idx = np.minimum((np.arange(n_int, dtype=np.int64) * n_months) // n_int, n_months - 1)
+        ann = np.array([_DEFAULT_TBILL_MONTHLY_ANNUAL_2021_2023[sub_keys[int(m)]] for m in month_idx], dtype=np.float64)
+
+    daily = np.power(1.0 + ann, 1.0 / _TRADING_DAYS_PER_YEAR) - 1.0
+    return np.ascontiguousarray(daily, dtype=np.float64)
+
+
+def load_rf_daily_csv(
+    csv_path: str | Path,
+    *,
+    dates: Sequence[str] | None = None,
+    n_days: int | None = None,
+) -> np.ndarray:
+    """Load daily simple risk-free rate vector from a CSV file (accepting ``rf_daily``, ``rf``, or FRED ``DGS3MO``)."""
+    path = Path(csv_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Risk-free rate CSV not found: {path}")
+
+    date_to_rate: dict[str, float] = {}
+    ordered_rates: list[float] = []
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            raise ValueError(f"Risk-free rate CSV {path} has no header row")
+        fields_lower = {f.strip().lower(): f for f in reader.fieldnames}
+        date_col = fields_lower.get("date") or fields_lower.get("observation_date")
+        rate_col: str | None = None
+        is_annual_pct = False
+        for cand, is_pct in (
+            ("rf_daily", False),
+            ("rf", False),
+            ("rate_daily", False),
+            ("dgs3mo", True),
+            ("tbill_3m", True),
+            ("yield_pct", True),
+            ("rate", False),
+            ("yield", True),
+        ):
+            if cand in fields_lower:
+                rate_col = fields_lower[cand]
+                is_annual_pct = is_pct
+                break
+        if rate_col is None:
+            raise ValueError(f"Could not find rate column in {path}; header={reader.fieldnames}")
+
+        raw_vals: list[float] = []
+        raw_dates: list[str] = []
+        for row in reader:
+            raw_v = row.get(rate_col)
+            if raw_v is None:
+                continue
+            s = str(raw_v).strip()
+            if not s or s == ".":
+                continue
+            val = float(s)
+            if not math.isfinite(val):
+                continue
+            raw_vals.append(val)
+            raw_dates.append(str(row[date_col]).strip()[:10] if date_col is not None else "")
+
+    if not raw_vals:
+        raise ValueError(f"No valid numeric risk-free rate rows found in {path}")
+
+    vals_arr = np.asarray(raw_vals, dtype=np.float64)
+    if is_annual_pct or float(np.median(np.abs(vals_arr))) > 0.05:
+        # Annualized percentage (e.g., FRED DGS3MO = 4.50 for 4.50%).
+        daily_arr = np.power(np.maximum(1.0 + vals_arr / 100.0, 1e-8), 1.0 / _TRADING_DAYS_PER_YEAR) - 1.0
+    else:
+        daily_arr = vals_arr
+
+    for d_str, r_val in zip(raw_dates, daily_arr.tolist(), strict=True):
+        if d_str:
+            date_to_rate[d_str] = float(r_val)
+        ordered_rates.append(float(r_val))
+
+    if dates is not None:
+        out = np.empty(len(dates), dtype=np.float64)
+        last_val = ordered_rates[0]
+        for i, d_str in enumerate(dates):
+            key = str(d_str).strip()[:10]
+            if key in date_to_rate:
+                last_val = date_to_rate[key]
+            out[i] = last_val
+        return np.ascontiguousarray(out, dtype=np.float64)
+
+    arr_out = np.asarray(ordered_rates, dtype=np.float64)
+    if n_days is not None:
+        n_int = int(n_days)
+        if arr_out.size == n_int:
+            return np.ascontiguousarray(arr_out, dtype=np.float64)
+        if arr_out.size > n_int:
+            return np.ascontiguousarray(arr_out[:n_int], dtype=np.float64)
+        pad = np.full(n_int - arr_out.size, float(arr_out[-1]), dtype=np.float64)
+        return np.ascontiguousarray(np.concatenate([arr_out, pad], axis=0), dtype=np.float64)
+    return np.ascontiguousarray(arr_out, dtype=np.float64)
+
+
+def _resolve_rf_daily_vec(
+    t_len: int,
+    risk_free_annual: float,
+    rf_daily: np.ndarray | None,
+) -> np.ndarray:
+    if rf_daily is None:
+        scalar = float((1.0 + float(risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
+        return np.full(t_len, scalar, dtype=np.float64)
+    arr = np.asarray(rf_daily, dtype=np.float64)
+    if arr.ndim != 1 or not np.all(np.isfinite(arr)):
+        raise ValueError(f"rf_daily must be a finite 1D array, got shape {arr.shape}")
+    if arr.size == t_len:
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    raise ValueError(f"rf_daily length {arr.size} does not match return horizon {t_len}")
+
+
+def resolve_delisting_haircut_map(
+    exit_taxonomy: Mapping[str, Any] | None,
+    *,
+    default_haircut: float = 0.0,
+) -> dict[str, float]:
+    """Convert a per-ticker exit taxonomy mapping into ``{TICKER: terminal_return_haircut}`` in ``[-1, 0]``.
+
+    Follows Shumway (1997, *J. Finance*): confirmed ``distress_bankruptcy`` exits apply
+    ``-0.55`` for NASDAQ-listed tickers and ``-0.30`` for NYSE/default tickers, while
+    ``ma_buyout``, ``ticker_rename``, and ``fnspid_csv_gap`` apply ``0.0``.
+    """
+    if exit_taxonomy is None:
+        return {}
+    out: dict[str, float] = {}
+    for raw_sym, raw_entry in exit_taxonomy.items():
+        sym = str(raw_sym).strip().upper()
+        if not sym:
+            continue
+        if isinstance(raw_entry, (int, float)) and not isinstance(raw_entry, bool):
+            hc = float(raw_entry)
+        elif isinstance(raw_entry, Mapping):
+            if "haircut" in raw_entry and raw_entry["haircut"] is not None:
+                hc = float(raw_entry["haircut"])
+            else:
+                cause = str(raw_entry.get("cause", raw_entry.get("exit_cause", ""))).strip().lower()
+                exch = str(raw_entry.get("exchange", "NYSE")).strip().upper()
+                if cause in ("distress_bankruptcy", "bankruptcy", "ch11", "distress", "performance_delist"):
+                    hc = -0.55 if "NAS" in exch else -0.30
+                elif cause in ("ma_buyout", "merger", "buyout", "ticker_rename", "rename", "fnspid_csv_gap", "csv_gap"):
+                    hc = 0.0
+                else:
+                    hc = float(default_haircut)
+        else:
+            cause_s = str(raw_entry).strip().lower()
+            if cause_s in ("distress_bankruptcy", "bankruptcy", "ch11", "distress", "performance_delist"):
+                hc = -0.30
+            elif cause_s in ("ma_buyout", "merger", "buyout", "ticker_rename", "rename", "fnspid_csv_gap", "csv_gap"):
+                hc = 0.0
+            else:
+                hc = float(default_haircut)
+        if not math.isfinite(hc) or not (-1.0 <= hc <= 0.0):
+            raise ValueError(f"Invalid delisting haircut {hc!r} for ticker {sym!r}; expected [-1, 0]")
+        out[sym] = hc
+    return out
+
+
+def apply_terminal_delisting_haircuts(
+    daily_ret: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    default_haircut: float = 0.0,
+    tickers: Sequence[str] | None = None,
+    delisting_haircut_map: Mapping[str, float] | None = None,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Apply terminal exit haircuts on permanently untradable transitions without altering tradable bars.
+
+    An asset ``k`` permanently exits at bar ``d >= 1`` iff ``valid_mask[d - 1, k]`` is ``True``
+    and ``valid_mask[d:, k]`` is entirely ``False``.
+    """
+    ret_out = np.ascontiguousarray(daily_ret, dtype=np.float64).copy()
+    vm = np.asarray(valid_mask, dtype=bool)
+    if ret_out.ndim != 2 or vm.shape != ret_out.shape:
+        raise ValueError(f"Shape mismatch: daily_ret={ret_out.shape} vs valid_mask={vm.shape}")
+    t_len, n_assets = ret_out.shape
+    events: list[dict[str, Any]] = []
+    if t_len < 2 or n_assets == 0:
+        return ret_out, events
+
+    hc_map_upper: dict[str, float] = (
+        {str(k).strip().upper(): float(v) for k, v in delisting_haircut_map.items()}
+        if delisting_haircut_map is not None
+        else {}
+    )
+    if tickers is not None and len(tickers) != n_assets:
+        raise ValueError(f"len(tickers)={len(tickers)} does not match n_assets={n_assets}")
+
+    for k in range(n_assets):
+        col = vm[:, k]
+        if not np.any(col) or bool(col[-1]):
+            continue
+        last_valid = int(np.flatnonzero(col)[-1])
+        exit_bar = last_valid + 1
+        if exit_bar >= t_len:
+            continue
+        sym = str(tickers[k]).strip().upper() if tickers is not None else f"ASSET_{k}"
+        if tickers is not None and sym in hc_map_upper:
+            hc = float(hc_map_upper[sym])
+        else:
+            hc = float(default_haircut)
+        if not math.isfinite(hc) or not (-1.0 <= hc <= 0.0):
+            raise ValueError(f"Invalid delisting haircut {hc!r} for {sym!r}; expected [-1, 0]")
+        if hc != 0.0:
+            ret_out[exit_bar, k] = hc
+        events.append({"asset_idx": int(k), "ticker": sym, "exit_bar": int(exit_bar), "haircut": float(hc)})
+    return ret_out, events
+
+
+def extract_trailing_daily_simple_returns(
+    test_targets: np.ndarray | torch.Tensor,
+    valid_mask_last: np.ndarray | torch.Tensor | None = None,
+) -> np.ndarray:
+    """Extract the ``H - 1`` trailing daily simple returns from ``test_targets[-1, :, 1..H-1] - test_targets[-1, :, 0..H-2]``."""
+    arr = _as_float64(test_targets)
+    if arr.ndim != 3 or arr.shape[0] < 1 or arr.shape[2] < 1:
+        raise ValueError(f"Expected 3D test_targets [T>=1, N, H>=1], got shape {arr.shape}")
+    _, n_assets, h_len = arr.shape
+    if h_len <= 1:
+        return np.empty((0, n_assets), dtype=np.float64)
+
+    last_row = arr[-1]  # [N, H]
+    diffs_log = last_row[:, 1:] - last_row[:, :-1]  # [N, H - 1]
+    diffs_log_tn = diffs_log.T  # [H - 1, N]
+    finite = np.isfinite(last_row[:, 1:].T) & np.isfinite(last_row[:, :-1].T)
+    if valid_mask_last is not None:
+        vm_last = (
+            valid_mask_last.detach().cpu().numpy()
+            if isinstance(valid_mask_last, torch.Tensor)
+            else np.asarray(valid_mask_last)
+        )
+        vm_arr = np.asarray(vm_last, dtype=bool)
+        if vm_arr.shape != (n_assets,):
+            raise ValueError(f"Expected valid_mask_last shape ({n_assets},), got {vm_arr.shape}")
+        tradable = finite & vm_arr[None, :]
+    else:
+        tradable = finite
+    clipped = np.clip(np.where(tradable, diffs_log_tn, 0.0), -5.0, 5.0)
+    out = np.where(tradable, np.expm1(clipped), 0.0)
+    assert out.shape == (h_len - 1, n_assets)
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
+def compute_dsr_and_mintrl(
+    returns: np.ndarray,
+    *,
+    sr_benchmark_daily: float = 0.0,
+    n_trials: int = 1,
+    sr_trials_std_daily: float | None = None,
+    rf_daily: np.ndarray | float = 0.0,
+    confidence: float = 0.95,
+) -> tuple[float | None, float | None]:
+    """Compute Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR) and MinTRL (in trading days).
+
+    Returns ``(dsr, mintrl)`` where ``mintrl`` is ``None`` when observed Sharpe does not exceed the benchmark.
+    """
+    r_raw = np.asarray(returns, dtype=np.float64)
+    if r_raw.ndim != 1:
+        raise ValueError(f"Expected 1D returns, got shape {r_raw.shape}")
+    if isinstance(rf_daily, np.ndarray):
+        rf_vec = np.asarray(rf_daily, dtype=np.float64)
+        if rf_vec.shape != r_raw.shape:
+            raise ValueError(f"rf_daily shape {rf_vec.shape} != returns shape {r_raw.shape}")
+        excess = r_raw - rf_vec
+    else:
+        excess = r_raw - float(rf_daily)
+    excess = excess[np.isfinite(excess)]
+    t_len = int(excess.size)
+    if t_len < 4:
+        return None, None
+    sd = float(np.std(excess, ddof=1))
+    if not math.isfinite(sd) or sd <= 1e-12:
+        return None, None
+    sr_hat = float(np.mean(excess)) / sd
+
+    skew_val = float(stats.skew(excess, bias=False))
+    kurt_val = float(stats.kurtosis(excess, fisher=False, bias=False))
+    if not math.isfinite(skew_val):
+        skew_val = 0.0
+    if not math.isfinite(kurt_val):
+        kurt_val = 3.0
+
+    # Sharpe estimation variance scaling factor (Lo 2002 / Bailey & Lopez de Prado 2014 Eq. 8).
+    var_factor = max(1.0 - skew_val * sr_hat + 0.25 * (kurt_val - 1.0) * (sr_hat * sr_hat), 1e-8)
+
+    m_trials = max(1, int(n_trials))
+    if m_trials > 1 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0 and math.isfinite(sr_trials_std_daily):
+        z1 = float(stats.norm.ppf(1.0 - 1.0 / float(m_trials)))
+        z2 = float(stats.norm.ppf(1.0 - 1.0 / (float(m_trials) * math.e)))
+        sr_star = float(sr_trials_std_daily) * ((1.0 - _EULER_GAMMA) * z1 + _EULER_GAMMA * z2)
+    else:
+        sr_star = float(sr_benchmark_daily)
+
+    z_dsr = (sr_hat - sr_star) * math.sqrt(float(t_len - 1)) / math.sqrt(var_factor)
+    dsr = float(stats.norm.cdf(z_dsr))
+    if not math.isfinite(dsr):
+        return None, None
+
+    if sr_hat > sr_star + 1e-12:
+        z_conf = float(stats.norm.ppf(float(confidence)))
+        mintrl = 1.0 + var_factor * ((z_conf / (sr_hat - sr_star)) ** 2)
+        mintrl_out: float | None = float(mintrl) if math.isfinite(mintrl) else None
+    else:
+        mintrl_out = None
+    return dsr, mintrl_out
+
+
+def romano_wolf_stepdown_pvalues(
+    cand_returns: Mapping[str, np.ndarray],
+    ref_returns: np.ndarray,
+    *,
+    block_len: int = 10,
+    n_boot: int = 5000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Romano & Wolf (2005, 2016) studentized circular block-bootstrap stepdown FWER p-values."""
+    if not cand_returns:
+        return {}
+    ref_raw = np.asarray(ref_returns, dtype=np.float64)
+    if ref_raw.ndim != 1:
+        raise ValueError(f"ref_returns must be 1D, got shape {ref_raw.shape}")
+    names = list(cand_returns.keys())
+    s_cnt = len(names)
+    t_len = int(ref_raw.size)
+    if t_len < 4 or int(n_boot) < 1:
+        return {name: 1.0 for name in names}
+
+    finite = np.isfinite(ref_raw)
+    cand_arrays: list[np.ndarray] = []
+    for name in names:
+        arr = np.asarray(cand_returns[name], dtype=np.float64)
+        if arr.shape != (t_len,):
+            raise ValueError(f"Candidate {name!r} shape {arr.shape} != ref shape {(t_len,)}")
+        cand_arrays.append(arr)
+        finite = finite & np.isfinite(arr)
+
+    b_vec = np.ascontiguousarray(ref_raw[finite], dtype=np.float64)
+    t_eff = int(b_vec.size)
+    if t_eff < 4:
+        return {name: 1.0 for name in names}
+    std_b = float(np.std(b_vec, ddof=1))
+    if not math.isfinite(std_b) or std_b <= 1e-12:
+        return {name: 1.0 for name in names}
+
+    b_len = min(max(1, int(block_len)), max(1, t_eff // 2))
+    n_reps = int(n_boot)
+    n_blocks = math.ceil(t_eff / b_len)
+    t_tilde = n_blocks * b_len
+    lag_l = min(b_len, t_eff - 1)
+
+    t_obs = np.zeros(s_cnt, dtype=np.float64)
+    active_flags = np.zeros(s_cnt, dtype=bool)
+    delta_raw = np.zeros(s_cnt, dtype=np.float64)
+    v_mats: list[np.ndarray | None] = [None] * s_cnt
+
+    for idx, arr_full in enumerate(cand_arrays):
+        a_vec = np.ascontiguousarray(arr_full[finite], dtype=np.float64)
+        std_a = float(np.std(a_vec, ddof=1))
+        if not math.isfinite(std_a) or std_a <= 1e-12 or np.allclose(a_vec, b_vec, rtol=0.0, atol=1e-15):
+            continue
+        v_mat = np.column_stack([a_vec, b_vec, a_vec * a_vec, b_vec * b_vec])  # [T, 4]
+        nu_hat = np.mean(v_mat, axis=0)
+        mu_a, mu_b, gam_a, gam_b = float(nu_hat[0]), float(nu_hat[1]), float(nu_hat[2]), float(nu_hat[3])
+        var_a = gam_a - mu_a * mu_a
+        var_b = gam_b - mu_b * mu_b
+        if var_a <= 1e-24 or var_b <= 1e-24:
+            continue
+        d_raw = mu_a / math.sqrt(var_a) - mu_b / math.sqrt(var_b)
+        if not math.isfinite(d_raw) or abs(d_raw) <= 1e-15:
+            continue
+        va_15 = var_a**1.5
+        vb_15 = var_b**1.5
+        grad_f = np.array([gam_a / va_15, -gam_b / vb_15, -0.5 * mu_a / va_15, 0.5 * mu_b / vb_15], dtype=np.float64)
+        g = (v_mat - nu_hat[None, :]) @ grad_f
+        psi_obs = float(np.dot(g, g)) / float(t_eff)
+        for j in range(1, lag_l + 1):
+            w_j = 1.0 - float(j) / float(lag_l + 1)
+            psi_obs += 2.0 * w_j * (float(np.dot(g[j:], g[:-j])) / float(t_eff))
+        se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_eff))
+        if not math.isfinite(se_obs) or se_obs <= 1e-15:
+            continue
+        t_obs[idx] = abs(d_raw) / se_obs
+        delta_raw[idx] = d_raw
+        active_flags[idx] = True
+        v_mats[idx] = v_mat
+
+    if not np.any(active_flags):
+        return {name: 1.0 for name in names}
+
+    rng = np.random.default_rng(int(seed))
+    offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
+    t_star = np.zeros((n_reps, s_cnt), dtype=np.float64)
+    chunk_size = max(1, min(n_reps, 250))
+
+    for start_m in range(0, n_reps, chunk_size):
+        end_m = min(n_reps, start_m + chunk_size)
+        m_chunk = end_m - start_m
+        starts = rng.integers(0, t_eff, size=(m_chunk, n_blocks), dtype=np.int64)
+        idx_blk = (starts[:, :, None] + offsets) % t_eff  # [m_chunk, K, b_len]
+        for s_idx in range(s_cnt):
+            if not active_flags[s_idx]:
+                continue
+            vm = v_mats[s_idx]
+            assert vm is not None
+            v_blk = vm[idx_blk]  # [m_chunk, K, b_len, 4]
+            nu_star = np.mean(v_blk, axis=(1, 2))
+            mu_a_s = nu_star[:, 0]
+            mu_b_s = nu_star[:, 1]
+            gam_a_s = nu_star[:, 2]
+            gam_b_s = nu_star[:, 3]
+            var_a_s = gam_a_s - mu_a_s * mu_a_s
+            var_b_s = gam_b_s - mu_b_s * mu_b_s
+            safe_va_s = np.maximum(var_a_s, 1e-24)
+            safe_vb_s = np.maximum(var_b_s, 1e-24)
+            d_star = mu_a_s / np.sqrt(safe_va_s) - mu_b_s / np.sqrt(safe_vb_s)
+            va_s_15 = safe_va_s**1.5
+            vb_s_15 = safe_vb_s**1.5
+            grad_star = np.column_stack(
+                [gam_a_s / va_s_15, -gam_b_s / vb_s_15, -0.5 * mu_a_s / va_s_15, 0.5 * mu_b_s / vb_s_15]
+            )
+            block_sums = np.sum(v_blk - nu_star[:, None, None, :], axis=2) / math.sqrt(float(b_len))
+            eta_mk = np.einsum("mkc,mc->mk", block_sums, grad_star)
+            psi_star = np.mean(eta_mk * eta_mk, axis=1)
+            se_star = np.sqrt(np.maximum(psi_star, 0.0) / float(t_tilde))
+            valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
+            t_star[start_m:end_m, s_idx] = np.where(
+                valid_m,
+                np.abs(d_star - delta_raw[s_idx]) / np.maximum(se_star, 1e-15),
+                t_obs[s_idx],
+            )
+
+    order = np.argsort(-t_obs)
+    out: dict[str, float] = {}
+    running_max_p = 0.0
+    for pos, s_idx in enumerate(order.tolist()):
+        if not active_flags[s_idx]:
+            p_adj = 1.0
+        else:
+            rem_idx = order[pos:]
+            max_star = np.max(t_star[:, rem_idx], axis=1)
+            exceed = int(np.sum(max_star >= t_obs[s_idx] - 1e-12))
+            p_raw = float((1 + exceed) / (n_reps + 1))
+            running_max_p = max(running_max_p, p_raw)
+            p_adj = float(np.clip(running_max_p, 0.0, 1.0))
+        out[names[s_idx]] = p_adj
+    return out
 
 
 def _as_float64(arr: np.ndarray | torch.Tensor) -> np.ndarray:
@@ -379,6 +875,8 @@ class _RebalanceDecision:
     solver_ms: float
     covered_joint: bool | None
     covered_portfolio_bound: bool | None
+    joint_radius: float = 0.0
+    alpha_saturated: bool = False
 
 
 def _simulate_daily_mtm_with_terminal(
@@ -389,6 +887,8 @@ def _simulate_daily_mtm_with_terminal(
     rebalance_every: int,
     cost_bps: float,
     risk_free_annual: float,
+    rf_daily: np.ndarray | None = None,
+    execution_lag_bars: int = 0,
     initial_weights_risky: np.ndarray | None = None,
     initial_cash_weight: float | None = None,
 ) -> tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]:
@@ -402,8 +902,11 @@ def _simulate_daily_mtm_with_terminal(
         raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
     if float(cost_bps) < 0.0 or not math.isfinite(float(cost_bps)):
         raise ValueError(f"cost_bps must be finite and >= 0, got {cost_bps}")
+    exec_lag = int(execution_lag_bars)
+    if exec_lag not in (0, 1):
+        raise ValueError(f"execution_lag_bars must be 0 or 1, got {execution_lag_bars}")
 
-    r_f_daily = float((1.0 + float(risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
+    rf_vec = _resolve_rf_daily_vec(t_test, risk_free_annual, rf_daily)
     net_returns = np.zeros(t_test, dtype=np.float64)
     step_outputs: list[PortfolioStepOutput] = []
 
@@ -426,59 +929,152 @@ def _simulate_daily_mtm_with_terminal(
     if not math.isfinite(w_hold_cash):
         raise ValueError(f"initial_cash_weight must be finite, got {initial_cash_weight}")
 
-    for dec in decisions:
-        local_t = int(dec.step_idx) - int(test_start_idx)
-        if not (0 <= local_t < t_test):
-            raise ValueError(f"Decision step_idx={dec.step_idx} outside Test slice [{test_start_idx}, {test_start_idx + t_test})")
+    if exec_lag == 0:
+        for dec_idx, dec in enumerate(decisions):
+            local_t = int(dec.step_idx) - int(test_start_idx)
+            if not (0 <= local_t < t_test):
+                raise ValueError(
+                    f"Decision step_idx={dec.step_idx} outside Test slice [{test_start_idx}, {test_start_idx + t_test})"
+                )
 
-        w_simplex = np.asarray(dec.weights_simplex, dtype=np.float64)
-        assert w_simplex.shape == (n_assets,)
-        c_t = float(np.clip(dec.leverage_c, 0.0, 1.0))
-        w_risky_t = np.ascontiguousarray(c_t * w_simplex, dtype=np.float64)
-        w_cash_t = float(1.0 - c_t)
+            w_simplex = np.asarray(dec.weights_simplex, dtype=np.float64)
+            assert w_simplex.shape == (n_assets,)
+            c_t = float(np.clip(dec.leverage_c, 0.0, 1.0))
+            w_risky_t = np.ascontiguousarray(c_t * w_simplex, dtype=np.float64)
+            w_cash_t = float(1.0 - c_t)
 
-        two_way_risky = float(np.sum(np.abs(w_risky_t - w_hold_risky)))
-        one_way_to = float(0.5 * (two_way_risky + abs(w_cash_t - w_hold_cash)))
-        tc = float(cost_bps) * 1e-4 * two_way_risky
+            two_way_risky = float(np.sum(np.abs(w_risky_t - w_hold_risky)))
+            one_way_to = float(0.5 * (two_way_risky + abs(w_cash_t - w_hold_cash)))
+            tc = float(cost_bps) * 1e-4 * two_way_risky
 
-        sum_sq = float(np.sum(w_simplex * w_simplex))
-        n_eff = float(1.0 / sum_sq) if sum_sq > 1e-12 else 0.0
+            sum_sq = float(np.sum(w_simplex * w_simplex))
+            n_eff = float(1.0 / sum_sq) if sum_sq > 1e-12 else 0.0
 
-        step_outputs.append(
-            PortfolioStepOutput(
-                step_idx=int(dec.step_idx),
-                weights_simplex=w_simplex,
-                leverage_c=c_t,
-                weights_risky=w_risky_t,
-                cash_weight=w_cash_t,
-                radius=float(dec.radius),
-                alpha_t=float(dec.alpha_t),
-                expected_return=float(dec.expected_return),
-                ellipsoid_sigma=float(dec.ellipsoid_sigma),
-                worst_case_loss=float(dec.worst_case_loss),
-                one_way_turnover=one_way_to,
-                n_eff=n_eff,
-                solver_ms=float(dec.solver_ms),
-                covered_joint=dec.covered_joint,
-                covered_portfolio_bound=dec.covered_portfolio_bound,
+            step_outputs.append(
+                PortfolioStepOutput(
+                    step_idx=int(dec.step_idx),
+                    weights_simplex=w_simplex,
+                    leverage_c=c_t,
+                    weights_risky=w_risky_t,
+                    cash_weight=w_cash_t,
+                    radius=float(dec.radius),
+                    alpha_t=float(dec.alpha_t),
+                    expected_return=float(dec.expected_return),
+                    ellipsoid_sigma=float(dec.ellipsoid_sigma),
+                    worst_case_loss=float(dec.worst_case_loss),
+                    one_way_turnover=one_way_to,
+                    n_eff=n_eff,
+                    solver_ms=float(dec.solver_ms),
+                    covered_joint=dec.covered_joint,
+                    covered_portfolio_bound=dec.covered_portfolio_bound,
+                )
             )
-        )
 
-        w_cur_risky = w_risky_t.copy()
-        w_cur_cash = w_cash_t
-        end_local = min(local_t + h_reb, t_test)
-        for d_local in range(local_t, end_local):
+            w_cur_risky = w_risky_t.copy()
+            w_cur_cash = w_cash_t
+            next_start = (
+                int(decisions[dec_idx + 1].step_idx) - int(test_start_idx)
+                if dec_idx + 1 < len(decisions)
+                else t_test
+            )
+            end_local = min(max(next_start, local_t + h_reb), t_test)
+            for d_local in range(local_t, end_local):
+                r_d = ret_test[d_local]
+                r_f_d = float(rf_vec[d_local])
+                r_p_gross = float(np.dot(w_cur_risky, r_d) + w_cur_cash * r_f_d)
+                r_p_net = (r_p_gross - tc) if d_local == local_t else r_p_gross
+                net_returns[d_local] = r_p_net
+
+                denom = max(1.0 + r_p_gross, 1e-8)
+                w_cur_risky = w_cur_risky * (1.0 + r_d) / denom
+                w_cur_cash = w_cur_cash * (1.0 + r_f_d) / denom
+
+            w_hold_risky = w_cur_risky
+            w_hold_cash = w_cur_cash
+    else:
+        # T+1 close execution: decision made at close of local_t executes for returns starting at local_t + 1.
+        filled_until = 0
+        for dec_idx, dec in enumerate(decisions):
+            local_t = int(dec.step_idx) - int(test_start_idx)
+            if not (0 <= local_t < t_test):
+                raise ValueError(
+                    f"Decision step_idx={dec.step_idx} outside Test slice [{test_start_idx}, {test_start_idx + t_test})"
+                )
+            exec_start = local_t + 1
+            # Drift prior holdings through bar local_t (inclusive) before executing the rebalance at exec_start.
+            for d_local in range(filled_until, min(exec_start, t_test)):
+                r_d = ret_test[d_local]
+                r_f_d = float(rf_vec[d_local])
+                r_p_gross = float(np.dot(w_hold_risky, r_d) + w_hold_cash * r_f_d)
+                net_returns[d_local] = r_p_gross
+                denom = max(1.0 + r_p_gross, 1e-8)
+                w_hold_risky = w_hold_risky * (1.0 + r_d) / denom
+                w_hold_cash = w_hold_cash * (1.0 + r_f_d) / denom
+            filled_until = min(exec_start, t_test)
+
+            w_simplex = np.asarray(dec.weights_simplex, dtype=np.float64)
+            assert w_simplex.shape == (n_assets,)
+            c_t = float(np.clip(dec.leverage_c, 0.0, 1.0))
+            w_risky_t = np.ascontiguousarray(c_t * w_simplex, dtype=np.float64)
+            w_cash_t = float(1.0 - c_t)
+
+            two_way_risky = float(np.sum(np.abs(w_risky_t - w_hold_risky)))
+            one_way_to = float(0.5 * (two_way_risky + abs(w_cash_t - w_hold_cash)))
+            tc = float(cost_bps) * 1e-4 * two_way_risky
+
+            sum_sq = float(np.sum(w_simplex * w_simplex))
+            n_eff = float(1.0 / sum_sq) if sum_sq > 1e-12 else 0.0
+
+            step_outputs.append(
+                PortfolioStepOutput(
+                    step_idx=int(dec.step_idx),
+                    weights_simplex=w_simplex,
+                    leverage_c=c_t,
+                    weights_risky=w_risky_t,
+                    cash_weight=w_cash_t,
+                    radius=float(dec.radius),
+                    alpha_t=float(dec.alpha_t),
+                    expected_return=float(dec.expected_return),
+                    ellipsoid_sigma=float(dec.ellipsoid_sigma),
+                    worst_case_loss=float(dec.worst_case_loss),
+                    one_way_turnover=one_way_to,
+                    n_eff=n_eff,
+                    solver_ms=float(dec.solver_ms),
+                    covered_joint=dec.covered_joint,
+                    covered_portfolio_bound=dec.covered_portfolio_bound,
+                )
+            )
+
+            if exec_start < t_test:
+                w_cur_risky = w_risky_t.copy()
+                w_cur_cash = w_cash_t
+                next_exec = (
+                    (int(decisions[dec_idx + 1].step_idx) - int(test_start_idx) + 1)
+                    if dec_idx + 1 < len(decisions)
+                    else t_test
+                )
+                end_local = min(next_exec, t_test)
+                for d_local in range(exec_start, end_local):
+                    r_d = ret_test[d_local]
+                    r_f_d = float(rf_vec[d_local])
+                    r_p_gross = float(np.dot(w_cur_risky, r_d) + w_cur_cash * r_f_d)
+                    r_p_net = (r_p_gross - tc) if d_local == exec_start else r_p_gross
+                    net_returns[d_local] = r_p_net
+                    denom = max(1.0 + r_p_gross, 1e-8)
+                    w_cur_risky = w_cur_risky * (1.0 + r_d) / denom
+                    w_cur_cash = w_cur_cash * (1.0 + r_f_d) / denom
+                w_hold_risky = w_cur_risky
+                w_hold_cash = w_cur_cash
+                filled_until = end_local
+
+        for d_local in range(filled_until, t_test):
             r_d = ret_test[d_local]
-            r_p_gross = float(np.dot(w_cur_risky, r_d) + w_cur_cash * r_f_daily)
-            r_p_net = (r_p_gross - tc) if d_local == local_t else r_p_gross
-            net_returns[d_local] = r_p_net
-
+            r_f_d = float(rf_vec[d_local])
+            r_p_gross = float(np.dot(w_hold_risky, r_d) + w_hold_cash * r_f_d)
+            net_returns[d_local] = r_p_gross
             denom = max(1.0 + r_p_gross, 1e-8)
-            w_cur_risky = w_cur_risky * (1.0 + r_d) / denom
-            w_cur_cash = w_cur_cash * (1.0 + r_f_daily) / denom
-
-        w_hold_risky = w_cur_risky
-        w_hold_cash = w_cur_cash
+            w_hold_risky = w_hold_risky * (1.0 + r_d) / denom
+            w_hold_cash = w_hold_cash * (1.0 + r_f_d) / denom
 
     assert net_returns.shape == (t_test,)
     assert w_hold_risky.shape == (n_assets,)
@@ -499,6 +1095,8 @@ def simulate_daily_mtm_backtest(
     rebalance_every: int,
     cost_bps: float,
     risk_free_annual: float,
+    rf_daily: np.ndarray | None = ...,
+    execution_lag_bars: int = ...,
     initial_weights_risky: np.ndarray | None = ...,
     initial_cash_weight: float | None = ...,
     return_terminal_holdings: Literal[False] = ...,
@@ -514,6 +1112,8 @@ def simulate_daily_mtm_backtest(
     rebalance_every: int,
     cost_bps: float,
     risk_free_annual: float,
+    rf_daily: np.ndarray | None = ...,
+    execution_lag_bars: int = ...,
     initial_weights_risky: np.ndarray | None = ...,
     initial_cash_weight: float | None = ...,
     return_terminal_holdings: Literal[True],
@@ -528,6 +1128,8 @@ def simulate_daily_mtm_backtest(
     rebalance_every: int,
     cost_bps: float,
     risk_free_annual: float,
+    rf_daily: np.ndarray | None = None,
+    execution_lag_bars: int = 0,
     initial_weights_risky: np.ndarray | None = None,
     initial_cash_weight: float | None = None,
     return_terminal_holdings: bool = False,
@@ -540,6 +1142,8 @@ def simulate_daily_mtm_backtest(
         rebalance_every=rebalance_every,
         cost_bps=cost_bps,
         risk_free_annual=risk_free_annual,
+        rf_daily=rf_daily,
+        execution_lag_bars=execution_lag_bars,
         initial_weights_risky=initial_weights_risky,
         initial_cash_weight=initial_cash_weight,
     )
@@ -563,14 +1167,24 @@ def _summarize_backtest_path(
     bootstrap_block_len: int,
     bootstrap_reps: int,
     seed: int,
+    rf_daily: np.ndarray | None = None,
     lw_minvar_capped_excess_ret: np.ndarray | None = None,
+    n_alpha_saturations: int = 0,
+    min_alpha_t: float = 0.0,
+    max_alpha_t: float = 0.0,
+    mean_proj_radius: float = 0.0,
+    mean_joint_radius: float = 0.0,
+    paired_lw_pvalues: Mapping[str, float] | None = None,
+    rw_stepdown_pvalues: Mapping[str, float] | None = None,
+    dsr: float | None = None,
+    mintrl: float | None = None,
 ) -> Stage2BacktestSummary:
     """Compute all mandatory ``Stage2BacktestSummary`` economic, risk, coverage, and p-value metrics."""
     r_net = np.asarray(net_returns, dtype=np.float64)
     n_days = int(r_net.size)
     n_reb = len(step_outputs)
-    r_f_daily = float((1.0 + float(risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
-    excess = r_net - r_f_daily
+    rf_vec = _resolve_rf_daily_vec(n_days, risk_free_annual, rf_daily)
+    excess = r_net - rf_vec
 
     if n_days > 0:
         one_plus = np.maximum(1.0 + r_net, 1e-8)
@@ -628,6 +1242,10 @@ def _summarize_backtest_path(
         ]
         joint_cov = float(np.mean(cov_j_vals)) if cov_j_vals else 0.0
         port_bound_cov = float(np.mean(cov_pb_vals)) if cov_pb_vals else 0.0
+        alphas = [float(s.alpha_t) for s in step_outputs]
+        resolved_min_alpha = float(min(alphas)) if min_alpha_t == 0.0 else float(min_alpha_t)
+        resolved_max_alpha = float(max(alphas)) if max_alpha_t == 0.0 else float(max_alpha_t)
+        resolved_mean_proj = avg_rad if mean_proj_radius == 0.0 else float(mean_proj_radius)
     else:
         avg_to = 0.0
         avg_neff = 0.0
@@ -636,6 +1254,9 @@ def _summarize_backtest_path(
         avg_ms = 0.0
         joint_cov = 0.0
         port_bound_cov = 0.0
+        resolved_min_alpha = float(min_alpha_t)
+        resolved_max_alpha = float(max_alpha_t)
+        resolved_mean_proj = float(mean_proj_radius)
 
     _, pval_ew = ledoit_wolf_sharpe_bootstrap_pvalue(
         excess,
@@ -688,6 +1309,15 @@ def _summarize_backtest_path(
         n_days=n_days,
         n_rebalances=n_reb,
         lw_pval_vs_lw_minvar_capped=pval_lw_capped,
+        n_alpha_saturations=int(n_alpha_saturations),
+        min_alpha_t=resolved_min_alpha,
+        max_alpha_t=resolved_max_alpha,
+        mean_proj_radius=resolved_mean_proj,
+        mean_joint_radius=float(mean_joint_radius),
+        paired_lw_pvalues={str(k): float(v) for k, v in (paired_lw_pvalues or {}).items()},
+        rw_stepdown_pvalues={str(k): float(v) for k, v in (rw_stepdown_pvalues or {}).items()},
+        dsr=dsr,
+        mintrl=mintrl,
     )
 
 
@@ -775,6 +1405,7 @@ def calibrate_causal_projected_1d(
     lambda_div: float = 0.0,
     tau_risk: float | None = None,
     initial_prev_simplex: np.ndarray | None = None,
+    date_idx: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[_RebalanceDecision]]:
     """Run strictly causal 1D projected portfolio conformal calibration and Test rebalance solves.
 
@@ -783,10 +1414,10 @@ def calibrate_causal_projected_1d(
     - [models/TSmodels/Gibbs_Candes_2021_ACI.pdf | pp. 3-4 | Eq. (2)]
     - [models/algo_traiding/Yeh_2025_E2E_Conformal_Calibration.pdf | pp. 6-7, 25]
 
-    At step ``s``, matured 1D projected nonconformity scores are revealed strictly at
-    ``lag = s - horizon_lag`` (``lag + horizon_lag == s``, zero future lookahead) on the actual
-    past optimal simplex weights ``w_lag^*`` computed at step ``lag``. Preserves ``step.joint_radius``
-    for N-D joint ellipsoid coverage evaluation while applying ``r_s^proj`` in SOCP & Leverage Dial.
+    When ``date_idx`` is provided, matured 1D projected nonconformity scores are revealed strictly
+    at ``date_idx[i] + horizon_lag <= date_idx[s]`` (recovering matured scores across purge/embargo gaps).
+    Supports rebalance-aligned score pooling (``cfg.align_proj_rebalance_cadence``), delayed residue-class
+    Radius-Space Conformal PID (``cfg.use_radius_pid``), and dual-radius decoupling for ``shrunk_mu``.
     """
     t_len = len(steps_slice)
     if len(covs_slice) != t_len:
@@ -802,6 +1433,14 @@ def calibrate_causal_projected_1d(
             f"Shape mismatch across mu_slice={mu_arr.shape}, y_fun_slice={y_arr.shape}, "
             f"valid_mask_slice={vm_arr.shape}"
         )
+
+    date_arr: np.ndarray | None = None
+    if date_idx is not None:
+        date_arr = np.asarray(date_idx, dtype=np.int64)
+        if date_arr.ndim != 1 or date_arr.shape[0] != t_len:
+            raise ValueError(f"Expected 1D date_idx of shape ({t_len},), got {date_arr.shape}")
+        if t_len > 1 and np.any(np.diff(date_arr) < 0):
+            raise ValueError("date_idx must be non-decreasing")
 
     ret_arr: np.ndarray | None = None
     if daily_ret_slice is not None:
@@ -860,6 +1499,8 @@ def calibrate_causal_projected_1d(
                         solver_ms=0.0,
                         covered_joint=None,
                         covered_portfolio_bound=None,
+                        joint_radius=float(step.joint_radius),
+                        alpha_saturated=bool(step.alpha_saturated),
                     )
                 )
                 continue
@@ -910,6 +1551,8 @@ def calibrate_causal_projected_1d(
                     solver_ms=res.solver_ms,
                     covered_joint=cov_j_joint,
                     covered_portfolio_bound=cov_pb_joint,
+                    joint_radius=float(step.joint_radius),
+                    alpha_saturated=bool(step.alpha_saturated),
                 )
             )
             w_prev_simplex = res.weights_simplex
@@ -922,15 +1565,22 @@ def calibrate_causal_projected_1d(
     is_factor_cov = np.zeros(t_len, dtype=bool)
     cov_sample_count = np.zeros(t_len, dtype=np.int64)
     r_proj_applied = np.full(t_len, np.nan, dtype=np.float64)
+    is_rebalance_step = np.zeros(t_len, dtype=bool)
     past_w_opt: list[np.ndarray | None] = [None] * t_len
 
     min_req = max(2, int(cfg.min_cov_samples))
     burnin_req = max(int(cfg.min_score_burnin), min_req)
     alpha_init = float(np.clip(cfg.alpha, cfg.alpha_min, cfg.alpha_max))
     alpha_proj_curr = alpha_init
+    use_pid = bool(cfg.use_radius_pid)
+    pid_lr = float(cfg.radius_pid_lr)
+    pid_u = np.zeros(h_lag, dtype=np.float64)
+    align_cadence = bool(cfg.align_proj_rebalance_cadence)
+    decouple_mu = bool(cfg.mean_mode == "shrunk_mu" and cfg.decouple_shrunk_mu_radius)
     entered_factor_regime = False
     w_warm_cur: np.ndarray | None = None
     w_last_test_reb: np.ndarray | None = w_prev_simplex.copy() if w_prev_simplex is not None else None
+    next_reveal = 0
 
     for s in range(t_len):
         active_s = vm_arr[s] & np.isfinite(mu_arr[s])
@@ -939,13 +1589,25 @@ def calibrate_causal_projected_1d(
         if is_fac_s and not entered_factor_regime:
             entered_factor_regime = True
             alpha_proj_curr = alpha_init
+            pid_u.fill(0.0)
 
-        # 1. Reveal matured 1D projected score strictly at lag = s - h_lag (lag + h_lag == s, zero lookahead).
-        lag = s - h_lag
-        if lag >= 0:
+        # 1. Reveal matured 1D projected scores strictly satisfying maturity (zero future lookahead).
+        if date_arr is None:
+            lag_single = s - h_lag
+            reveal_indices = [lag_single] if lag_single >= 0 else []
+        else:
+            reveal_indices = []
+            s_date = int(date_arr[s])
+            while next_reveal < s and int(date_arr[next_reveal]) + h_lag <= s_date:
+                reveal_indices.append(next_reveal)
+                next_reveal += 1
+
+        for lag in reveal_indices:
             w_lag = past_w_opt[lag]
             obs_lag = vm_arr[lag] & np.isfinite(y_arr[lag]) & np.isfinite(mu_arr[lag])
             obs_valid_buf[lag] = obs_lag
+            if align_cadence and not bool(is_rebalance_step[lag]):
+                continue
             if w_lag is not None and bool(np.any(obs_lag)) and float(np.sum(w_lag[obs_lag])) > 1e-8:
                 w_eval = np.where(obs_lag, w_lag, 0.0)
                 w_sum = float(np.sum(w_eval))
@@ -957,34 +1619,41 @@ def calibrate_causal_projected_1d(
                 z_lag = (float(np.dot(w_eval, mu_clean_lag)) - float(np.dot(w_eval, y_clean_lag))) / denom_lag
                 z_proj_scores[lag] = z_lag
                 z_proj_valid[lag] = True
-                if (
-                    cfg.aci_gamma > 0.0
-                    and math.isfinite(r_proj_applied[lag])
-                    and (bool(is_factor_cov[lag]) or not is_fac_s)
-                ):
+                if math.isfinite(r_proj_applied[lag]) and (bool(is_factor_cov[lag]) or not is_fac_s):
                     err_lag = 1.0 if z_lag > r_proj_applied[lag] else 0.0
-                    alpha_proj_curr = float(
-                        np.clip(
-                            alpha_proj_curr + cfg.aci_gamma * (cfg.alpha - err_lag),
-                            cfg.alpha_min,
-                            cfg.alpha_max,
+                    if use_pid:
+                        r_cls = (int(date_arr[lag]) if date_arr is not None else lag) % h_lag
+                        pid_u[r_cls] = float(
+                            np.clip(pid_u[r_cls] + pid_lr * (err_lag - cfg.alpha), -5.0, 20.0)
                         )
-                    )
+                    elif cfg.aci_gamma > 0.0:
+                        alpha_proj_curr = float(
+                            np.clip(
+                                alpha_proj_curr + cfg.aci_gamma * (cfg.alpha - err_lag),
+                                cfg.alpha_min,
+                                cfg.alpha_max,
+                            )
+                        )
 
         # 2. Calibrate step-s 1D projected conformal quantile / superquantile over causal_calibration_indices.
         step_s = steps_slice[s]
+        base_alpha = alpha_init if use_pid else alpha_proj_curr
         if cal_level == "Cal-5":
             alpha_step = float(
                 np.clip(
-                    alpha_proj_curr * math.exp(-cfg.exo_aci_kappa * max(float(step_s.exo_shock_z), 0.0)),
+                    base_alpha * math.exp(-cfg.exo_aci_kappa * max(float(step_s.exo_shock_z), 0.0)),
                     cfg.alpha_min,
                     cfg.alpha_max,
                 )
             )
         else:
-            alpha_step = alpha_proj_curr
+            alpha_step = base_alpha
 
-        cal_idx = causal_calibration_indices(s, h_lag, cfg.cal_window, min_idx=0)
+        alpha_sat_s = bool(
+            (alpha_step <= float(cfg.alpha_min) + 1e-12) or (alpha_step >= float(cfg.alpha_max) - 1e-12)
+        )
+
+        cal_idx = causal_calibration_indices(s, h_lag, cfg.cal_window, min_idx=0, date_idx=date_arr)
         if cal_idx.size > 0 and bool(np.any(active_s)):
             v_act_s = obs_valid_buf[cal_idx][:, active_s]
             cov_sample_count[s] = int(np.sum(np.any(v_act_s, axis=1)))
@@ -1010,13 +1679,18 @@ def calibrate_causal_projected_1d(
             else:
                 r_raw = float(stats.norm.pdf(z_q) / max(alpha_step, 1e-6))
 
-        r_proj_s = max(float(r_raw), 0.25)
+        if use_pid:
+            s_cls = (int(date_arr[s]) if date_arr is not None else s) % h_lag
+            r_proj_s = max(float(r_raw) + float(pid_u[s_cls]), 0.0)
+        else:
+            r_proj_s = max(float(r_raw), 0.0)
         r_proj_applied[s] = r_proj_s
         step_applied = dataclasses.replace(
             step_s,
             radius=r_proj_s,
             alpha_t=alpha_step,
             n_cal_samples=int(pool_idx.size),
+            alpha_saturated=alpha_sat_s,
         )
 
         # 3. Solve step-s optimal simplex weight w_s^* and build Test rebalance decisions.
@@ -1031,8 +1705,13 @@ def calibrate_causal_projected_1d(
                 )
                 if need_warm_solve:
                     w_warm_prev = _project_prev_simplex_to_active(w_warm_cur, active_s)
+                    step_warm = (
+                        dataclasses.replace(step_applied, radius=float(cfg.markowitz_risk_aversion))
+                        if decouple_mu
+                        else step_applied
+                    )
                     res_warm = solve_calibration_portfolio_step(
-                        step_applied,
+                        step_warm,
                         covs_slice[s],
                         mu_arr[s],
                         active_mask_t=active_s,
@@ -1046,7 +1725,10 @@ def calibrate_causal_projected_1d(
                         init_w=w_warm_prev,
                     )
                     w_warm_cur = res_warm.weights_simplex
-                past_w_opt[s] = w_warm_cur
+                    is_rebalance_step[s] = True
+                    past_w_opt[s] = w_warm_cur
+                elif not align_cadence:
+                    past_w_opt[s] = w_warm_cur
         else:
             local_t = s - offset
             if local_t % h_reb == 0:
@@ -1064,6 +1746,8 @@ def calibrate_causal_projected_1d(
                             solver_ms=0.0,
                             covered_joint=None,
                             covered_portfolio_bound=None,
+                            joint_radius=float(step_s.joint_radius),
+                            alpha_saturated=alpha_sat_s,
                         )
                     )
                     past_w_opt[s] = None
@@ -1073,19 +1757,46 @@ def calibrate_causal_projected_1d(
                         if (prev_reb_s is not None and ret_arr is not None)
                         else _project_prev_simplex_to_active(w_prev_simplex, active_s)
                     )
-                    res = solve_calibration_portfolio_step(
-                        step_applied,
-                        covs_slice[s],
-                        mu_arr[s],
-                        active_mask_t=active_s,
-                        cfg=cfg,
-                        w_prev=w_prev_eff,
-                        mode_override=mode_override,
-                        lambda_tc=lambda_tc,
-                        lambda_div=lambda_div,
-                        tau_risk=tau_risk,
-                        init_w=w_prev_eff,
-                    )
+                    if decouple_mu:
+                        # Dual-radius decoupling: solve inner simplex weights with fixed risk-aversion scale
+                        # decoupled from post-decision 1D scalar certificate r_proj_s.
+                        step_inner = dataclasses.replace(step_applied, radius=float(cfg.markowitz_risk_aversion))
+                        res = solve_calibration_portfolio_step(
+                            step_inner,
+                            covs_slice[s],
+                            mu_arr[s],
+                            active_mask_t=active_s,
+                            cfg=cfg,
+                            w_prev=w_prev_eff,
+                            mode_override=mode_override,
+                            lambda_tc=lambda_tc,
+                            lambda_div=lambda_div,
+                            tau_risk=None,
+                            init_w=w_prev_eff,
+                        )
+                        lev_c, wc_loss = compute_leverage_dial(
+                            float(res.expected_return),
+                            float(res.ellipsoid_sigma),
+                            float(r_proj_s),
+                            tau_risk=float(tau_risk) if tau_risk is not None else None,
+                            c_min=cfg.c_min,
+                        )
+                    else:
+                        res = solve_calibration_portfolio_step(
+                            step_applied,
+                            covs_slice[s],
+                            mu_arr[s],
+                            active_mask_t=active_s,
+                            cfg=cfg,
+                            w_prev=w_prev_eff,
+                            mode_override=mode_override,
+                            lambda_tc=lambda_tc,
+                            lambda_div=lambda_div,
+                            tau_risk=tau_risk,
+                            init_w=w_prev_eff,
+                        )
+                        wc_loss = float(res.worst_case_loss)
+                        lev_c = float(res.leverage_c)
 
                     has_target = bool(np.any(active_s & np.isfinite(y_arr[s])))
                     cov_j: bool | None = None
@@ -1105,22 +1816,25 @@ def calibrate_causal_projected_1d(
                         _RebalanceDecision(
                             step_idx=int(step_applied.step_idx),
                             weights_simplex=res.weights_simplex,
-                            leverage_c=res.leverage_c,
+                            leverage_c=lev_c,
                             radius=float(step_applied.radius),
                             alpha_t=float(step_applied.alpha_t),
                             expected_return=res.expected_return,
                             ellipsoid_sigma=res.ellipsoid_sigma,
-                            worst_case_loss=res.worst_case_loss,
+                            worst_case_loss=wc_loss,
                             solver_ms=res.solver_ms,
                             covered_joint=cov_j,
                             covered_portfolio_bound=cov_pb,
+                            joint_radius=float(step_s.joint_radius),
+                            alpha_saturated=alpha_sat_s,
                         )
                     )
                     w_prev_simplex = res.weights_simplex
                     prev_reb_s = s
                     w_last_test_reb = res.weights_simplex
+                    is_rebalance_step[s] = True
                     past_w_opt[s] = res.weights_simplex
-            else:
+            elif not align_cadence:
                 past_w_opt[s] = _project_prev_simplex_to_active(w_last_test_reb, active_s)
 
     return r_proj_applied, decisions
@@ -1146,6 +1860,7 @@ def _build_stage2_rebalance_decisions(
     covs_all: Sequence[WoodburyFactorCovariance] | None = None,
     horizon_lag: int | None = None,
     warmup_start_idx: int = 0,
+    date_idx_all: np.ndarray | None = None,
 ) -> list[_RebalanceDecision]:
     """Solve Stage 2 rebalance weights across ``Test`` at cadence ``rebalance_every``."""
     t_test = len(steps_test)
@@ -1160,6 +1875,7 @@ def _build_stage2_rebalance_decisions(
     if cfg.radius_mode == "projected_1d" and resolved_mode == "socp" and cal_level in ("Cal-3", "Cal-4", "Cal-5"):
         if steps_all is not None and covs_all is not None:
             w_start = int(warmup_start_idx)
+            date_slice = date_idx_all[w_start:] if date_idx_all is not None else None
             _, proj_decisions = calibrate_causal_projected_1d(
                 steps_all,
                 covs_all,
@@ -1176,9 +1892,11 @@ def _build_stage2_rebalance_decisions(
                 lambda_div=lambda_div,
                 tau_risk=tau_risk,
                 initial_prev_simplex=initial_prev_simplex,
+                date_idx=date_slice,
             )
             return proj_decisions
         end_idx = int(test_start_idx) + t_test
+        date_slice_te = date_idx_all[test_start_idx:end_idx] if date_idx_all is not None else None
         _, proj_decisions = calibrate_causal_projected_1d(
             steps_test,
             covs_test,
@@ -1195,6 +1913,7 @@ def _build_stage2_rebalance_decisions(
             lambda_div=lambda_div,
             tau_risk=tau_risk,
             initial_prev_simplex=initial_prev_simplex,
+            date_idx=date_slice_te,
         )
         return proj_decisions
 
@@ -1227,6 +1946,8 @@ def _build_stage2_rebalance_decisions(
                     solver_ms=0.0,
                     covered_joint=None,
                     covered_portfolio_bound=None,
+                    joint_radius=float(step.joint_radius),
+                    alpha_saturated=bool(step.alpha_saturated),
                 )
             )
             continue
@@ -1277,6 +1998,8 @@ def _build_stage2_rebalance_decisions(
                 solver_ms=res.solver_ms,
                 covered_joint=cov_j,
                 covered_portfolio_bound=cov_pb,
+                joint_radius=float(step.joint_radius),
+                alpha_saturated=bool(step.alpha_saturated),
             )
         )
         w_prev_simplex = res.weights_simplex
@@ -1454,6 +2177,7 @@ def _build_classical_baseline_decisions(
     cfg: Stage2Config,
     gjr_sigma_all: np.ndarray | None = None,
     ewma20_sigma_all: np.ndarray | None = None,
+    date_idx_all: np.ndarray | None = None,
 ) -> list[_RebalanceDecision]:
     """Solve causal classical portfolio baselines using ``causal_calibration_indices(t, 1, cfg.cal_window)``."""
     n_assets = daily_ret_all.shape[1]
@@ -1496,8 +2220,11 @@ def _build_classical_baseline_decisions(
             continue
 
         t0 = time.perf_counter()
-        cal_idx = causal_calibration_indices(global_t, 1, cfg.cal_window, min_idx=0)
-        assert np.all(cal_idx + 1 <= global_t)
+        cal_idx = causal_calibration_indices(global_t, 1, cfg.cal_window, min_idx=0, date_idx=date_idx_all)
+        if date_idx_all is not None:
+            assert np.all(date_idx_all[cal_idx] + 1 <= date_idx_all[global_t])
+        else:
+            assert np.all(cal_idx + 1 <= global_t)
         m_act = int(act_idx.size)
 
         if baseline_name == "equal_weight_1_n" or m_act == 1:
@@ -1763,7 +2490,26 @@ def _extract_initial_holdings(
     strategy_name: str,
     cost_bps: float,
     n_assets: int,
+    *,
+    holdings_by_ticker: Mapping[Any, Any] | None = None,
+    tickers: Sequence[str] | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
+    if tickers is not None and holdings_by_ticker is not None:
+        tk_key = (str(strategy_name), float(cost_bps))
+        tk_entry = holdings_by_ticker.get(tk_key)
+        if tk_entry is None:
+            tk_entry = holdings_by_ticker.get(f"{strategy_name}::{float(cost_bps)}")
+        if isinstance(tk_entry, Mapping) and isinstance(tk_entry.get("weights_risky"), Mapping):
+            w_by_sym = tk_entry["weights_risky"]
+            w_vec = np.zeros(n_assets, dtype=np.float64)
+            for idx, sym in enumerate(tickers):
+                val = w_by_sym.get(str(sym).strip().upper(), 0.0)
+                if math.isfinite(float(val)):
+                    w_vec[idx] = float(val)
+            c_raw = tk_entry.get("cash_weight")
+            c_val = float(c_raw) if (c_raw is not None and math.isfinite(float(c_raw))) else None
+            return np.ascontiguousarray(w_vec, dtype=np.float64), c_val
+
     if holdings_map is None:
         return None, None
     key = (str(strategy_name), float(cost_bps))
@@ -1792,7 +2538,22 @@ def _extract_initial_prev_simplex(
     prev_simplex_map: Mapping[str, Any] | None,
     strategy_name: str,
     n_assets: int,
+    *,
+    prev_simplex_by_ticker: Mapping[str, Mapping[str, float]] | None = None,
+    tickers: Sequence[str] | None = None,
 ) -> np.ndarray | None:
+    if tickers is not None and prev_simplex_by_ticker is not None:
+        sym_map = prev_simplex_by_ticker.get(str(strategy_name))
+        if isinstance(sym_map, Mapping):
+            w_vec = np.zeros(n_assets, dtype=np.float64)
+            for idx, sym in enumerate(tickers):
+                val = sym_map.get(str(sym).strip().upper(), 0.0)
+                if math.isfinite(float(val)):
+                    w_vec[idx] = max(float(val), 0.0)
+            tot = float(np.sum(w_vec))
+            if tot > 1e-8:
+                return np.ascontiguousarray(w_vec / tot, dtype=np.float64)
+
     if prev_simplex_map is None:
         return None
     raw = prev_simplex_map.get(str(strategy_name))
@@ -1802,6 +2563,224 @@ def _extract_initial_prev_simplex(
     if arr.shape != (n_assets,) or not np.all(np.isfinite(arr)):
         return None
     return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _apply_multiplicity_metrics(
+    summaries: list[dict[str, Any]],
+    excess_by_key: Mapping[tuple[str, float], np.ndarray],
+    *,
+    rf_daily_vec: np.ndarray,
+    bootstrap_block_len: int,
+    bootstrap_reps: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Attach paired LW p-values, Romano-Wolf stepdown FWER p-values, and DSR/MinTRL per cost level."""
+    by_cost: dict[float, list[int]] = {}
+    for idx, rec in enumerate(summaries):
+        c_bps = float(rec["cost_bps"])
+        by_cost.setdefault(c_bps, []).append(idx)
+
+    mt_report: dict[str, Any] = {}
+    paired_specs: tuple[tuple[str, str, str], ...] = (
+        ("Port-3_lora_cal4", "Port-3", "vs_Port-3"),
+        ("Port-5", "Port-4", "vs_Port-4"),
+        ("Port-4", "Port-3", "vs_Port-3"),
+        ("Port-3", "Port-0", "vs_Port-0"),
+    )
+
+    for c_bps, idxs in sorted(by_cost.items()):
+        names_at_cost = {str(summaries[i]["strategy_name"]): i for i in idxs}
+        n_trials = max(1, len(idxs))
+        sr_daily_list: list[float] = []
+        for i in idxs:
+            s_name = str(summaries[i]["strategy_name"])
+            ex_vec = excess_by_key[(s_name, c_bps)]
+            if ex_vec.size >= 2:
+                sd = float(np.std(ex_vec, ddof=1))
+                if math.isfinite(sd) and sd > 1e-12:
+                    sr_daily_list.append(float(np.mean(ex_vec)) / sd)
+        sr_std_daily = float(np.std(sr_daily_list, ddof=1)) if len(sr_daily_list) >= 2 else None
+
+        # DSR & MinTRL per strategy at this cost_bps.
+        for i in idxs:
+            s_name = str(summaries[i]["strategy_name"])
+            ex_vec = excess_by_key[(s_name, c_bps)]
+            dsr_val, mintrl_val = compute_dsr_and_mintrl(
+                ex_vec,
+                n_trials=n_trials,
+                sr_trials_std_daily=sr_std_daily,
+                rf_daily=0.0,
+            )
+            summaries[i]["dsr"] = None if dsr_val is None else float(dsr_val)
+            summaries[i]["mintrl"] = None if mintrl_val is None else float(mintrl_val)
+            summaries[i]["paired_lw_pvalues"] = {}
+            summaries[i]["rw_stepdown_pvalues"] = {}
+
+        # Paired studentized circular block-bootstrap LW tests.
+        paired_out: dict[str, dict[str, float]] = {}
+        for idx_p, (strat_a, strat_b, label) in enumerate(paired_specs):
+            if strat_a in names_at_cost and strat_b in names_at_cost:
+                ex_a = excess_by_key[(strat_a, c_bps)]
+                ex_b = excess_by_key[(strat_b, c_bps)]
+                d_sr, p_val = ledoit_wolf_sharpe_bootstrap_pvalue(
+                    ex_a,
+                    ex_b,
+                    block_len=bootstrap_block_len,
+                    n_boot=bootstrap_reps,
+                    seed=seed + 101 + idx_p * 13,
+                )
+                summaries[names_at_cost[strat_a]]["paired_lw_pvalues"][label] = float(p_val)
+                paired_out[f"{strat_a}_vs_{strat_b}"] = {"delta_sharpe": float(d_sr), "pvalue": float(p_val)}
+
+        # Romano-Wolf stepdown against EW and LW-MinVar-Capped.
+        rw_out: dict[str, dict[str, float]] = {}
+        for ref_name, rw_key, s_off in (
+            ("equal_weight_1_n", "vs_ew", 211),
+            ("ledoit_wolf_min_var_capped", "vs_lw_minvar_capped", 311),
+        ):
+            if ref_name not in names_at_cost:
+                continue
+            ref_ex = excess_by_key[(ref_name, c_bps)]
+            cands = {
+                str(summaries[i]["strategy_name"]): excess_by_key[(str(summaries[i]["strategy_name"]), c_bps)]
+                for i in idxs
+                if str(summaries[i]["strategy_name"]) != ref_name
+            }
+            if cands:
+                p_rw = romano_wolf_stepdown_pvalues(
+                    cands,
+                    ref_ex,
+                    block_len=bootstrap_block_len,
+                    n_boot=bootstrap_reps,
+                    seed=seed + s_off,
+                )
+                for s_name, pv in p_rw.items():
+                    summaries[names_at_cost[s_name]]["rw_stepdown_pvalues"][rw_key] = float(pv)
+                summaries[names_at_cost[ref_name]]["rw_stepdown_pvalues"][rw_key] = 1.0
+                rw_out[rw_key] = {k: float(v) for k, v in p_rw.items()}
+
+        mt_report[f"{c_bps:g}bps"] = {
+            "n_trials": int(n_trials),
+            "sr_trials_std_daily": None if sr_std_daily is None else float(sr_std_daily),
+            "n_days": int(rf_daily_vec.size),
+            "paired_lw": paired_out,
+            "romano_wolf_stepdown": rw_out,
+        }
+    return mt_report
+
+
+def _stitch_optional_panel_3way(
+    val2_arr: np.ndarray | torch.Tensor | None,
+    emb_arr: np.ndarray | torch.Tensor | None,
+    test_arr: np.ndarray | torch.Tensor | None,
+    *,
+    t_val2: int,
+    t_emb: int,
+    t_test: int,
+    name: str,
+) -> np.ndarray | None:
+    if val2_arr is None and test_arr is None:
+        return None
+    if val2_arr is None or test_arr is None:
+        raise ValueError(f"Both val2_{name} and test_{name} must be provided together (or both None)")
+    v2 = _as_float64(val2_arr)
+    te = _as_float64(test_arr)
+    if v2.shape[0] != t_val2 or te.shape[0] != t_test or v2.shape[1:] != te.shape[1:]:
+        raise ValueError(f"Incompatible shapes for val2_{name}={v2.shape} and test_{name}={te.shape}")
+    if t_emb <= 0:
+        return np.ascontiguousarray(np.concatenate([v2, te], axis=0), dtype=np.float64)
+    if emb_arr is not None:
+        em = _as_float64(emb_arr)
+        if em.shape[0] != t_emb or em.shape[1:] != v2.shape[1:]:
+            raise ValueError(f"Incompatible shape for embargo_{name}={em.shape}; expected ({t_emb}, {v2.shape[1:]})")
+    else:
+        em = np.repeat(v2[-1:], t_emb, axis=0) if name == "sigma_panel" else np.zeros((t_emb, *v2.shape[1:]), dtype=np.float64)
+    return np.ascontiguousarray(np.concatenate([v2, em, te], axis=0), dtype=np.float64)
+
+
+def _compute_decision_telemetry(decs: Sequence[_RebalanceDecision]) -> dict[str, int | float]:
+    if not decs:
+        return {
+            "n_alpha_saturations": 0,
+            "min_alpha_t": 0.0,
+            "max_alpha_t": 0.0,
+            "mean_proj_radius": 0.0,
+            "mean_joint_radius": 0.0,
+        }
+    alphas = [float(d.alpha_t) for d in decs]
+    radii = [float(d.radius) for d in decs]
+    j_radii = [float(d.joint_radius) for d in decs]
+    return {
+        "n_alpha_saturations": int(sum(1 for d in decs if bool(d.alpha_saturated))),
+        "min_alpha_t": float(min(alphas)),
+        "max_alpha_t": float(max(alphas)),
+        "mean_proj_radius": float(np.mean(radii)),
+        "mean_joint_radius": float(np.mean(j_radii)),
+    }
+
+
+def _resolve_date_idx_all(
+    *,
+    t_val2: int,
+    t_emb: int,
+    t_test: int,
+    calendar_gap_bars: int,
+    val2_date_idx: np.ndarray | None,
+    embargo_date_idx: np.ndarray | None,
+    test_date_idx: np.ndarray | None,
+) -> np.ndarray | None:
+    if val2_date_idx is not None and test_date_idx is not None:
+        v2_d = np.asarray(val2_date_idx, dtype=np.int64)
+        te_d = np.asarray(test_date_idx, dtype=np.int64)
+        if v2_d.shape != (t_val2,) or te_d.shape != (t_test,):
+            raise ValueError(f"date_idx shape mismatch: val2={v2_d.shape}, test={te_d.shape}")
+        if t_emb > 0:
+            if embargo_date_idx is not None:
+                em_d = np.asarray(embargo_date_idx, dtype=np.int64)
+                if em_d.shape != (t_emb,):
+                    raise ValueError(f"embargo_date_idx shape {em_d.shape} != ({t_emb},)")
+            else:
+                em_d = np.arange(int(v2_d[-1]) + 1, int(v2_d[-1]) + 1 + t_emb, dtype=np.int64)
+            out = np.ascontiguousarray(np.concatenate([v2_d, em_d, te_d], axis=0), dtype=np.int64)
+        else:
+            out = np.ascontiguousarray(np.concatenate([v2_d, te_d], axis=0), dtype=np.int64)
+        if out.size > 1 and np.any(np.diff(out) < 0):
+            raise ValueError("Combined date_idx must be non-decreasing")
+        return out
+    if val2_date_idx is not None or test_date_idx is not None:
+        raise ValueError("Both val2_date_idx and test_date_idx must be provided together (or both None)")
+    if int(calendar_gap_bars) > 0:
+        gap = int(calendar_gap_bars)
+        v2_d = np.arange(0, t_val2, dtype=np.int64)
+        if t_emb > 0:
+            em_d = np.arange(t_val2, t_val2 + t_emb, dtype=np.int64)
+            te_d = np.arange(t_val2 + t_emb, t_val2 + t_emb + t_test, dtype=np.int64)
+            return np.ascontiguousarray(np.concatenate([v2_d, em_d, te_d], axis=0), dtype=np.int64)
+        te_d = np.arange(t_val2 + gap, t_val2 + gap + t_test, dtype=np.int64)
+        return np.ascontiguousarray(np.concatenate([v2_d, te_d], axis=0), dtype=np.int64)
+    if t_emb > 0:
+        return np.arange(0, t_val2 + t_emb + t_test, dtype=np.int64)
+    return None
+
+
+def _extend_rf_daily_for_mtm(
+    rf_daily: np.ndarray | None,
+    *,
+    t_test: int,
+    n_mtm_days: int,
+    risk_free_annual: float,
+) -> np.ndarray:
+    if rf_daily is None:
+        return _resolve_rf_daily_vec(n_mtm_days, risk_free_annual, None)
+    arr = np.asarray(rf_daily, dtype=np.float64)
+    if arr.ndim != 1 or not np.all(np.isfinite(arr)):
+        raise ValueError(f"rf_daily must be a finite 1D array, got shape {arr.shape}")
+    if arr.size == n_mtm_days:
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    if arr.size == t_test and n_mtm_days > t_test:
+        pad = np.full(n_mtm_days - t_test, float(arr[-1]), dtype=np.float64)
+        return np.ascontiguousarray(np.concatenate([arr, pad], axis=0), dtype=np.float64)
+    raise ValueError(f"rf_daily length {arr.size} must match t_test={t_test} or n_mtm_days={n_mtm_days}")
 
 
 def run_stage2_ablation_backtest(
@@ -1818,6 +2797,28 @@ def run_stage2_ablation_backtest(
     test_msg_vol: np.ndarray | torch.Tensor | None = None,
     val2_h_repr: np.ndarray | torch.Tensor | None = None,
     test_h_repr: np.ndarray | torch.Tensor | None = None,
+    val1_out: Stage1Output | None = None,
+    val1_targets: np.ndarray | torch.Tensor | None = None,
+    val1_valid_mask: np.ndarray | torch.Tensor | None = None,
+    val1_sigma_panel: np.ndarray | torch.Tensor | None = None,
+    val1_msg_vol: np.ndarray | torch.Tensor | None = None,
+    val1_h_repr: np.ndarray | torch.Tensor | None = None,
+    val1_date_idx: np.ndarray | None = None,
+    embargo_out: Stage1Output | None = None,
+    embargo_targets: np.ndarray | torch.Tensor | None = None,
+    embargo_valid_mask: np.ndarray | torch.Tensor | None = None,
+    embargo_sigma_panel: np.ndarray | torch.Tensor | None = None,
+    embargo_msg_vol: np.ndarray | torch.Tensor | None = None,
+    embargo_h_repr: np.ndarray | torch.Tensor | None = None,
+    embargo_date_idx: np.ndarray | None = None,
+    val2_date_idx: np.ndarray | None = None,
+    test_date_idx: np.ndarray | None = None,
+    calendar_gap_bars: int = 0,
+    include_trailing_mtm: bool = False,
+    tickers: Sequence[str] | None = None,
+    delisting_haircut_map: Mapping[str, float] | None = None,
+    exit_taxonomy: Mapping[str, Any] | None = None,
+    rf_daily: np.ndarray | None = None,
     cal_levels: Sequence[CalibrationLevel] = CALIBRATION_LEVELS,
     port_levels: Sequence[PortfolioLevel] = ("Port-0", "Port-1", "Port-2", "Port-3", "Port-4"),
     include_baselines: bool = True,
@@ -1846,35 +2847,121 @@ def run_stage2_ablation_backtest(
     if t_val2 < 1 or t_test < 1:
         raise ValueError(f"Require non-empty Val-2 and Test splits, got T_val2={t_val2}, T_test={t_test}")
 
+    tickers_norm: list[str] | None = None
+    if tickers is not None:
+        tickers_norm = [str(sym).strip().upper() for sym in tickers]
+        if len(tickers_norm) != n_assets:
+            raise ValueError(f"len(tickers)={len(tickers_norm)} does not match n_assets={n_assets}")
+
     v2_vm = _as_bool_mask(val2_out.valid_mask, (t_val2, n_assets))
     te_vm = _as_bool_mask(test_out.valid_mask, (t_test, n_assets))
 
-    # Stitch [Val-2, Test] chronologically so Val-2 warms up causal calibration into Test.
-    t_total = t_val2 + t_test
-    test_start_idx = t_val2
+    # Optional inference-only embargo block between Val-2 and Test (NEVER used for LoRA fitting).
+    t_emb = 0
+    if embargo_out is not None:
+        if embargo_targets is None:
+            raise ValueError("embargo_targets must be provided when embargo_out is provided")
+        em_q = _as_float64(embargo_out.q_hat)
+        em_sig_h = _as_float64(embargo_out.sigma_h)
+        em_y = _as_float64(embargo_targets)
+        if em_q.ndim != 4 or em_q.shape[1:] != (n_assets, h_len, q_len):
+            raise ValueError(f"embargo q_hat shape mismatch: {em_q.shape} vs (*, {n_assets}, {h_len}, {q_len})")
+        t_emb = int(em_q.shape[0])
+        if em_sig_h.shape != (t_emb, n_assets, h_len) or em_y.shape != (t_emb, n_assets, h_len):
+            raise ValueError(f"embargo sigma_h/targets shape mismatch for t_emb={t_emb}")
+        em_vm = _as_bool_mask(
+            embargo_valid_mask if embargo_valid_mask is not None else embargo_out.valid_mask,
+            (t_emb, n_assets),
+        )
+        q_cat = np.concatenate([v2_q, em_q, te_q], axis=0)
+        sig_h_cat = np.concatenate([v2_sig_h, em_sig_h, te_sig_h], axis=0)
+        y_cat = np.concatenate([v2_y, em_y, te_y], axis=0)
+        vm_cat = np.concatenate([v2_vm, em_vm, te_vm], axis=0)
+    else:
+        q_cat = np.concatenate([v2_q, te_q], axis=0)
+        sig_h_cat = np.concatenate([v2_sig_h, te_sig_h], axis=0)
+        y_cat = np.concatenate([v2_y, te_y], axis=0)
+        vm_cat = np.concatenate([v2_vm, te_vm], axis=0)
+
+    # Stitch [Val-2, (Embargo,) Test] chronologically so causal states warm up into Test.
+    t_total = t_val2 + t_emb + t_test
+    test_start_idx = t_val2 + t_emb
     stitched_out = Stage1Output(
-        q_hat=torch.from_numpy(np.concatenate([v2_q, te_q], axis=0)),
-        sigma_h=torch.from_numpy(np.concatenate([v2_sig_h, te_sig_h], axis=0)),
-        valid_mask=torch.from_numpy(np.concatenate([v2_vm, te_vm], axis=0)),
+        q_hat=torch.from_numpy(q_cat),
+        sigma_h=torch.from_numpy(sig_h_cat),
+        valid_mask=torch.from_numpy(vm_cat),
     )
-    targets_all = np.ascontiguousarray(np.concatenate([v2_y, te_y], axis=0), dtype=np.float64)
-    valid_mask_all = np.ascontiguousarray(np.concatenate([v2_vm, te_vm], axis=0), dtype=bool)
+    targets_all = np.ascontiguousarray(y_cat, dtype=np.float64)
+    valid_mask_all = np.ascontiguousarray(vm_cat, dtype=bool)
     assert targets_all.shape == (t_total, n_assets, h_len)
     assert valid_mask_all.shape == (t_total, n_assets)
 
-    sigma_panel_all = _stitch_optional_panel(
-        val2_sigma_panel, test_sigma_panel, t_val2=t_val2, t_test=t_test, name="sigma_panel"
+    date_idx_all = _resolve_date_idx_all(
+        t_val2=t_val2,
+        t_emb=t_emb,
+        t_test=t_test,
+        calendar_gap_bars=int(calendar_gap_bars),
+        val2_date_idx=val2_date_idx,
+        embargo_date_idx=embargo_date_idx,
+        test_date_idx=test_date_idx,
     )
-    msg_vol_all = _stitch_optional_panel(
-        val2_msg_vol, test_msg_vol, t_val2=t_val2, t_test=t_test, name="msg_vol"
+
+    sigma_panel_all = _stitch_optional_panel_3way(
+        val2_sigma_panel, embargo_sigma_panel, test_sigma_panel,
+        t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="sigma_panel",
     )
-    h_repr_all = _stitch_optional_panel(
-        val2_h_repr, test_h_repr, t_val2=t_val2, t_test=t_test, name="h_repr"
+    msg_vol_all = _stitch_optional_panel_3way(
+        val2_msg_vol, embargo_msg_vol, test_msg_vol,
+        t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="msg_vol",
+    )
+    h_repr_all = _stitch_optional_panel_3way(
+        val2_h_repr, embargo_h_repr, test_h_repr,
+        t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="h_repr",
     )
 
     daily_ret_all = extract_daily_simple_returns(targets_all, valid_mask_all)
-    daily_ret_test = daily_ret_all[test_start_idx:]
-    assert daily_ret_test.shape == (t_test, n_assets)
+    daily_ret_test_base = daily_ret_all[test_start_idx:]
+    assert daily_ret_test_base.shape == (t_test, n_assets)
+
+    # Optional continuous year-end MTM using H - 1 trailing incremental daily returns from test_targets[-1].
+    if include_trailing_mtm and h_len > 1:
+        trailing_ret = extract_trailing_daily_simple_returns(te_y, valid_mask_last=te_vm[-1])
+        trailing_vm = np.repeat(te_vm[-1:], trailing_ret.shape[0], axis=0)
+        daily_ret_mtm_raw = np.ascontiguousarray(np.concatenate([daily_ret_test_base, trailing_ret], axis=0), dtype=np.float64)
+        valid_mask_mtm = np.ascontiguousarray(np.concatenate([te_vm, trailing_vm], axis=0), dtype=bool)
+    else:
+        trailing_ret = np.empty((0, n_assets), dtype=np.float64)
+        daily_ret_mtm_raw = daily_ret_test_base
+        valid_mask_mtm = te_vm
+
+    # Cause-specific exit taxonomy / delisting haircuts (applied strictly to MTM realized PnL).
+    resolved_haircut_map: dict[str, float] = {}
+    if exit_taxonomy is not None:
+        resolved_haircut_map.update(resolve_delisting_haircut_map(exit_taxonomy, default_haircut=cfg.delisting_haircut))
+    if delisting_haircut_map is not None:
+        for raw_sym, raw_hc in delisting_haircut_map.items():
+            resolved_haircut_map[str(raw_sym).strip().upper()] = float(raw_hc)
+
+    daily_ret_test_mtm, delisting_events = apply_terminal_delisting_haircuts(
+        daily_ret_mtm_raw,
+        valid_mask_mtm,
+        default_haircut=cfg.delisting_haircut,
+        tickers=tickers_norm,
+        delisting_haircut_map=resolved_haircut_map if resolved_haircut_map else None,
+    )
+    n_mtm_days = int(daily_ret_test_mtm.shape[0])
+    daily_ret_for_term = (
+        np.ascontiguousarray(np.concatenate([daily_ret_all, trailing_ret], axis=0), dtype=np.float64)
+        if trailing_ret.shape[0] > 0
+        else daily_ret_all
+    )
+    t_total_for_term = int(daily_ret_for_term.shape[0])
+    rf_daily_vec = _extend_rf_daily_for_mtm(
+        rf_daily,
+        t_test=t_test,
+        n_mtm_days=n_mtm_days,
+        risk_free_annual=cfg.risk_free_annual,
+    )
 
     h_reb = int(cfg.rebalance_every)
     eff_h_single = min(h_reb, h_len)
@@ -1890,9 +2977,9 @@ def run_stage2_ablation_backtest(
         risk_scale_source=cfg.risk_scale_source,
         alpha=cfg.alpha,
         sigma_panel=sigma_panel_all,
-        unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
         scale_ewma_lambda=cfg.scale_ewma_lambda,
+        use_ito_drift=cfg.use_ito_drift,
     )
     y_fun_traj = aggregate_targets_funnel(targets_all, w_fun_traj)
 
@@ -1907,9 +2994,9 @@ def run_stage2_ablation_backtest(
         risk_scale_source=cfg.risk_scale_source,
         alpha=cfg.alpha,
         sigma_panel=sigma_panel_all,
-        unified_cal_scale=cfg.unified_cal_scale,
         sigma_floor=cfg.sigma_floor,
         scale_ewma_lambda=cfg.scale_ewma_lambda,
+        use_ito_drift=cfg.use_ito_drift,
     )
     y_fun_single = aggregate_targets_funnel(targets_all, w_fun_single)
 
@@ -1958,6 +3045,7 @@ def run_stage2_ablation_backtest(
                 eval_start_idx=0,
                 horizon_lag=h_len,
                 msg_vol=msg_vol_all,
+                date_idx=date_idx_all,
             )
             traj_cal_all_cache[cl] = (steps_all_cl, covs_all_cl)
             traj_cal_cache[cl] = (steps_all_cl[test_start_idx:], covs_all_cl[test_start_idx:])
@@ -1972,6 +3060,7 @@ def run_stage2_ablation_backtest(
                 eval_start_idx=test_start_idx,
                 horizon_lag=h_len,
                 msg_vol=msg_vol_all,
+                date_idx=date_idx_all,
             )
             traj_cal_cache[cl] = (steps_cl, covs_cl)
 
@@ -1993,8 +3082,16 @@ def run_stage2_ablation_backtest(
         calibration_accum[cl] = cal_acc
 
     prev_simplex_in: Mapping[str, Any] | None = None
+    prev_simplex_by_ticker_in: Mapping[str, Mapping[str, float]] | None = None
     holdings_in: Mapping[Any, Any] | None = None
+    holdings_by_ticker_in: Mapping[Any, Any] | None = None
     if initial_state is not None:
+        raw_prev_tk = initial_state.get("prev_simplex_by_ticker")
+        if isinstance(raw_prev_tk, Mapping):
+            prev_simplex_by_ticker_in = raw_prev_tk
+        raw_hold_tk = initial_state.get("holdings_by_ticker")
+        if isinstance(raw_hold_tk, Mapping):
+            holdings_by_ticker_in = raw_hold_tk
         state_n = initial_state.get("n_assets")
         if state_n is None or int(state_n) == n_assets:
             raw_prev = initial_state.get("prev_simplex")
@@ -2035,6 +3132,7 @@ def run_stage2_ablation_backtest(
             cfg=cfg,
             gjr_sigma_all=gjr_sigma_all,
             ewma20_sigma_all=ewma20_sigma_all,
+            date_idx_all=date_idx_all,
         )
 
     # 5. Build rebalance decision streams for Port-0..Port-5 (+ optional Cal-1/Cal-2 box portfolios).
@@ -2062,9 +3160,44 @@ def run_stage2_ablation_backtest(
                 lambda_tc=0.0,
                 lambda_div=0.0,
                 tau_risk=None,
-                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, strat_box, n_assets),
+                initial_prev_simplex=_extract_initial_prev_simplex(
+                    prev_simplex_in, strat_box, n_assets,
+                    prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+                ),
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append((strat_box, box_cl, box_decs))
+
+    # Optional Val-1 bundle preparation for Fisher-consistent Val-1 LoRA fitting (S2-C2).
+    val1_payload: dict[str, Any] | None = None
+    if val1_out is not None and val1_targets is not None:
+        v1_q = _as_float64(val1_out.q_hat)
+        v1_sig_h = _as_float64(val1_out.sigma_h)
+        v1_y = _as_float64(val1_targets)
+        if v1_q.ndim != 4 or v1_q.shape[1:] != (n_assets, h_len, q_len):
+            raise ValueError(f"val1 q_hat shape mismatch: {v1_q.shape} vs (*, {n_assets}, {h_len}, {q_len})")
+        t_val1 = int(v1_q.shape[0])
+        if v1_sig_h.shape != (t_val1, n_assets, h_len) or v1_y.shape != (t_val1, n_assets, h_len):
+            raise ValueError(f"val1 sigma_h/targets shape mismatch for t_val1={t_val1}")
+        v1_vm = _as_bool_mask(val1_valid_mask if val1_valid_mask is not None else val1_out.valid_mask, (t_val1, n_assets))
+        v1_out_clean = Stage1Output(
+            q_hat=torch.from_numpy(v1_q),
+            sigma_h=torch.from_numpy(v1_sig_h),
+            valid_mask=torch.from_numpy(v1_vm),
+        )
+        v1_sp = _as_float64(val1_sigma_panel) if val1_sigma_panel is not None else None
+        v1_mv = _as_float64(val1_msg_vol) if val1_msg_vol is not None else None
+        v1_hr = _as_float64(val1_h_repr) if val1_h_repr is not None else None
+        v1_d = np.asarray(val1_date_idx, dtype=np.int64) if val1_date_idx is not None else None
+        val1_payload = {
+            "out": v1_out_clean,
+            "targets": v1_y,
+            "valid_mask": v1_vm,
+            "sigma_panel": v1_sp,
+            "msg_vol": v1_mv,
+            "h_repr": v1_hr,
+            "date_idx": v1_d,
+        }
 
     single_cal4_cache: tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]] | None = None
     lora_summary_dict: dict[str, Any] | None = None
@@ -2092,10 +3225,14 @@ def run_stage2_ablation_backtest(
                 lambda_tc=cfg.lambda_tc,
                 lambda_div=cfg.lambda_div,
                 tau_risk=None,
-                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, decomp_name, n_assets),
+                initial_prev_simplex=_extract_initial_prev_simplex(
+                    prev_simplex_in, decomp_name, n_assets,
+                    prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+                ),
                 steps_all=s_dec_all,
                 covs_all=c_dec_all,
                 horizon_lag=h_len,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append((decomp_name, decomp_cal, decs_decomp))
 
@@ -2103,7 +3240,10 @@ def run_stage2_ablation_backtest(
         if pl in ("Port-4", "Port-5") and cfg.include_port4_decomp and not decomp_added:
             _append_port4_decomp()
             decomp_added = True
-        init_prev_pl = _extract_initial_prev_simplex(prev_simplex_in, pl, n_assets)
+        init_prev_pl = _extract_initial_prev_simplex(
+            prev_simplex_in, pl, n_assets,
+            prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+        )
         if pl == "Port-0":
             s_p0, c_p0 = run_causal_calibration_ladder(
                 mu_single,
@@ -2115,6 +3255,7 @@ def run_stage2_ablation_backtest(
                 eval_start_idx=test_start_idx,
                 horizon_lag=eff_h_single,
                 msg_vol=msg_vol_all,
+                date_idx=date_idx_all,
             )
             decs = _build_stage2_rebalance_decisions(
                 steps_test=s_p0,
@@ -2131,6 +3272,7 @@ def run_stage2_ablation_backtest(
                 lambda_div=0.0,
                 tau_risk=None,
                 initial_prev_simplex=init_prev_pl,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append(("Port-0", "Cal-0", decs))
 
@@ -2146,6 +3288,7 @@ def run_stage2_ablation_backtest(
                 eval_start_idx=0,
                 horizon_lag=eff_h_single,
                 msg_vol=msg_vol_all,
+                date_idx=date_idx_all,
             )
             decs = _build_stage2_rebalance_decisions(
                 steps_test=s_p1_all[test_start_idx:],
@@ -2165,6 +3308,7 @@ def run_stage2_ablation_backtest(
                 steps_all=s_p1_all,
                 covs_all=c_p1_all,
                 horizon_lag=eff_h_single,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append(("Port-1", "Cal-3", decs))
 
@@ -2180,6 +3324,7 @@ def run_stage2_ablation_backtest(
                     eval_start_idx=0,
                     horizon_lag=eff_h_single,
                     msg_vol=msg_vol_all,
+                    date_idx=date_idx_all,
                 )
             s_c4_all, c_c4_all = single_cal4_cache
             lam_tc = cfg.lambda_tc if pl == "Port-3" else 0.0
@@ -2202,6 +3347,7 @@ def run_stage2_ablation_backtest(
                 steps_all=s_c4_all,
                 covs_all=c_c4_all,
                 horizon_lag=eff_h_single,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append((pl, "Cal-4", decs))
             if pl == "Port-3" and cfg.include_port4_decomp and not decomp_added:
@@ -2230,6 +3376,7 @@ def run_stage2_ablation_backtest(
                 steps_all=s_c5_all,
                 covs_all=c_c5_all,
                 horizon_lag=h_len,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append(("Port-4", "Cal-5", decs))
 
@@ -2246,10 +3393,13 @@ def run_stage2_ablation_backtest(
                 w_fun_traj=w_fun_traj,
                 quantiles=quantiles,
                 t_val2=t_val2,
+                test_start_idx=test_start_idx,
                 h_len=h_len,
                 h_reb=h_reb,
                 cfg=cfg,
                 initial_prev_simplex=init_prev_pl,
+                date_idx_all=date_idx_all,
+                val1_payload=val1_payload,
             )
             strategy_specs.append(("Port-5", "Cal-5", decs_p5))
 
@@ -2258,7 +3408,7 @@ def run_stage2_ablation_backtest(
         decomp_added = True
 
     if cfg.enable_lora_all_cals:
-        # 1) Single-horizon Val-2 detached-radius LoRA adapter across Port-0..Port-3 family.
+        # 1) Single-horizon detached-radius LoRA adapter across Port-0..Port-3 family.
         mu_single_lora, sig_single_lora, warmup_single, single_summary = _fit_val2_lora_and_adapt_series(
             stitched_out=stitched_out,
             mu_series=mu_single,
@@ -2270,9 +3420,12 @@ def run_stage2_ablation_backtest(
             w_fun_series=w_fun_single,
             quantiles=quantiles,
             t_val2=t_val2,
+            t_emb=t_emb,
             horizon_lag=eff_h_single,
             h_reb=h_reb,
             cfg=cfg,
+            date_idx_all=date_idx_all,
+            val1_payload=val1_payload,
         )
         cfg_static_lora = dataclasses.replace(cfg, aci_gamma=0.0)
         single_lora_cal_cache: dict[
@@ -2298,7 +3451,7 @@ def run_stage2_ablation_backtest(
                 valid_mask_all=valid_mask_all,
                 daily_ret_all=daily_ret_all,
                 msg_vol_all=msg_vol_all,
-                t_val2=t_val2,
+                test_start_idx=test_start_idx,
                 warmup_start=warmup_single,
                 horizon_lag=eff_h_single,
                 h_reb=h_reb,
@@ -2308,12 +3461,16 @@ def run_stage2_ablation_backtest(
                 lambda_tc=s_ltc,
                 lambda_div=s_ldiv,
                 tau_risk=s_tau,
-                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, s_name, n_assets),
+                initial_prev_simplex=_extract_initial_prev_simplex(
+                    prev_simplex_in, s_name, n_assets,
+                    prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+                ),
                 cal_cache=single_lora_cal_cache,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append((s_name, s_cal, decs_single_lora))
 
-        # 2) Trajectory-funnel Val-2 detached-radius LoRA adapter across Port-4/Port-5 family.
+        # 2) Trajectory-funnel detached-radius LoRA adapter across Port-4/Port-5 family.
         mu_traj_lora, sig_traj_lora, warmup_traj, traj_summary = _fit_val2_lora_and_adapt_series(
             stitched_out=stitched_out,
             mu_series=mu_traj,
@@ -2325,9 +3482,12 @@ def run_stage2_ablation_backtest(
             w_fun_series=w_fun_traj,
             quantiles=quantiles,
             t_val2=t_val2,
+            t_emb=t_emb,
             horizon_lag=h_len,
             h_reb=h_reb,
             cfg=cfg,
+            date_idx_all=date_idx_all,
+            val1_payload=val1_payload,
         )
         eff_tau_risk_lora = _resolve_effective_tau_risk(cfg)
         traj_lora_cal_cache: dict[
@@ -2347,7 +3507,7 @@ def run_stage2_ablation_backtest(
                 valid_mask_all=valid_mask_all,
                 daily_ret_all=daily_ret_all,
                 msg_vol_all=msg_vol_all,
-                t_val2=t_val2,
+                test_start_idx=test_start_idx,
                 warmup_start=warmup_traj,
                 horizon_lag=h_len,
                 h_reb=h_reb,
@@ -2357,8 +3517,12 @@ def run_stage2_ablation_backtest(
                 lambda_tc=cfg.lambda_tc,
                 lambda_div=cfg.lambda_div,
                 tau_risk=eff_tau_risk_lora,
-                initial_prev_simplex=_extract_initial_prev_simplex(prev_simplex_in, t_name, n_assets),
+                initial_prev_simplex=_extract_initial_prev_simplex(
+                    prev_simplex_in, t_name, n_assets,
+                    prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+                ),
                 cal_cache=traj_lora_cal_cache,
+                date_idx_all=date_idx_all,
             )
             strategy_specs.append((t_name, t_cal, decs_traj_lora))
 
@@ -2374,85 +3538,94 @@ def run_stage2_ablation_backtest(
         }
 
     # 6. Evaluate daily MTM paths and economic metrics across every cost_bps in cfg.cost_bps_grid.
-    r_f_daily = float((1.0 + float(cfg.risk_free_annual)) ** (1.0 / _TRADING_DAYS_PER_YEAR) - 1.0)
     ew_excess_by_cost: dict[float, np.ndarray] = {}
     lw_excess_by_cost: dict[float, np.ndarray] = {}
     lw_capped_excess_by_cost: dict[float, np.ndarray] = {}
     ref_mtm_cache: dict[tuple[str, float], tuple[np.ndarray, list[PortfolioStepOutput], np.ndarray, float]] = {}
     terminal_holdings: dict[tuple[str, float], tuple[np.ndarray, float]] = {}
+    terminal_holdings_by_ticker: dict[tuple[str, float], dict[str, Any]] = {}
     terminal_prev_simplex: dict[str, np.ndarray] = {}
+    terminal_prev_simplex_by_ticker: dict[str, dict[str, float]] = {}
+    alpha_curr_by_strategy: dict[str, float] = {}
+    alpha_proj_curr_by_strategy: dict[str, float] = {}
+    score_buffers_by_strategy: dict[str, dict[str, Any]] = {}
 
     for ref_b in ref_baselines:
         term_simp_ref = _compute_terminal_simplex(
             baseline_decisions[ref_b],
-            daily_ret_all,
-            t_total,
-            fallback_prev=_extract_initial_prev_simplex(prev_simplex_in, ref_b, n_assets),
+            daily_ret_for_term,
+            t_total_for_term,
+            fallback_prev=_extract_initial_prev_simplex(
+                prev_simplex_in, ref_b, n_assets,
+                prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+            ),
         )
         if term_simp_ref is not None:
             terminal_prev_simplex[ref_b] = term_simp_ref
+            if tickers_norm is not None:
+                terminal_prev_simplex_by_ticker[ref_b] = {
+                    tickers_norm[k]: float(term_simp_ref[k]) for k in range(n_assets) if term_simp_ref[k] != 0.0
+                }
 
     for cost_bps in cfg.cost_bps_grid:
         c_bps = float(cost_bps)
-        ew_init_r, ew_init_c = _extract_initial_holdings(holdings_in, "equal_weight_1_n", c_bps, n_assets)
-        ew_ret, ew_steps, ew_term_r, ew_term_c = _simulate_daily_mtm_with_terminal(
-            baseline_decisions["equal_weight_1_n"],
-            daily_ret_test,
-            test_start_idx=test_start_idx,
-            rebalance_every=h_reb,
-            cost_bps=c_bps,
-            risk_free_annual=cfg.risk_free_annual,
-            initial_weights_risky=ew_init_r,
-            initial_cash_weight=ew_init_c,
-        )
-        ref_mtm_cache[("equal_weight_1_n", c_bps)] = (ew_ret, ew_steps, ew_term_r, ew_term_c)
-        terminal_holdings[("equal_weight_1_n", c_bps)] = (ew_term_r, ew_term_c)
+        for ref_name in ref_baselines:
+            init_r, init_c = _extract_initial_holdings(
+                holdings_in, ref_name, c_bps, n_assets,
+                holdings_by_ticker=holdings_by_ticker_in, tickers=tickers_norm,
+            )
+            ret_ref, steps_ref, term_r, term_c = _simulate_daily_mtm_with_terminal(
+                baseline_decisions[ref_name],
+                daily_ret_test_mtm,
+                test_start_idx=test_start_idx,
+                rebalance_every=h_reb,
+                cost_bps=c_bps,
+                risk_free_annual=cfg.risk_free_annual,
+                rf_daily=rf_daily_vec,
+                execution_lag_bars=cfg.execution_lag_bars,
+                initial_weights_risky=init_r,
+                initial_cash_weight=init_c,
+            )
+            ref_mtm_cache[(ref_name, c_bps)] = (ret_ref, steps_ref, term_r, term_c)
+            terminal_holdings[(ref_name, c_bps)] = (term_r, term_c)
+            if tickers_norm is not None:
+                terminal_holdings_by_ticker[(ref_name, c_bps)] = {
+                    "weights_risky": {tickers_norm[k]: float(term_r[k]) for k in range(n_assets) if term_r[k] != 0.0},
+                    "cash_weight": float(term_c),
+                }
 
-        lw_init_r, lw_init_c = _extract_initial_holdings(holdings_in, "ledoit_wolf_min_var", c_bps, n_assets)
-        lw_ret, lw_steps, lw_term_r, lw_term_c = _simulate_daily_mtm_with_terminal(
-            baseline_decisions["ledoit_wolf_min_var"],
-            daily_ret_test,
-            test_start_idx=test_start_idx,
-            rebalance_every=h_reb,
-            cost_bps=c_bps,
-            risk_free_annual=cfg.risk_free_annual,
-            initial_weights_risky=lw_init_r,
-            initial_cash_weight=lw_init_c,
-        )
-        ref_mtm_cache[("ledoit_wolf_min_var", c_bps)] = (lw_ret, lw_steps, lw_term_r, lw_term_c)
-        terminal_holdings[("ledoit_wolf_min_var", c_bps)] = (lw_term_r, lw_term_c)
+        ew_excess_by_cost[c_bps] = ref_mtm_cache[("equal_weight_1_n", c_bps)][0] - rf_daily_vec
+        lw_excess_by_cost[c_bps] = ref_mtm_cache[("ledoit_wolf_min_var", c_bps)][0] - rf_daily_vec
+        lw_capped_excess_by_cost[c_bps] = ref_mtm_cache[("ledoit_wolf_min_var_capped", c_bps)][0] - rf_daily_vec
 
-        lwc_init_r, lwc_init_c = _extract_initial_holdings(
-            holdings_in, "ledoit_wolf_min_var_capped", c_bps, n_assets
-        )
-        lwc_ret, lwc_steps, lwc_term_r, lwc_term_c = _simulate_daily_mtm_with_terminal(
-            baseline_decisions["ledoit_wolf_min_var_capped"],
-            daily_ret_test,
-            test_start_idx=test_start_idx,
-            rebalance_every=h_reb,
-            cost_bps=c_bps,
-            risk_free_annual=cfg.risk_free_annual,
-            initial_weights_risky=lwc_init_r,
-            initial_cash_weight=lwc_init_c,
-        )
-        ref_mtm_cache[("ledoit_wolf_min_var_capped", c_bps)] = (lwc_ret, lwc_steps, lwc_term_r, lwc_term_c)
-        terminal_holdings[("ledoit_wolf_min_var_capped", c_bps)] = (lwc_term_r, lwc_term_c)
-
-        ew_excess_by_cost[c_bps] = ew_ret - r_f_daily
-        lw_excess_by_cost[c_bps] = lw_ret - r_f_daily
-        lw_capped_excess_by_cost[c_bps] = lwc_ret - r_f_daily
-
-    summaries: list[Stage2BacktestSummary] = []
+    summaries_dicts: list[dict[str, Any]] = []
+    excess_by_key: dict[tuple[str, float], np.ndarray] = {}
     daily_paths: dict[tuple[str, float], dict[str, Any]] = {}
     for strat_name, cal_lbl, decs in strategy_specs:
+        tel = _compute_decision_telemetry(decs)
+        if decs:
+            alpha_curr_by_strategy[strat_name] = float(decs[-1].alpha_t)
+            alpha_proj_curr_by_strategy[strat_name] = float(decs[-1].alpha_t)
+            score_buffers_by_strategy[strat_name] = {
+                "last_radius": float(decs[-1].radius),
+                "last_joint_radius": float(decs[-1].joint_radius),
+                "n_alpha_saturations": int(tel["n_alpha_saturations"]),
+            }
         term_simp = _compute_terminal_simplex(
             decs,
-            daily_ret_all,
-            t_total,
-            fallback_prev=_extract_initial_prev_simplex(prev_simplex_in, strat_name, n_assets),
+            daily_ret_for_term,
+            t_total_for_term,
+            fallback_prev=_extract_initial_prev_simplex(
+                prev_simplex_in, strat_name, n_assets,
+                prev_simplex_by_ticker=prev_simplex_by_ticker_in, tickers=tickers_norm,
+            ),
         )
         if term_simp is not None:
             terminal_prev_simplex[strat_name] = term_simp
+            if tickers_norm is not None:
+                terminal_prev_simplex_by_ticker[strat_name] = {
+                    tickers_norm[k]: float(term_simp[k]) for k in range(n_assets) if term_simp[k] != 0.0
+                }
 
         for cost_bps in cfg.cost_bps_grid:
             c_bps = float(cost_bps)
@@ -2460,18 +3633,29 @@ def run_stage2_ablation_backtest(
             if cache_key in ref_mtm_cache:
                 net_ret, step_outs, term_r, term_c = ref_mtm_cache[cache_key]
             else:
-                init_r, init_c = _extract_initial_holdings(holdings_in, strat_name, c_bps, n_assets)
+                init_r, init_c = _extract_initial_holdings(
+                    holdings_in, strat_name, c_bps, n_assets,
+                    holdings_by_ticker=holdings_by_ticker_in, tickers=tickers_norm,
+                )
                 net_ret, step_outs, term_r, term_c = _simulate_daily_mtm_with_terminal(
                     decs,
-                    daily_ret_test,
+                    daily_ret_test_mtm,
                     test_start_idx=test_start_idx,
                     rebalance_every=h_reb,
                     cost_bps=c_bps,
                     risk_free_annual=cfg.risk_free_annual,
+                    rf_daily=rf_daily_vec,
+                    execution_lag_bars=cfg.execution_lag_bars,
                     initial_weights_risky=init_r,
                     initial_cash_weight=init_c,
                 )
             terminal_holdings[cache_key] = (term_r, term_c)
+            if tickers_norm is not None:
+                terminal_holdings_by_ticker[cache_key] = {
+                    "weights_risky": {tickers_norm[k]: float(term_r[k]) for k in range(n_assets) if term_r[k] != 0.0},
+                    "cash_weight": float(term_c),
+                }
+            excess_by_key[cache_key] = net_ret - rf_daily_vec
             if return_daily_paths:
                 daily_paths[cache_key] = {
                     "strategy_name": strat_name,
@@ -2480,45 +3664,81 @@ def run_stage2_ablation_backtest(
                     "rebalance_every": int(h_reb),
                     "mean_mode": str(cfg.mean_mode),
                     "net_returns": net_ret,
+                    "rf_daily": rf_daily_vec,
                     "step_outputs": step_outs,
                     "ew_excess_ret": ew_excess_by_cost[c_bps],
                     "lw_minvar_excess_ret": lw_excess_by_cost[c_bps],
                     "lw_minvar_capped_excess_ret": lw_capped_excess_by_cost[c_bps],
+                    "telemetry": dict(tel),
                 }
-            summaries.append(
-                _summarize_backtest_path(
-                    strategy_name=strat_name,
-                    cal_level=cal_lbl,
-                    cost_bps=c_bps,
-                    rebalance_every=h_reb,
-                    mean_mode=cfg.mean_mode,
-                    net_returns=net_ret,
-                    step_outputs=step_outs,
-                    risk_free_annual=cfg.risk_free_annual,
-                    ew_excess_ret=ew_excess_by_cost[c_bps],
-                    lw_minvar_excess_ret=lw_excess_by_cost[c_bps],
-                    lw_minvar_capped_excess_ret=lw_capped_excess_by_cost[c_bps],
-                    bootstrap_block_len=cfg.bootstrap_block_len,
-                    bootstrap_reps=cfg.bootstrap_reps,
-                    seed=cfg.seed,
-                )
+            summary_obj = _summarize_backtest_path(
+                strategy_name=strat_name,
+                cal_level=cal_lbl,
+                cost_bps=c_bps,
+                rebalance_every=h_reb,
+                mean_mode=cfg.mean_mode,
+                net_returns=net_ret,
+                step_outputs=step_outs,
+                risk_free_annual=cfg.risk_free_annual,
+                rf_daily=rf_daily_vec,
+                ew_excess_ret=ew_excess_by_cost[c_bps],
+                lw_minvar_excess_ret=lw_excess_by_cost[c_bps],
+                lw_minvar_capped_excess_ret=lw_capped_excess_by_cost[c_bps],
+                bootstrap_block_len=cfg.bootstrap_block_len,
+                bootstrap_reps=cfg.bootstrap_reps,
+                seed=cfg.seed,
+                n_alpha_saturations=int(tel["n_alpha_saturations"]),
+                min_alpha_t=float(tel["min_alpha_t"]),
+                max_alpha_t=float(tel["max_alpha_t"]),
+                mean_proj_radius=float(tel["mean_proj_radius"]),
+                mean_joint_radius=float(tel["mean_joint_radius"]),
             )
+            summaries_dicts.append(summary_obj.to_dict())
+
+    multiple_testing = _apply_multiplicity_metrics(
+        summaries_dicts,
+        excess_by_key,
+        rf_daily_vec=rf_daily_vec,
+        bootstrap_block_len=cfg.bootstrap_block_len,
+        bootstrap_reps=cfg.bootstrap_reps,
+        seed=cfg.seed,
+    )
 
     out_payload: dict[str, Any] = {
         "config": cfg.to_dict(),
         "calibration_ladder": calibration_summary,
-        "portfolios": [s.to_dict() for s in summaries],
+        "portfolios": summaries_dicts,
         "lora_summary": lora_summary_dict,
+        "multiple_testing": multiple_testing,
+        "n_trailing_mtm_days": int(trailing_ret.shape[0]),
+        "n_embargo_bars": int(t_emb),
+        "delisting_events": delisting_events,
     }
     if single_horizon_lora_summary is not None:
         out_payload["single_horizon_lora_summary"] = dict(single_horizon_lora_summary)
     if return_daily_paths:
+        cov_filter_state: dict[str, Any] = {
+            "last_step_idx": int(t_total - 1),
+            "n_factors": int(cfg.n_factors),
+            "ticker_sigma_last": (
+                {tickers_norm[k]: float(sig_traj[-1, k]) for k in range(n_assets)}
+                if tickers_norm is not None
+                else None
+            ),
+        }
         out_payload["daily_paths"] = daily_paths
         out_payload["calibration_accum"] = calibration_accum
         out_payload["terminal_state"] = {
             "n_assets": int(n_assets),
+            "tickers": list(tickers_norm) if tickers_norm is not None else None,
             "prev_simplex": terminal_prev_simplex,
             "holdings": terminal_holdings,
+            "prev_simplex_by_ticker": terminal_prev_simplex_by_ticker if tickers_norm is not None else None,
+            "holdings_by_ticker": terminal_holdings_by_ticker if tickers_norm is not None else None,
+            "alpha_curr_by_strategy": alpha_curr_by_strategy,
+            "alpha_proj_curr_by_strategy": alpha_proj_curr_by_strategy,
+            "score_buffers_by_strategy": score_buffers_by_strategy,
+            "cov_filter_state": cov_filter_state,
         }
     return out_payload
 
@@ -2538,20 +3758,15 @@ def _fit_val2_lora_and_adapt_series(
     horizon_lag: int,
     h_reb: int,
     cfg: Stage2Config,
+    t_emb: int = 0,
+    date_idx_all: np.ndarray | None = None,
+    val1_payload: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, dict[str, Any]]:
-    """Fit detached-radius Val-2 LoRA strictly on ``lora_idx`` and adapt ``[warmup_start:]`` tail moments."""
-    lora_idx, cal_warmup_idx = split_val2_lora_and_warmup(
-        t_val2,
-        lora_frac=cfg.lora_val2_frac,
-        purge_bars=cfg.purge_bars,
-        embargo_bars=cfg.embargo_bars,
-    )
-    t_lora = int(lora_idx.size)
-    warmup_start = int(cal_warmup_idx[0])
-    assert int(lora_idx[-1]) + cfg.purge_bars + cfg.embargo_bars < warmup_start
+    """Fit detached-radius LoRA strictly on ``Val-1`` (if requested & provided) or ``Val-2_lora`` and adapt tail."""
+    use_val1 = bool(cfg.lora_fit_split == "val1" and val1_payload is not None)
 
     if h_repr_all is None:
-        resolved_h_repr = build_causal_forecast_h_repr(
+        resolved_h_repr_tail = build_causal_forecast_h_repr(
             stitched_out,
             sig_series,
             funnel_weights=w_fun_series,
@@ -2560,13 +3775,75 @@ def _fit_val2_lora_and_adapt_series(
             sigma_floor=cfg.sigma_floor,
         )
     else:
-        resolved_h_repr = np.asarray(h_repr_all, dtype=np.float64)
-        if resolved_h_repr.ndim != 3 or resolved_h_repr.shape[:2] != mu_series.shape:
+        resolved_h_repr_tail = np.asarray(h_repr_all, dtype=np.float64)
+        if resolved_h_repr_tail.ndim != 3 or resolved_h_repr_tail.shape[:2] != mu_series.shape:
             raise ValueError(
-                f"Expected h_repr shape ({mu_series.shape[0]}, {mu_series.shape[1]}, d_in), got {resolved_h_repr.shape}"
+                f"Expected h_repr shape ({mu_series.shape[0]}, {mu_series.shape[1]}, d_in), got {resolved_h_repr_tail.shape}"
             )
 
-    # 1. Causal pre-LoRA calibration strictly within Val-2_lora [0..t_lora-1] to obtain detached radii r_fixed.
+    if use_val1:
+        assert val1_payload is not None
+        v1_out = cast(Stage1Output, val1_payload["out"])
+        v1_targets = cast(np.ndarray, val1_payload["targets"])
+        v1_vm = cast(np.ndarray, val1_payload["valid_mask"])
+        v1_sp = cast(np.ndarray | None, val1_payload.get("sigma_panel"))
+        v1_mv = cast(np.ndarray | None, val1_payload.get("msg_vol"))
+        v1_hr_raw = cast(np.ndarray | None, val1_payload.get("h_repr"))
+        v1_date = cast(np.ndarray | None, val1_payload.get("date_idx"))
+
+        mu_fit, sig_fit, _ = extract_stage1_funnel_inputs(
+            v1_out,
+            quantiles=quantiles,
+            weights=w_fun_series,
+            mean_mode=cfg.mean_mode,
+            mu_shrink_c=cfg.mu_shrink_c,
+            risk_scale_source=cfg.risk_scale_source,
+            alpha=cfg.alpha,
+            sigma_panel=v1_sp,
+            sigma_floor=cfg.sigma_floor,
+            scale_ewma_lambda=cfg.scale_ewma_lambda,
+            use_ito_drift=cfg.use_ito_drift,
+        )
+        y_fit = aggregate_targets_funnel(v1_targets, w_fun_series)
+        vm_fit = v1_vm
+        msg_fit = v1_mv
+        date_fit = v1_date
+        if v1_hr_raw is not None:
+            h_repr_fit = np.asarray(v1_hr_raw, dtype=np.float64)
+        else:
+            h_repr_fit = build_causal_forecast_h_repr(
+                v1_out,
+                sig_fit,
+                funnel_weights=w_fun_series,
+                quantiles=quantiles,
+                alpha=cfg.alpha,
+                sigma_floor=cfg.sigma_floor,
+            )
+        t_lora = int(mu_fit.shape[0])
+        warmup_start = 0
+        n_cal_warmup_bars = int(t_val2 + t_emb)
+        fit_split_label = "val1"
+    else:
+        lora_idx, cal_warmup_idx = split_val2_lora_and_warmup(
+            t_val2,
+            lora_frac=cfg.lora_val2_frac,
+            purge_bars=cfg.purge_bars,
+            embargo_bars=cfg.embargo_bars,
+        )
+        t_lora = int(lora_idx.size)
+        warmup_start = int(cal_warmup_idx[0])
+        assert int(lora_idx[-1]) + cfg.purge_bars + cfg.embargo_bars < warmup_start
+        mu_fit = mu_series[lora_idx]
+        sig_fit = sig_series[lora_idx]
+        y_fit = y_fun_series[lora_idx]
+        vm_fit = valid_mask_all[lora_idx]
+        msg_fit = msg_vol_all[lora_idx] if msg_vol_all is not None else None
+        date_fit = date_idx_all[lora_idx] if date_idx_all is not None else None
+        h_repr_fit = resolved_h_repr_tail[lora_idx]
+        n_cal_warmup_bars = int(cal_warmup_idx.size) + int(t_emb)
+        fit_split_label = "val2_fallback" if cfg.lora_fit_split == "val1" else "val2"
+
+    # 1. Causal pre-LoRA calibration strictly within the fit split to obtain detached radii r_fixed.
     lora_stride = max(1, min(int(h_reb), 2))
     raw_lora_min_cov = min(int(cfg.min_cov_samples), max(12, 2 * int(cfg.n_factors)))
     eff_lora_min_cov = (
@@ -2580,28 +3857,27 @@ def _fit_val2_lora_and_adapt_series(
         min_score_burnin=max(1, min(int(cfg.min_score_burnin), eff_lora_min_cov)),
     )
 
-    msg_lora = msg_vol_all[lora_idx] if msg_vol_all is not None else None
     lora_steps, lora_covs = run_causal_calibration_ladder(
-        mu_series[lora_idx],
-        sig_series[lora_idx],
-        y_fun_series[lora_idx],
-        valid_mask=valid_mask_all[lora_idx],
+        mu_fit,
+        sig_fit,
+        y_fit,
+        valid_mask=vm_fit,
         cal_level="Cal-5",
         cfg=cfg_lora,
         eval_start_idx=0,
         horizon_lag=horizon_lag,
-        msg_vol=msg_lora,
+        msg_vol=msg_fit,
+        date_idx=date_fit,
     )
 
-    vm_lora = valid_mask_all[lora_idx]
     start_lora_step = min(t_lora - 1, horizon_lag + eff_lora_min_cov - 1) if t_lora > horizon_lag else 0
-    step_indices = [t for t in range(start_lora_step, t_lora, lora_stride) if bool(np.any(vm_lora[t]))]
+    step_indices = [t for t in range(start_lora_step, t_lora, lora_stride) if bool(np.any(vm_fit[t]))]
     if not step_indices:
-        step_indices = [t for t in range(0, t_lora, h_reb) if bool(np.any(vm_lora[t]))]
+        step_indices = [t for t in range(0, t_lora, h_reb) if bool(np.any(vm_fit[t]))]
     if not step_indices:
-        fallback_valid = [t for t in range(t_lora) if bool(np.any(vm_lora[t]))]
+        fallback_valid = [t for t in range(t_lora) if bool(np.any(vm_fit[t]))]
         if not fallback_valid:
-            raise ValueError("Val-2_lora slice contains zero active assets across all bars")
+            raise ValueError("LoRA fit slice contains zero active assets across all bars")
         step_indices = [fallback_valid[0]]
 
     b_std_steps = [lora_covs[t].b_std for t in step_indices]
@@ -2610,9 +3886,9 @@ def _fit_val2_lora_and_adapt_series(
         r_proj_lora, _ = calibrate_causal_projected_1d(
             lora_steps,
             lora_covs,
-            mu_series[lora_idx],
-            y_fun_series[lora_idx],
-            valid_mask_slice=vm_lora,
+            mu_fit,
+            y_fit,
+            valid_mask_slice=vm_fit,
             cfg=cfg_lora,
             eval_offset=0,
             horizon_lag=horizon_lag,
@@ -2622,23 +3898,24 @@ def _fit_val2_lora_and_adapt_series(
             lambda_tc=cfg.lambda_tc,
             lambda_div=cfg.lambda_div,
             tau_risk=None,
+            date_idx=date_fit,
         )
         r_fixed_steps = [float(r_proj_lora[t]) for t in step_indices]
     else:
         r_fixed_steps = [float(lora_steps[t].radius) for t in step_indices]
 
-    # 2. Fit detached-radius LoRA strictly on Val-2_lora (adapt_mu enabled only in shrunk_mu mode).
+    # 2. Fit Fisher-consistent detached-radius LoRA strictly on fit split.
     adapt_mu = bool(cfg.mean_mode == "shrunk_mu")
     adapter, fit_summary = fit_val2_detached_lora(
-        h_repr_lora=resolved_h_repr[lora_idx],
-        mu_bar_lora=mu_series[lora_idx],
-        sigma_bar_lora=sig_series[lora_idx],
-        y_fun_lora=y_fun_series[lora_idx],
+        h_repr_lora=h_repr_fit,
+        mu_bar_lora=mu_fit,
+        sigma_bar_lora=sig_fit,
+        y_fun_lora=y_fit,
         b_std_steps=b_std_steps,
         psi_std_steps=psi_std_steps,
         r_fixed_steps=r_fixed_steps,
         step_indices=step_indices,
-        valid_mask_lora=vm_lora,
+        valid_mask_lora=vm_fit,
         rank=cfg.lora_rank,
         alpha_lora=cfg.lora_alpha,
         trust_rho=cfg.lora_trust_rho,
@@ -2649,18 +3926,17 @@ def _fit_val2_lora_and_adapt_series(
         eps_tc=cfg.eps_tc,
         lambda_tc=cfg.lambda_tc,
         lambda_div=cfg.lambda_div,
+        lambda_real=cfg.lora_lambda_real,
         w_max=cfg.w_max,
         seed=cfg.seed,
     )
     adapter.eval()
 
-    # 3. Freeze adapter and adapt [Val-2_cal, Test] starting strictly at min_idx = warmup_start.
-    # Slicing from warmup_start enforces min_idx = int(cal_warmup_idx[0]) so post-adaptation conformal scores
-    # on Val-2_cal -> Test are 100% exchangeable with adapted Test predictions.
+    # 3. Freeze adapter and adapt post-LoRA warmup + embargo + Test starting strictly at warmup_start.
     mu_post = mu_series.copy()
     sig_post = sig_series.copy()
     mu_adapted_tail, sig_adapted_tail = adapter.adapt_numpy(
-        resolved_h_repr[warmup_start:],
+        resolved_h_repr_tail[warmup_start:],
         mu_series[warmup_start:],
         sig_series[warmup_start:],
     )
@@ -2671,8 +3947,10 @@ def _fit_val2_lora_and_adapt_series(
     summary_out: dict[str, Any] = {
         **fit_summary.to_dict(),
         "adapt_mu": adapt_mu,
+        "lora_fit_split": fit_split_label,
+        "lora_lambda_real": float(cfg.lora_lambda_real),
         "n_lora_bars": t_lora,
-        "n_cal_warmup_bars": int(cal_warmup_idx.size),
+        "n_cal_warmup_bars": int(n_cal_warmup_bars),
         "cal_warmup_start_idx": warmup_start,
         "n_factor_active_steps": int(sum(1 for fn in b_fro_norms if fn > 1e-8)),
         "mean_b_std_fro_norm": float(np.mean(b_fro_norms)) if b_fro_norms else 0.0,
@@ -2689,7 +3967,7 @@ def _evaluate_post_lora_portfolio_decisions(
     valid_mask_all: np.ndarray,
     daily_ret_all: np.ndarray,
     msg_vol_all: np.ndarray | None,
-    t_val2: int,
+    test_start_idx: int,
     warmup_start: int,
     horizon_lag: int,
     h_reb: int,
@@ -2705,9 +3983,11 @@ def _evaluate_post_lora_portfolio_decisions(
         tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]],
     ]
     | None = None,
+    date_idx_all: np.ndarray | None = None,
 ) -> list[_RebalanceDecision]:
     """Run causal post-adaptation recalibration on ``[warmup_start:]`` and solve Test portfolio decisions."""
-    eval_offset = int(t_val2) - int(warmup_start)
+    eval_offset = int(test_start_idx) - int(warmup_start)
+    date_tail = date_idx_all[warmup_start:] if date_idx_all is not None else None
     cache_key = (cal_level, float(variant_cfg.aci_gamma))
     if cal_cache is not None and cache_key in cal_cache:
         steps_all, covs_all = cal_cache[cache_key]
@@ -2723,8 +4003,9 @@ def _evaluate_post_lora_portfolio_decisions(
             eval_start_idx=(eval_offset if cal_level == "Cal-0" else 0),
             horizon_lag=horizon_lag,
             msg_vol=msg_tail,
+            date_idx=date_tail,
         )
-        # Shift step_idx from tail-relative indices back to global [Val-2, Test] indices.
+        # Shift step_idx from tail-relative indices back to global [Val-2, (Embargo,) Test] indices.
         steps_all = [
             dataclasses.replace(s, step_idx=int(s.step_idx) + warmup_start)
             for s in steps_all_raw
@@ -2750,7 +4031,7 @@ def _evaluate_post_lora_portfolio_decisions(
         y_fun_all=y_fun_series,
         valid_mask_all=valid_mask_all,
         daily_ret_all=daily_ret_all,
-        test_start_idx=t_val2,
+        test_start_idx=test_start_idx,
         rebalance_every=h_reb,
         cfg=variant_cfg,
         mode_override=mode_override,
@@ -2762,6 +4043,7 @@ def _evaluate_post_lora_portfolio_decisions(
         covs_all=covs_all_arg,
         horizon_lag=horizon_lag,
         warmup_start_idx=warmup_start,
+        date_idx_all=date_idx_all,
     )
 
 
@@ -2778,12 +4060,16 @@ def _run_port5_val2_lora_pipeline(
     w_fun_traj: np.ndarray,
     quantiles: Sequence[float],
     t_val2: int,
+    test_start_idx: int,
     h_len: int,
     h_reb: int,
     cfg: Stage2Config,
     initial_prev_simplex: np.ndarray | None = None,
+    date_idx_all: np.ndarray | None = None,
+    val1_payload: Mapping[str, Any] | None = None,
 ) -> tuple[list[_RebalanceDecision], dict[str, Any]]:
-    """Fit detached-radius Val-2 LoRA strictly on ``lora_idx``, recalibrate on ``Val-2_cal -> Test``, and solve Port-5."""
+    """Fit detached-radius LoRA, recalibrate on post-LoRA warmup -> Test, and solve Port-5."""
+    t_emb = int(test_start_idx) - int(t_val2)
     mu_post, sig_post, warmup_start, summary_out = _fit_val2_lora_and_adapt_series(
         stitched_out=stitched_out,
         mu_series=mu_traj,
@@ -2795,9 +4081,12 @@ def _run_port5_val2_lora_pipeline(
         w_fun_series=w_fun_traj,
         quantiles=quantiles,
         t_val2=t_val2,
+        t_emb=t_emb,
         horizon_lag=h_len,
         h_reb=h_reb,
         cfg=cfg,
+        date_idx_all=date_idx_all,
+        val1_payload=val1_payload,
     )
     decs_p5 = _evaluate_post_lora_portfolio_decisions(
         mu_post=mu_post,
@@ -2806,7 +4095,7 @@ def _run_port5_val2_lora_pipeline(
         valid_mask_all=valid_mask_all,
         daily_ret_all=daily_ret_all,
         msg_vol_all=msg_vol_all,
-        t_val2=t_val2,
+        test_start_idx=test_start_idx,
         warmup_start=warmup_start,
         horizon_lag=h_len,
         h_reb=h_reb,
@@ -2817,6 +4106,7 @@ def _run_port5_val2_lora_pipeline(
         lambda_div=cfg.lambda_div,
         tau_risk=_resolve_effective_tau_risk(cfg),
         initial_prev_simplex=initial_prev_simplex,
+        date_idx_all=date_idx_all,
     )
     return decs_p5, summary_out
 
@@ -2850,6 +4140,8 @@ def _aggregate_lora_summary_dicts(lora_dicts: Sequence[Mapping[str, Any]]) -> di
                 agg[key] = _aggregate_lora_summary_dicts(nested_list)
         elif isinstance(v0, bool):
             agg[key] = bool(v0)
+        elif isinstance(v0, str):
+            agg[key] = str(v0)
         elif key in sum_int_keys:
             agg[key] = int(sum(int(lr[k]) for lr in lora_dicts if k in lr))
         elif isinstance(v0, int):
@@ -2889,6 +4181,8 @@ def stitch_multifold_backtest_summaries(
     all_paths = [cast(Mapping[tuple[str, float], Mapping[str, Any]], fr["daily_paths"]) for fr in fold_results]
 
     stitched_portfolios: list[dict[str, Any]] = []
+    stitched_excess_by_key: dict[tuple[str, float], np.ndarray] = {}
+    stitched_rf_vec: np.ndarray | None = None
     for key, p0 in first_paths.items():
         strat_name, cost_bps = str(key[0]), float(key[1])
         matched = []
@@ -2904,6 +4198,15 @@ def stitch_multifold_backtest_summaries(
         stitched_steps: list[PortfolioStepOutput] = [
             step for fp in matched for step in cast(Sequence[PortfolioStepOutput], fp["step_outputs"])
         ]
+        if all("rf_daily" in fp for fp in matched):
+            rf_cat = np.ascontiguousarray(
+                np.concatenate([np.asarray(fp["rf_daily"], dtype=np.float64) for fp in matched], axis=0),
+                dtype=np.float64,
+            )
+        else:
+            rf_cat = np.full(stitched_net_ret.shape[0], r_f_daily, dtype=np.float64)
+        stitched_rf_vec = rf_cat
+        stitched_excess_by_key[(strat_name, cost_bps)] = stitched_net_ret - rf_cat
 
         if all("ew_excess_ret" in fp for fp in matched):
             stitched_ew_excess = np.ascontiguousarray(
@@ -2959,6 +4262,21 @@ def stitch_multifold_backtest_summaries(
                     dtype=np.float64,
                 )
 
+        # Aggregate alpha saturation & dual-radius telemetry across stitched folds.
+        n_sat_tot = 0
+        min_alphas: list[float] = []
+        max_alphas: list[float] = []
+        proj_rads: list[float] = []
+        joint_rads: list[float] = []
+        for fp in matched:
+            tel_fp = fp.get("telemetry")
+            if isinstance(tel_fp, Mapping):
+                n_sat_tot += int(tel_fp.get("n_alpha_saturations", 0))
+                min_alphas.append(float(tel_fp.get("min_alpha_t", 0.0)))
+                max_alphas.append(float(tel_fp.get("max_alpha_t", 0.0)))
+                proj_rads.append(float(tel_fp.get("mean_proj_radius", 0.0)))
+                joint_rads.append(float(tel_fp.get("mean_joint_radius", 0.0)))
+
         summary = _summarize_backtest_path(
             strategy_name=strat_name,
             cal_level=str(p0["cal_level"]),
@@ -2968,14 +4286,30 @@ def stitch_multifold_backtest_summaries(
             net_returns=stitched_net_ret,
             step_outputs=stitched_steps,
             risk_free_annual=cfg.risk_free_annual,
+            rf_daily=rf_cat,
             ew_excess_ret=stitched_ew_excess,
             lw_minvar_excess_ret=stitched_lw_excess,
             lw_minvar_capped_excess_ret=stitched_lw_capped_excess,
             bootstrap_block_len=cfg.bootstrap_block_len,
             bootstrap_reps=cfg.bootstrap_reps,
             seed=cfg.seed,
+            n_alpha_saturations=n_sat_tot,
+            min_alpha_t=(min(min_alphas) if min_alphas else 0.0),
+            max_alpha_t=(max(max_alphas) if max_alphas else 0.0),
+            mean_proj_radius=(float(np.mean(proj_rads)) if proj_rads else 0.0),
+            mean_joint_radius=(float(np.mean(joint_rads)) if joint_rads else 0.0),
         )
         stitched_portfolios.append(summary.to_dict())
+
+    if stitched_rf_vec is not None and stitched_portfolios:
+        _apply_multiplicity_metrics(
+            stitched_portfolios,
+            stitched_excess_by_key,
+            rf_daily_vec=stitched_rf_vec,
+            bootstrap_block_len=cfg.bootstrap_block_len,
+            bootstrap_reps=cfg.bootstrap_reps,
+            seed=cfg.seed,
+        )
 
     # Aggregate calibration ladder weighted by evaluation day counts and pooled concatenated step radii.
     first_cal = cast(Mapping[str, Mapping[str, float]], fold_results[0]["calibration_ladder"])
@@ -3051,12 +4385,19 @@ compute_causal_gjr_garch_vol = _compute_causal_gjr_garch_vol
 __all__ = [
     "_compute_causal_ewma20_vol",
     "_compute_causal_gjr_garch_vol",
+    "apply_terminal_delisting_haircuts",
     "build_causal_forecast_h_repr",
     "calibrate_causal_projected_1d",
     "compute_causal_ewma20_vol",
     "compute_causal_gjr_garch_vol",
+    "compute_dsr_and_mintrl",
     "extract_daily_simple_returns",
+    "extract_trailing_daily_simple_returns",
+    "get_default_tbill_rf_daily",
     "ledoit_wolf_sharpe_bootstrap_pvalue",
+    "load_rf_daily_csv",
+    "resolve_delisting_haircut_map",
+    "romano_wolf_stepdown_pvalues",
     "run_stage2_ablation_backtest",
     "simulate_daily_mtm_backtest",
     "solve_calibration_portfolio_step",
