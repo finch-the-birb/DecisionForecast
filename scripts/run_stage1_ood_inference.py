@@ -111,7 +111,10 @@ def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
     dc_out = dict(dc)
     dc_out.setdefault("d_endo", int(mc.get("d_endo", 3)))
     dc_out.setdefault("d_exo", int(mc.get("d_exo", 19)))
+    channel_readout = str(mc.get("channel_readout", "target_only")).strip().lower()
     raw_norm_scope = str(mc.get("norm_scope", "target_only")).strip().lower()
+    if raw_norm_scope == "all" and (channel_readout == "target_only" or bb_name == "patchtst"):
+        raw_norm_scope = "target_only"
     bb_cfg: dict[str, Any] = {
         "name": bb_name,
         "d_model": int(mc.get("d_model", 64)),
@@ -124,11 +127,23 @@ def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
         "use_instance_norm": bool(mc.get("use_instance_norm", True)),
         "norm_scope": raw_norm_scope,
         "allow_unsafe_norm_scope": raw_norm_scope == "all",
-        "channel_readout": str(mc.get("channel_readout", "target_only")),
-        "pool_mode": str(mc.get("pool_mode", "mean_last")),
+        "channel_readout": channel_readout,
         "post_ln": bool(mc.get("post_ln", False)),
     }
-    for extra in ("down_sampling_layers", "down_sampling_window", "moving_avg", "fmm_pool_mode", "channel_independent"):
+    if "pool_mode" in mc or bb_name == "patchtst":
+        bb_cfg["pool_mode"] = str(mc.get("pool_mode", "mean_last"))
+    for extra in (
+        "down_sampling_layers",
+        "down_sampling_window",
+        "down_sampling_method",
+        "decomp_method",
+        "moving_avg",
+        "top_k",
+        "fmm_pool_mode",
+        "channel_independence",
+        "channel_independent",
+        "exo_subset",
+    ):
         if extra in mc:
             bb_cfg[extra] = mc[extra]
     fus_cfg: dict[str, Any] = {
