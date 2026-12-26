@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -41,6 +41,7 @@ ClassicalBaselineName = Literal[
 MeanMode = Literal["risk_only", "shrunk_mu"]
 RadiusMode = Literal["projected_1d", "joint"]
 RiskScaleSource = Literal["quantile_spread", "sigma_h", "sigma_panel"]
+LoraFitSplit = Literal["val1", "val2"]
 
 CALIBRATION_LEVELS: tuple[CalibrationLevel, ...] = (
     "Cal-0",
@@ -70,7 +71,8 @@ CLASSICAL_BASELINES: tuple[ClassicalBaselineName, ...] = (
 MEAN_MODES: tuple[MeanMode, ...] = ("risk_only", "shrunk_mu")
 RADIUS_MODES: tuple[RadiusMode, ...] = ("projected_1d", "joint")
 RISK_SCALE_SOURCES: tuple[RiskScaleSource, ...] = ("quantile_spread", "sigma_h", "sigma_panel")
-_VALID_UNIFIED_CAL_SCALES: frozenset[str] = frozenset({"ewma_shared", "model_native"})
+LORA_FIT_SPLITS: tuple[LoraFitSplit, ...] = ("val1", "val2")
+_LEGACY_IGNORED_KEYS: frozenset[str] = frozenset({"stage1_gamma", "unified_cal_scale", "tail_mode"})
 _VALID_SOLVER_BACKENDS: frozenset[str] = frozenset({"auto", "native", "cvxpy"})
 
 
@@ -87,9 +89,6 @@ class Stage2Config:
     alpha_min: float = 1e-3
     alpha_max: float = 0.50
     pool_shrink_lambda: float = 0.75
-    stage1_gamma: float = 0.0
-    unified_cal_scale: str = "ewma_shared"
-    tail_mode: str = "left_tail_smooth"
     hac_mode: str = "auto_nw94"
     hln_adjust: bool = True
     aci_gamma: float = 0.005
@@ -123,16 +122,25 @@ class Stage2Config:
     solver_tol: float = 1e-9
     solver_max_iter: int = 400
     cost_bps_grid: tuple[float, ...] = (0.0, 5.0, 10.0)
-    bootstrap_reps: int = 500
+    bootstrap_reps: int = 5000
     bootstrap_block_len: int = 10
     seed: int = 42
+    execution_lag_bars: int = 0
+    use_ito_drift: bool = False
     enable_port5_lora: bool = False
+    lora_fit_split: LoraFitSplit = "val2"
+    lora_lambda_real: float = 0.0
     lora_rank: int = 4
     lora_alpha: float = 4.0
     lora_trust_rho: float = 0.25
     lora_lr: float = 5e-3
     lora_epochs: int = 15
     lora_val2_frac: float = 0.65
+    use_radius_pid: bool = False
+    radius_pid_lr: float = 0.05
+    delisting_haircut: float = 0.0
+    align_proj_rebalance_cadence: bool = True
+    decouple_shrunk_mu_radius: bool = True
     include_port4_decomp: bool = False
     enable_lora_all_cals: bool = False
 
@@ -158,12 +166,6 @@ class Stage2Config:
             )
         if not (0.0 <= self.pool_shrink_lambda <= 1.0):
             raise ValueError(f"pool_shrink_lambda must lie in [0, 1], got {self.pool_shrink_lambda}")
-        if self.stage1_gamma < 0.0:
-            raise ValueError(f"stage1_gamma must be >= 0, got {self.stage1_gamma}")
-        if self.unified_cal_scale not in _VALID_UNIFIED_CAL_SCALES:
-            raise ValueError(
-                f"unified_cal_scale must be one of {sorted(_VALID_UNIFIED_CAL_SCALES)}, got {self.unified_cal_scale!r}"
-            )
         if self.aci_gamma < 0.0 or self.exo_aci_kappa < 0.0:
             raise ValueError(
                 f"aci_gamma and exo_aci_kappa must be >= 0, got ({self.aci_gamma}, {self.exo_aci_kappa})"
@@ -247,6 +249,42 @@ class Stage2Config:
             raise TypeError(f"include_port4_decomp must be a bool, got {self.include_port4_decomp!r}")
         if not isinstance(self.enable_lora_all_cals, bool):
             raise TypeError(f"enable_lora_all_cals must be a bool, got {self.enable_lora_all_cals!r}")
+        if isinstance(self.execution_lag_bars, bool) or self.execution_lag_bars not in (0, 1):
+            raise ValueError(f"execution_lag_bars must be 0 or 1, got {self.execution_lag_bars!r}")
+        if not isinstance(self.use_ito_drift, bool):
+            raise TypeError(f"use_ito_drift must be a bool, got {self.use_ito_drift!r}")
+        if self.lora_fit_split not in LORA_FIT_SPLITS:
+            raise ValueError(f"lora_fit_split must be one of {LORA_FIT_SPLITS}, got {self.lora_fit_split!r}")
+        if (
+            isinstance(self.lora_lambda_real, bool)
+            or not math.isfinite(self.lora_lambda_real)
+            or not (0.0 <= self.lora_lambda_real <= 1.0)
+        ):
+            raise ValueError(
+                f"lora_lambda_real must be finite and lie in [0, 1], got {self.lora_lambda_real!r}"
+            )
+        if not isinstance(self.use_radius_pid, bool):
+            raise TypeError(f"use_radius_pid must be a bool, got {self.use_radius_pid!r}")
+        if (
+            isinstance(self.radius_pid_lr, bool)
+            or not math.isfinite(self.radius_pid_lr)
+            or self.radius_pid_lr <= 0.0
+        ):
+            raise ValueError(f"radius_pid_lr must be finite and > 0, got {self.radius_pid_lr!r}")
+        if (
+            isinstance(self.delisting_haircut, bool)
+            or not math.isfinite(self.delisting_haircut)
+            or not (-1.0 <= self.delisting_haircut <= 0.0)
+        ):
+            raise ValueError(
+                f"delisting_haircut must be finite and lie in [-1, 0], got {self.delisting_haircut!r}"
+            )
+        if not isinstance(self.align_proj_rebalance_cadence, bool):
+            raise TypeError(
+                f"align_proj_rebalance_cadence must be a bool, got {self.align_proj_rebalance_cadence!r}"
+            )
+        if not isinstance(self.decouple_shrunk_mu_radius, bool):
+            raise TypeError(f"decouple_shrunk_mu_radius must be a bool, got {self.decouple_shrunk_mu_radius!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration into a JSON/YAML-friendly dictionary."""
@@ -262,8 +300,9 @@ class Stage2Config:
         nested = cfg.get("stage2")
         source: Mapping[str, Any] = nested if isinstance(nested, Mapping) else cfg
 
+        source_filtered = {k: v for k, v in source.items() if k not in _LEGACY_IGNORED_KEYS}
         valid_fields = {f.name: f for f in fields(cls)}
-        unknown = set(source.keys()) - set(valid_fields.keys())
+        unknown = set(source_filtered.keys()) - set(valid_fields.keys())
         if unknown:
             raise ValueError(f"Unknown Stage2Config fields: {sorted(unknown)}")
 
@@ -280,28 +319,32 @@ class Stage2Config:
             "bootstrap_reps",
             "bootstrap_block_len",
             "seed",
+            "execution_lag_bars",
             "lora_rank",
             "lora_epochs",
         }
         bool_fields = {
             "hln_adjust",
             "adaptive_cov_shrinkage",
+            "use_ito_drift",
             "enable_port5_lora",
+            "use_radius_pid",
+            "align_proj_rebalance_cadence",
+            "decouple_shrunk_mu_radius",
             "include_port4_decomp",
             "enable_lora_all_cals",
         }
         str_fields = {
-            "unified_cal_scale",
-            "tail_mode",
             "hac_mode",
             "mean_mode",
             "radius_mode",
             "risk_scale_source",
             "solver_backend",
+            "lora_fit_split",
         }
 
         kwargs: dict[str, Any] = {}
-        for key, val in source.items():
+        for key, val in source_filtered.items():
             if key == "cost_bps_grid":
                 if isinstance(val, (str, bytes)) or not isinstance(val, Sequence):
                     raise TypeError(f"cost_bps_grid must be a sequence, got {val!r}")
@@ -331,6 +374,12 @@ class Stage2Config:
                             f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {val!r}"
                         )
                     kwargs[key] = cast(RiskScaleSource, val)
+                elif key == "lora_fit_split":
+                    if val not in LORA_FIT_SPLITS:
+                        raise ValueError(
+                            f"lora_fit_split must be one of {LORA_FIT_SPLITS}, got {val!r}"
+                        )
+                    kwargs[key] = cast(LoraFitSplit, val)
                 else:
                     kwargs[key] = str(val)
             else:
@@ -391,6 +440,15 @@ class Stage2BacktestSummary:
     n_days: int
     n_rebalances: int
     lw_pval_vs_lw_minvar_capped: float = 1.0
+    n_alpha_saturations: int = 0
+    min_alpha_t: float = 0.0
+    max_alpha_t: float = 0.0
+    mean_proj_radius: float = 0.0
+    mean_joint_radius: float = 0.0
+    paired_lw_pvalues: dict[str, float] = field(default_factory=dict)
+    rw_stepdown_pvalues: dict[str, float] = field(default_factory=dict)
+    dsr: float | None = None
+    mintrl: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize summary metrics into plain JSON-compatible primitives."""
@@ -420,12 +478,22 @@ class Stage2BacktestSummary:
             "lw_pval_vs_lw_minvar_capped": float(self.lw_pval_vs_lw_minvar_capped),
             "n_days": int(self.n_days),
             "n_rebalances": int(self.n_rebalances),
+            "n_alpha_saturations": int(self.n_alpha_saturations),
+            "min_alpha_t": float(self.min_alpha_t),
+            "max_alpha_t": float(self.max_alpha_t),
+            "mean_proj_radius": float(self.mean_proj_radius),
+            "mean_joint_radius": float(self.mean_joint_radius),
+            "paired_lw_pvalues": {str(k): float(v) for k, v in self.paired_lw_pvalues.items()},
+            "rw_stepdown_pvalues": {str(k): float(v) for k, v in self.rw_stepdown_pvalues.items()},
+            "dsr": None if self.dsr is None else float(self.dsr),
+            "mintrl": None if self.mintrl is None else float(self.mintrl),
         }
 
 
 __all__ = [
     "CALIBRATION_LEVELS",
     "CLASSICAL_BASELINES",
+    "LORA_FIT_SPLITS",
     "MEAN_MODES",
     "PORTFOLIO_LEVELS",
     "RADIUS_MODES",
@@ -433,6 +501,7 @@ __all__ = [
     "STAGE2_DEFAULT_QUANTILES",
     "CalibrationLevel",
     "ClassicalBaselineName",
+    "LoraFitSplit",
     "MeanMode",
     "PortfolioLevel",
     "PortfolioStepOutput",

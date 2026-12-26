@@ -187,9 +187,12 @@ def extract_stage1_funnel_inputs(
     unified_cal_scale: str = "ewma_shared",
     sigma_floor: float = 1e-4,
     scale_ewma_lambda: float = 0.0,
+    use_ito_drift: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract funnel-aggregated ``(mu_bar, sigma_bar, q_med_fun)`` in ``float64 [T, N]`` from ``Stage1Output``."""
     del unified_cal_scale  # Preserved in signature for backward compatibility; scale routing uses risk_scale_source.
+    if not isinstance(use_ito_drift, bool):
+        raise TypeError(f"use_ito_drift must be a bool, got {use_ito_drift!r}")
     floor = float(sigma_floor)
     if not math.isfinite(floor) or floor <= 0.0:
         raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor}")
@@ -226,13 +229,9 @@ def extract_stage1_funnel_inputs(
     w = _validate_funnel_weights(weights, h_len)
     nz = np.nonzero(w > 0.0)[0]
 
-    q_50 = np.where(np.isfinite(q_hat[:, :, :, med_idx]), q_hat[:, :, :, med_idx], 0.0)
+    q_50_finite = np.isfinite(q_hat[:, :, :, med_idx])
+    q_50 = np.where(q_50_finite, q_hat[:, :, :, med_idx], 0.0)
     q_med_fun = np.ascontiguousarray(np.tensordot(q_50[:, :, nz], w[nz], axes=([2], [0])), dtype=np.float64)
-
-    if mean_mode == "risk_only":
-        mu_bar = np.zeros_like(q_med_fun, dtype=np.float64)
-    else:
-        mu_bar = np.ascontiguousarray(float(mu_shrink_c) * q_med_fun, dtype=np.float64)
 
     used_quantile_spread = False
     if risk_scale_source == "quantile_spread":
@@ -274,6 +273,17 @@ def extract_stage1_funnel_inputs(
         raise ValueError(f"Unknown risk_scale_source={risk_scale_source!r}; expected one of {RISK_SCALE_SOURCES}")
 
     scale_clamped = np.where(np.isfinite(raw_scale), np.maximum(raw_scale, floor), floor)
+
+    if mean_mode == "risk_only":
+        mu_bar = np.zeros_like(q_med_fun, dtype=np.float64)
+    elif use_ito_drift:
+        # Apply Itô log-to-simple drift correction (+0.5 * sigma_h^2) to per-horizon mu_h before funnel aggregation.
+        mu_h = np.where(q_50_finite, q_50 + 0.5 * (scale_clamped * scale_clamped), 0.0)
+        mu_fun = np.tensordot(mu_h[:, :, nz], w[nz], axes=([2], [0]))
+        mu_bar = np.ascontiguousarray(float(mu_shrink_c) * mu_fun, dtype=np.float64)
+    else:
+        mu_bar = np.ascontiguousarray(float(mu_shrink_c) * q_med_fun, dtype=np.float64)
+
     sigma_agg = np.tensordot(scale_clamped[:, :, nz], w[nz], axes=([2], [0]))
     sigma_bar = np.ascontiguousarray(np.maximum(sigma_agg, floor), dtype=np.float64)
 
@@ -329,8 +339,13 @@ def causal_calibration_indices(
     window_size: int = 250,
     *,
     min_idx: int = 0,
+    date_idx: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return trailing 1D ``int64`` indices ``i`` strictly satisfying ``min_idx <= i`` and ``i + horizon_lag <= t``."""
+    """Return trailing 1D ``int64`` indices ``i`` strictly satisfying maturity at step ``t``.
+
+    When ``date_idx`` is provided, enforces ``int(date_idx[i]) + horizon_lag <= int(date_idx[t])``
+    over ``min_idx <= i < t`` (recovering matured scores across purge/embargo gaps).
+    """
     t_int = int(t)
     h_int = int(horizon_lag)
     win_int = int(window_size)
@@ -341,6 +356,25 @@ def causal_calibration_indices(
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     if min_int < 0:
         raise ValueError(f"min_idx must be >= 0, got {min_idx}")
+
+    if date_idx is not None:
+        date_arr = np.asarray(date_idx, dtype=np.int64)
+        if date_arr.ndim != 1:
+            raise ValueError(f"date_idx must be 1D, got shape {date_arr.shape}")
+        if t_int < 0 or t_int >= date_arr.size:
+            raise ValueError(f"t={t_int} out of bounds for date_idx of length {date_arr.size}")
+        if t_int <= min_int:
+            return np.empty(0, dtype=np.int64)
+        cand = np.arange(min_int, t_int, dtype=np.int64)
+        t_date = int(date_arr[t_int])
+        matured = cand[date_arr[cand] + h_int <= t_date]
+        if matured.size == 0:
+            return np.empty(0, dtype=np.int64)
+        out = np.ascontiguousarray(matured[-win_int:], dtype=np.int64)
+        assert out.ndim == 1 and out.size <= win_int
+        assert int(out[0]) >= min_int and int(out[-1]) < t_int
+        assert int(date_arr[int(out[-1])]) + h_int <= t_date
+        return out
 
     max_inclusive = t_int - h_int
     if max_inclusive < min_int:
