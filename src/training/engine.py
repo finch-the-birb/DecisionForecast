@@ -35,6 +35,7 @@ from src.data.walk_forward import DEFAULT_FOLDS, stage1_walk_forward_splits
 from src.features.orthogonal_basis import EXO_MACRO_COLUMNS, EXO_TECH_COLUMNS
 from src.models.quantile_losses import (
     STAGE1_QUANTILES,
+    ScaleNormalizedCRPSWinklerLoss,
     ScaleNormalizedTrapezoidalCRPSLoss,
 )
 from src.stage1 import Stage1Forecaster, apply_excess_loss_ogm_ge
@@ -111,7 +112,16 @@ def train_one_epoch(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
             out, y_target, valid_mask, scale_sigma, _ = forward_stage1_batch(forecaster, batch, device, text_bag_store=store)
         y_f32, sig_f32 = y_target.float(), scale_sigma.float()
-        loss, _ = criterion(out.q_hat.float(), y_f32, valid_mask=valid_mask, scale_sigma=sig_f32)
+        if "target_valid_mask" in batch:
+            tvm = batch["target_valid_mask"].to(device=device, dtype=torch.bool)
+            if tvm.shape == y_f32.shape:
+                target_valid_mask = tvm & valid_mask.unsqueeze(-1)
+            else:
+                target_valid_mask = valid_mask.unsqueeze(-1).expand_as(y_f32) & torch.isfinite(y_f32)
+        else:
+            target_valid_mask = valid_mask.unsqueeze(-1).expand_as(y_f32) & torch.isfinite(y_f32)
+        loss_mask = target_valid_mask if isinstance(criterion, ScaleNormalizedCRPSWinklerLoss) else valid_mask
+        loss, _ = criterion(out.q_hat.float(), y_f32, valid_mask=loss_mask, scale_sigma=sig_f32)
         total_loss, step_aux = loss, 0.0
 
         bp = out.diagnostics.get("branch_preds")

@@ -315,13 +315,29 @@ def _extract_bundle_tickers(bundle: dict[str, Any]) -> list[str] | None:
 
 
 def _extract_bundle_end_idx(bundle: dict[str, Any], expected_len: int) -> np.ndarray | None:
-    raw_e = bundle.get("end_idx")
-    if raw_e is None:
-        return None
-    arr = _to_numpy(raw_e)
-    if arr.shape == (int(expected_len),) and np.issubdtype(arr.dtype, np.integer):
-        return arr.astype(np.int64, copy=False)
+    for key in ("date_idx", "end_idx"):
+        raw_e = bundle.get(key)
+        if raw_e is None:
+            continue
+        arr = _to_numpy(raw_e)
+        if arr.shape == (int(expected_len),) and np.issubdtype(arr.dtype, np.integer):
+            return arr.astype(np.int64, copy=False)
     return None
+
+
+def _extract_bundle_target_valid_mask(
+    bundle: Mapping[str, Any], valid_mask: np.ndarray, targets: np.ndarray,
+) -> np.ndarray:
+    """Load 2D-per-bar ``[T, N, H]`` ``target_valid_mask`` with legacy fallback."""
+    raw_tv = bundle.get("target_valid_mask")
+    if raw_tv is not None:
+        tv = _to_numpy(raw_tv, dtype=bool)
+        if tv.shape == targets.shape:
+            return tv & valid_mask[..., None]
+        if tv.shape == valid_mask.shape:
+            return tv[..., None] & np.isfinite(targets)
+        raise ValueError(f"target_valid_mask shape {tv.shape} incompatible with targets {targets.shape}")
+    return valid_mask[..., None] & np.isfinite(targets)
 
 
 def _parse_exclude_tickers(raw: Sequence[str] | None) -> tuple[str, ...]:
@@ -390,6 +406,11 @@ def _load_model_folds(
             if test_data.get("valid_mask") is not None
             else np.ones(test_preds.shape[:2], dtype=bool)
         )
+
+        val2_tvm = _extract_bundle_target_valid_mask(val2_data, val2_valid, val2_targets)
+        test_tvm = _extract_bundle_target_valid_mask(test_data, test_valid, test_targets)
+        val2_valid_eff = val2_valid & np.any(val2_tvm, axis=-1)
+        test_valid_eff = test_valid & np.any(test_tvm, axis=-1)
 
         msg_vol_raw = test_data.get("msg_vol", test_data.get("msg_vol_test"))
         msg_vol_test = (
@@ -461,10 +482,10 @@ def _load_model_folds(
                 fold_id=idx,
                 val2_preds=val2_preds,
                 val2_targets=val2_targets,
-                val2_valid=val2_valid,
+                val2_valid=val2_valid_eff,
                 test_preds=test_preds,
                 test_targets=test_targets,
-                test_valid=test_valid,
+                test_valid=test_valid_eff,
                 msg_vol_test=msg_vol_test,
                 sigma_test=sigma_test,
                 sigma_cal=sigma_cal,
@@ -558,7 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude-tickers", action="append", default=None, help="Tickers to exclude across all models (comma-separated or repeated, e.g. --exclude-tickers BSV).")
     parser.add_argument("--combination-mode", choices=VALID_COMBINATION_MODES, default="hommel", help="Non-overlapping p-value combination rule (default: hommel).")
     parser.add_argument("--export-oos-losses-npz", type=Path, default=None, help="Optional path to export reference-model [T, N] CRPS/FZ0 OOS loss NPZ for export_dataset_stats.py.")
-    parser.add_argument("--mc-samples", type=int, default=500, help="Monte-Carlo draws for non-overlapping CC/DQ tests.")
+    parser.add_argument("--mc-samples", type=int, default=2500, help="Monte-Carlo draws for non-overlapping CC/DQ tests.")
     parser.add_argument("--n-boot", type=int, default=1000, help="Block bootstrap replications for Hansen MCS.")
     parser.add_argument("--anchor-horizons", default="1,5,10", help="Comma-separated 1-based anchor horizons (default: 1,5,10).")
     parser.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed for Monte-Carlo combination and MCS bootstrap.")

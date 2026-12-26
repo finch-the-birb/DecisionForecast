@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Self
 
 import numpy as np
+from joblib import Parallel, delayed  # type: ignore[import-untyped]
 from scipy import optimize, stats  # type: ignore[import-untyped]
 
 from src.features.orthogonal_basis import (
@@ -542,14 +544,192 @@ class AsymHARSkewTBaseline:
         return q_hat
 
 
+def _resolve_n_jobs(n_jobs: int | None) -> int:
+    if n_jobs is None or int(n_jobs) == -1:
+        return min(os.cpu_count() or 1, 8)
+    val = int(n_jobs)
+    if val == 0 or val < -1:
+        raise ValueError(f"n_jobs must be None, -1, or >= 1, got {n_jobs}")
+    return val
+
+
+def _fit_caviar_horizon_task(
+    ticker_idx: int,
+    h: int,
+    r_tr: np.ndarray,
+    taus_arr: np.ndarray,
+) -> tuple[int, int, tuple[tuple[float, float, float, float, float], ...] | None]:
+    rp, rn, yt = CAViaRASBaseline._direct_h_targets(r_tr, h)
+    std_h = float(np.std(yt)) if yt.size >= 30 else 0.0
+    if yt.size < 30 or np.allclose(yt, yt[0]) or not np.isfinite(std_h) or std_h < 1e-8:
+        return ticker_idx, h - 1, None
+    wq = np.quantile(yt[: min(50, max(10, yt.size // 4))], taus_arr)
+    qp = tuple(
+        (*CAViaRASBaseline.fit_single_params(float(tau), rp, rn, yt, float(wq[qi]), std_h), float(wq[qi]))
+        for qi, tau in enumerate(taus_arr)
+    )
+    return ticker_idx, h - 1, qp
+
+
+def _fit_predict_caviar_horizon_task(
+    h: int,
+    clean_rets: np.ndarray,
+    r_pos_all: np.ndarray,
+    r_neg_all: np.ndarray,
+    taus_arr: np.ndarray,
+    fallback_h: np.ndarray,
+) -> tuple[int, np.ndarray]:
+    rp_h, rn_h, y_h = CAViaRASBaseline._direct_h_targets(clean_rets, h)
+    std_h = float(np.std(y_h)) if y_h.size > 1 else 0.0
+    if y_h.size < 30 or np.allclose(y_h, y_h[0]) or not np.isfinite(std_h) or std_h < 1e-8:
+        return h - 1, fallback_h.copy()
+    warmup_q = np.quantile(y_h[: min(50, max(10, y_h.size // 4))], taus_arr)
+    out_h = np.empty(taus_arr.size, dtype=np.float64)
+    start_j = int(r_pos_all.size) - h
+    for qi, tau in enumerate(taus_arr):
+        q_init = float(warmup_q[qi])
+        b0, b1, b2, b3 = CAViaRASBaseline.fit_single_params(float(tau), rp_h, rn_h, y_h, q_init, std_h)
+        q_hist = CAViaRASBaseline._caviar_as_recursion(b0, b1, b2, b3, q_init, rp_h, rn_h)
+        q_cur = float(q_hist[-1])
+        for j in range(start_j, int(r_pos_all.size)):
+            q_cur = b0 + b1 * q_cur + b2 * float(r_pos_all[j]) + b3 * float(r_neg_all[j])
+        out_h[qi] = float(q_cur) if np.isfinite(q_cur) else q_init
+    return h - 1, out_h
+
+
+def _predict_caviar_ticker_task(
+    ticker_idx: int,
+    clean_rets: np.ndarray,
+    horizon_params: tuple[tuple[tuple[float, float, float, float, float], ...] | None, ...] | None,
+    fallback: np.ndarray,
+    horizon: int,
+    n_quantiles: int,
+) -> tuple[int, np.ndarray]:
+    if horizon_params is None or clean_rets.size == 0:
+        return ticker_idx, fallback.copy()
+    rp, rn = np.maximum(clean_rets, 0.0), np.maximum(-clean_rets, 0.0)
+    q_mat = np.empty((horizon, n_quantiles), dtype=np.float64)
+    for h_idx in range(horizon):
+        qp = horizon_params[h_idx]
+        if qp is None:
+            q_mat[h_idx] = fallback[h_idx]
+            continue
+        qh = np.array(
+            [
+                float(seq[-1]) if (seq := CAViaRASBaseline._caviar_as_recursion(b0, b1, b2, b3, qi, rp, rn)).size > 0 and np.isfinite(seq[-1]) else qi
+                for b0, b1, b2, b3, qi in qp
+            ],
+            dtype=np.float64,
+        )
+        q_mat[h_idx] = np.sort(qh) if np.isfinite(qh).all() else fallback[h_idx]
+    out_q = np.sort(np.nan_to_num(q_mat, nan=0.0, posinf=0.0, neginf=0.0), axis=-1)
+    return ticker_idx, out_q if np.isfinite(out_q).all() else fallback.copy()
+
+
 class CAViaRASBaseline:
     """Engle & Manganelli (2004) Asymmetric Slope CAViaR baseline with direct-h quantile estimation."""
 
-    def __init__(self, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES) -> None:
+    def __init__(self, horizon: int = 10, quantiles: Sequence[float] = STAGE1_QUANTILES, *, n_jobs: int | None = None) -> None:
         if horizon < 1:
             raise ValueError(f"horizon must be >= 1, got {horizon}")
         self.horizon, self.quantiles = int(horizon), _validate_quantiles(quantiles)
         self.n_quantiles, self._taus = len(self.quantiles), np.asarray(self.quantiles, dtype=np.float64)
+        self.n_jobs = _resolve_n_jobs(n_jobs)
+        self._fitted_states_: list[tuple[tuple[tuple[tuple[float, float, float, float, float], ...] | None, ...] | None, np.ndarray]] | None = None
+        self._fitted_is_1d_: bool = False
+
+    def fit(self, returns: np.ndarray, is_tradable: np.ndarray | None = None) -> Self:
+        """Fit direct-h CAViaR-AS parameters for a 1D series ``[T]`` or 2D panel ``[T, N]``."""
+        arr = np.asarray(returns, dtype=np.float64)
+        if arr.ndim == 1:
+            self._fitted_is_1d_ = True
+            panel = arr[:, None]
+            trad = None if is_tradable is None else np.asarray(is_tradable, dtype=bool).reshape(-1, 1)
+        elif arr.ndim == 2:
+            self._fitted_is_1d_ = False
+            panel = arr
+            trad = None if is_tradable is None else np.asarray(is_tradable, dtype=bool)
+        else:
+            raise ValueError(f"Expected 1D [T] or 2D [T, N] returns, got shape {arr.shape}")
+        if trad is not None and trad.shape != panel.shape:
+            raise ValueError(f"is_tradable shape {trad.shape} != returns shape {panel.shape}")
+
+        n_tickers = int(panel.shape[1])
+        fallbacks: list[np.ndarray] = []
+        h_params_by_ticker: list[list[tuple[tuple[float, float, float, float, float], ...] | None] | None] = [None] * n_tickers
+        tasks: list[tuple[int, int, np.ndarray]] = []
+        for k in range(n_tickers):
+            raw_k = panel[:, k][trad[:, k]] if trad is not None else panel[:, k]
+            r_tr = _clean_returns_1d(raw_k)
+            fallbacks.append(_empirical_sqrt_h_fallback(r_tr, self.horizon, self._taus))
+            std_r = float(np.std(r_tr)) if r_tr.size >= 30 else 0.0
+            if r_tr.size < 30 or np.allclose(r_tr, r_tr[0]) or not np.isfinite(std_r) or std_r < 1e-8:
+                continue
+            h_params_by_ticker[k] = [None] * self.horizon
+            for h in range(1, self.horizon + 1):
+                tasks.append((k, h, r_tr))
+
+        if tasks:
+            if self.n_jobs == 1 or len(tasks) <= 1:
+                results = [_fit_caviar_horizon_task(k, h, r_tr, self._taus) for k, h, r_tr in tasks]
+            else:
+                results = list(
+                    Parallel(n_jobs=self.n_jobs)(
+                        delayed(_fit_caviar_horizon_task)(k, h, r_tr, self._taus) for k, h, r_tr in tasks
+                    )
+                )
+            for k, h_idx, qp in results:
+                bucket = h_params_by_ticker[k]
+                assert bucket is not None
+                bucket[h_idx] = qp
+
+        self._fitted_states_ = [
+            (tuple(hp) if hp is not None else None, fallbacks[k])
+            for k, hp in enumerate(h_params_by_ticker)
+        ]
+        return self
+
+    def predict(self, returns: np.ndarray, is_tradable: np.ndarray | None = None) -> np.ndarray:
+        """Predict sorted ``[H, Q]`` (1D input) or ``[N, H, Q]`` (2D panel input) causal quantiles."""
+        if self._fitted_states_ is None:
+            raise RuntimeError("CAViaRASBaseline must be fitted before calling predict()")
+        arr = np.asarray(returns, dtype=np.float64)
+        is_1d = arr.ndim == 1
+        if is_1d:
+            panel = arr[:, None]
+            trad = None if is_tradable is None else np.asarray(is_tradable, dtype=bool).reshape(-1, 1)
+        elif arr.ndim == 2:
+            panel = arr
+            trad = None if is_tradable is None else np.asarray(is_tradable, dtype=bool)
+        else:
+            raise ValueError(f"Expected 1D [T] or 2D [T, N] returns, got shape {arr.shape}")
+        n_tickers = int(panel.shape[1])
+        if n_tickers != len(self._fitted_states_):
+            raise ValueError(f"Expected {len(self._fitted_states_)} tickers at predict time, got {n_tickers}")
+        if trad is not None and trad.shape != panel.shape:
+            raise ValueError(f"is_tradable shape {trad.shape} != returns shape {panel.shape}")
+
+        cleaned = [
+            _clean_returns_1d(panel[:, k][trad[:, k]] if trad is not None else panel[:, k])
+            for k in range(n_tickers)
+        ]
+        if self.n_jobs == 1 or n_tickers <= 1:
+            res = [
+                _predict_caviar_ticker_task(k, cleaned[k], self._fitted_states_[k][0], self._fitted_states_[k][1], self.horizon, self.n_quantiles)
+                for k in range(n_tickers)
+            ]
+        else:
+            res = list(
+                Parallel(n_jobs=self.n_jobs)(
+                    delayed(_predict_caviar_ticker_task)(k, cleaned[k], self._fitted_states_[k][0], self._fitted_states_[k][1], self.horizon, self.n_quantiles)
+                    for k in range(n_tickers)
+                )
+            )
+        preds = np.empty((n_tickers, self.horizon, self.n_quantiles), dtype=np.float64)
+        for k, q_k in res:
+            preds[k] = q_k
+        assert np.isfinite(preds).all()
+        return preds[0] if is_1d else preds
 
     @staticmethod
     def _caviar_as_recursion(b0: float, b1: float, b2: float, b3: float, q_init: float, r_pos: np.ndarray, r_neg: np.ndarray) -> np.ndarray:
@@ -625,18 +805,20 @@ class CAViaRASBaseline:
             return fallback
         r_pos_all, r_neg_all = np.maximum(clean_rets, 0.0), np.maximum(-clean_rets, 0.0)
         q_mat = np.empty((self.horizon, self.n_quantiles), dtype=np.float64)
-        for h_idx in range(self.horizon):
-            h = h_idx + 1
-            rp_h, rn_h, y_h = self._direct_h_targets(clean_rets, h)
-            std_h = float(np.std(y_h)) if y_h.size > 1 else 0.0
-            if y_h.size < 30 or np.allclose(y_h, y_h[0]) or not np.isfinite(std_h) or std_h < 1e-8:
-                q_mat[h_idx] = fallback[h_idx]
-                continue
-            warmup_q = np.quantile(y_h[: min(50, max(10, y_h.size // 4))], self._taus)
-            for qi, tau in enumerate(self.quantiles):
-                q_mat[h_idx, qi] = self._fit_single_quantile_direct_h(
-                    r_pos_all, r_neg_all, h, float(tau), rp_h, rn_h, y_h, float(warmup_q[qi]), std_h,
+        if self.n_jobs == 1 or self.horizon <= 1:
+            results = [
+                _fit_predict_caviar_horizon_task(h, clean_rets, r_pos_all, r_neg_all, self._taus, fallback[h - 1])
+                for h in range(1, self.horizon + 1)
+            ]
+        else:
+            results = list(
+                Parallel(n_jobs=self.n_jobs)(
+                    delayed(_fit_predict_caviar_horizon_task)(h, clean_rets, r_pos_all, r_neg_all, self._taus, fallback[h - 1])
+                    for h in range(1, self.horizon + 1)
                 )
+            )
+        for h_idx, out_h in results:
+            q_mat[h_idx] = out_h
         sorted_q = np.sort(np.nan_to_num(q_mat, nan=0.0, posinf=0.0, neginf=0.0), axis=-1)  # [H, Q]
         assert sorted_q.shape == (self.horizon, self.n_quantiles) and np.isfinite(sorted_q).all()
         return sorted_q

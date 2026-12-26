@@ -151,17 +151,26 @@ def _validate_panel_and_indices(
 
 
 def _extract_targets_and_masks(close_panel: np.ndarray, is_tradable_panel: np.ndarray, indices: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract cumulative log-return targets ``[T, N, H]``, causal ``valid_mask`` ``[T, N]``, and 2D-per-bar ``target_valid_mask`` ``[T, N, H]``."""
     t_len, n_tickers = int(indices.shape[0]), int(close_panel.shape[1])
     targets = np.zeros((t_len, n_tickers, horizon), dtype=np.float64)
-    valid_mask, target_ok = np.zeros((t_len, n_tickers), dtype=bool), np.zeros((t_len, n_tickers), dtype=bool)
+    valid_mask = np.zeros((t_len, n_tickers), dtype=bool)
+    target_valid_mask = np.zeros((t_len, n_tickers, horizon), dtype=bool)
     for i, raw_end in enumerate(indices):
         end_idx = int(raw_end)
         valid_mask[i] = is_tradable_panel[end_idx - 1]
         for k in range(n_tickers):
-            p0, p_fut = float(close_panel[end_idx - 1, k]), close_panel[end_idx : end_idx + horizon, k]
-            if np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all():
-                targets[i, k], target_ok[i, k] = np.log(p_fut / p0), True
-    return targets, valid_mask, target_ok
+            p0 = float(close_panel[end_idx - 1, k])
+            if not (np.isfinite(p0) and p0 > 0.0):
+                valid_mask[i, k] = False
+            elif valid_mask[i, k]:
+                p_fut = close_panel[end_idx : end_idx + horizon, k]
+                fut_ok = np.isfinite(p_fut) & (p_fut > 0.0)
+                target_valid_mask[i, k] = fut_ok
+                if bool(fut_ok.any()):
+                    safe_p_fut = np.where(fut_ok, p_fut, p0)
+                    targets[i, k] = np.where(fut_ok, np.log(safe_p_fut / p0), 0.0)
+    return targets, valid_mask, target_valid_mask
 
 
 def _build_revin_window_features(endo_panel: np.ndarray, exo_scaled: np.ndarray, indices: np.ndarray, lookback: int) -> tuple[np.ndarray, np.ndarray]:
@@ -336,28 +345,15 @@ def _predict_frozen_garch_x_with_fitted(models: Sequence[GJRGARCHXSkewTBaseline]
     return preds, targets, valid_mask
 
 
-def _fit_frozen_caviar_as(endo_panel: np.ndarray, is_tradable_panel: np.ndarray, train_end: int, horizon: int, quantiles: tuple[float, ...]) -> list[_FrozenCAViaRASTickerState]:
-    returns_panel, taus_arr = np.asarray(endo_panel[:, :, 0], dtype=np.float64), np.asarray(quantiles, dtype=np.float64)
-    states: list[_FrozenCAViaRASTickerState] = []
-    for k in range(int(endo_panel.shape[1])):
-        r_tr = _clean_returns_1d(returns_panel[:train_end, k][is_tradable_panel[:train_end, k]])
-        fb = _empirical_sqrt_h_fallback(r_tr, horizon, taus_arr)
-        std_r = float(np.std(r_tr)) if r_tr.size >= 30 else 0.0
-        if r_tr.size < 30 or np.allclose(r_tr, r_tr[0]) or not np.isfinite(std_r) or std_r < 1e-8:
-            states.append(_FrozenCAViaRASTickerState(None, fb))
-            continue
-        h_params: list[tuple[tuple[float, float, float, float, float], ...] | None] = []
-        for h in range(1, horizon + 1):
-            rp, rn, yt = CAViaRASBaseline._direct_h_targets(r_tr, h)
-            std_h = float(np.std(yt)) if yt.size >= 30 else 0.0
-            if yt.size < 30 or np.allclose(yt, yt[0]) or not np.isfinite(std_h) or std_h < 1e-8:
-                h_params.append(None)
-                continue
-            wq = np.quantile(yt[: min(50, max(10, yt.size // 4))], taus_arr)
-            qp = tuple((*CAViaRASBaseline.fit_single_params(float(tau), rp, rn, yt, float(wq[qi]), std_h), float(wq[qi])) for qi, tau in enumerate(quantiles))
-            h_params.append(qp)
-        states.append(_FrozenCAViaRASTickerState(tuple(h_params), fb))
-    return states
+def _fit_frozen_caviar_as(
+    endo_panel: np.ndarray, is_tradable_panel: np.ndarray, train_end: int, horizon: int, quantiles: tuple[float, ...],
+    *, n_jobs: int | None = None,
+) -> list[_FrozenCAViaRASTickerState]:
+    returns_panel = np.asarray(endo_panel[:train_end, :, 0], dtype=np.float64)
+    trad_slice = np.asarray(is_tradable_panel[:train_end], dtype=bool)
+    model = CAViaRASBaseline(horizon=horizon, quantiles=quantiles, n_jobs=n_jobs).fit(returns_panel, is_tradable=trad_slice)
+    assert model._fitted_states_ is not None
+    return [_FrozenCAViaRASTickerState(hp, fb) for hp, fb in model._fitted_states_]
 
 
 def _predict_frozen_caviar_with_fitted(states: Sequence[_FrozenCAViaRASTickerState], endo_panel: np.ndarray, close_panel: np.ndarray, is_tradable_panel: np.ndarray, eval_indices: np.ndarray, horizon: int, n_quantiles: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -475,7 +471,7 @@ def _fit_and_predict_splits(
         tr_mask[: int(tr_idx.max())] = True
         exo_sc = RobustExoScaler().fit(exo, _exo_feature_names(int(exo.shape[2])), tr_mask, is_tradable=trad).transform(exo)
         y_tr, v_tr, ok_tr = _extract_targets_and_masks(close, trad, tr_idx, horizon)
-        keep = v_tr & ok_tr
+        keep = v_tr & np.all(ok_tr, axis=-1)
         if not np.any(keep):
             raise ValueError(f"No valid tradable training windows available for {model_name}")
         sqrt_h = np.sqrt(np.arange(1, horizon + 1, dtype=np.float64))
@@ -515,7 +511,7 @@ def _fit_and_predict_splits(
         if val_indices is not None and np.asarray(val_indices).size > 0:
             v_idx = np.asarray(val_indices, dtype=np.int64)
             y_v, vv_m, ok_v = _extract_targets_and_masks(close, trad, v_idx, horizon)
-            keep_v = vv_m & ok_v
+            keep_v = vv_m & np.all(ok_v, axis=-1)
             if np.any(keep_v):
                 x_tab_v, sig_v = build_causal_volmacro_features(endo, exo_sc, v_idx, lookback), sig_panel[v_idx - 1]
                 x_val_arg = x_tab_v[keep_v]
@@ -664,12 +660,17 @@ def run_stage1_econometric_fold(
         if res_mod in ("gjr_garch", "garch_x"):
             extra_metrics.update(telemetry.to_dict("gjr_"))
 
-        val1_scores = evaluate_stage1_scores(val1_preds, val1_targets, quantiles=taus, alpha=float(alpha), valid_mask=val1_valid)
-        val2_scores = evaluate_stage1_scores(val2_preds, val2_targets, quantiles=taus, alpha=float(alpha), valid_mask=val2_valid)
-        test_raw = evaluate_stage1_scores(test_preds, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_valid)
+        _, _, val1_tvm = _extract_targets_and_masks(close_v, trad_v, v1_v, int(horizon))
+        _, _, val2_tvm = _extract_targets_and_masks(close_v, trad_v, v2_v, int(horizon))
+        _, _, test_tvm = _extract_targets_and_masks(close_v, trad_v, te_v, int(horizon))
+        emb_tvm = _extract_targets_and_masks(close_v, trad_v, emb_v, int(horizon))[2] if emb_v.size > 0 else None
+
+        val1_scores = evaluate_stage1_scores(val1_preds, val1_targets, quantiles=taus, alpha=float(alpha), valid_mask=val1_tvm)
+        val2_scores = evaluate_stage1_scores(val2_preds, val2_targets, quantiles=taus, alpha=float(alpha), valid_mask=val2_tvm)
+        test_raw = evaluate_stage1_scores(test_preds, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_tvm)
         cal_res = calibrate_panel_asymmetric_cqr_aci(val2_preds, val2_targets, test_preds, test_targets, quantiles=taus, alpha=float(alpha), gamma=float(gamma), window_size=int(window_size), valid_cal=val2_valid, valid_test=test_valid)
         assert cal_res.quantiles_cal is not None
-        cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_valid)
+        cal_scores = evaluate_stage1_scores(cal_res.quantiles_cal, test_targets, quantiles=taus, alpha=float(alpha), valid_mask=test_tvm)
 
         tr_anchor = _validate_train_indices(tr_idx, int(lookback), int(endo_p.shape[0]), int(horizon), max_train_windows)
         tr_mask = np.zeros(int(endo_p.shape[0]), dtype=bool)
@@ -683,26 +684,28 @@ def run_stage1_econometric_fold(
         out_dir.mkdir(parents=True, exist_ok=True)
         qt = torch.tensor(taus, dtype=torch.float64)
 
-        def _bundle(p: np.ndarray, y: np.ndarray, v: np.ndarray, idx_a: np.ndarray, sp: np.ndarray) -> dict[str, torch.Tensor]:
+        def _bundle(p: np.ndarray, y: np.ndarray, v: np.ndarray, tvm: np.ndarray, idx_a: np.ndarray, sp: np.ndarray) -> dict[str, torch.Tensor]:
             return {
                 "preds": torch.from_numpy(p), "targets": torch.from_numpy(y), "valid_mask": torch.from_numpy(v),
+                "target_valid_mask": torch.from_numpy(np.ascontiguousarray(tvm, dtype=bool)),
                 "quantiles": qt.clone(), "sigma": torch.from_numpy(_compute_cross_sectional_sigma(endo_p, v, idx_a, int(lookback))),
-                "sigma_h": torch.from_numpy(sp), "sigma_panel": torch.from_numpy(sp), "date_idx": torch.from_numpy(idx_a),
+                "sigma_h": torch.from_numpy(sp), "sigma_panel": torch.from_numpy(sp),
+                "date_idx": torch.from_numpy(np.ascontiguousarray(idx_a, dtype=np.int64)),
             }
 
-        torch.save(_bundle(val1_preds, val1_targets, val1_valid, v1_v, v1_sig_p), out_dir / "val1_predictions.pt")
-        if emb_v.size > 0 and emb_preds is not None and emb_targets is not None and emb_valid is not None:
+        torch.save(_bundle(val1_preds, val1_targets, val1_valid, val1_tvm, v1_v, v1_sig_p), out_dir / "val1_predictions.pt")
+        if emb_v.size > 0 and emb_preds is not None and emb_targets is not None and emb_valid is not None and emb_tvm is not None:
             emb_sig_p = np.ascontiguousarray(np.maximum(anchor_p.anchor_gjr_sigma[emb_v - 1], np.float32(1e-6)), dtype=np.float32)
-            torch.save(_bundle(emb_preds, emb_targets, emb_valid, emb_v, emb_sig_p), out_dir / "embargo_predictions.pt")
+            torch.save(_bundle(emb_preds, emb_targets, emb_valid, emb_tvm, emb_v, emb_sig_p), out_dir / "embargo_predictions.pt")
 
         val2_pt, val2_compat = out_dir / "val2_predictions.pt", out_dir / "val_2_predictions.pt"
-        torch.save(_bundle(val2_preds, val2_targets, val2_valid, v2_v, v2_sig_p), val2_pt)
+        torch.save(_bundle(val2_preds, val2_targets, val2_valid, val2_tvm, v2_v, v2_sig_p), val2_pt)
         val2_compat.unlink(missing_ok=True)
         try:
             os.link(val2_pt, val2_compat)
         except OSError:
             shutil.copyfile(val2_pt, val2_compat)
-        torch.save(_bundle(test_preds, test_targets, test_valid, te_v, te_sig_p), out_dir / "test_predictions.pt")
+        torch.save(_bundle(test_preds, test_targets, test_valid, test_tvm, te_v, te_sig_p), out_dir / "test_predictions.pt")
         torch.save({"quantiles_cal": torch.from_numpy(cal_res.quantiles_cal), "lower_cal": torch.from_numpy(cal_res.lower_cal), "upper_cal": torch.from_numpy(cal_res.upper_cal), "es_cal": torch.from_numpy(cal_res.es_cal) if cal_res.es_cal is not None else None}, out_dir / "calibrated_predictions.pt")
 
         combined: dict[str, float] = {
