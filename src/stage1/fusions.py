@@ -219,6 +219,198 @@ class MSGCAFusion(nn.Module):
         return FusionState(h_repr=h_repr, branch_aux=branch_aux, news_scale_feats=news_feats, diagnostics=self.get_fusion_diagnostics())
 
 
+def causal_cross_day_surprise(
+    h_txt: torch.Tensor,
+    day_has_news: torch.Tensor,
+    *,
+    beta: float = 0.7,
+    gamma_nov: float = 0.5,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute strictly causal cross-day news surprise innovation ``g_nov * h_perp``.
+
+    For each day ``t`` in ``0..L-1``, reads the EMA prototype ``m_bar_t`` formed ONLY
+    from strictly prior news-active days ``0..t-1`` (empty days never dilute the state).
+    Updates the EMA state AFTER reading ``m_bar_t`` and ONLY when ``day_has_news[:, t]``.
+
+    Returns ``(h_surprise [B, L, d], g_nov [B, L])``.
+    """
+    if h_txt.ndim != 3:
+        raise ValueError(f"Expected h_txt [B, L, d], got {tuple(h_txt.shape)}")
+    bsz, seq_len, dim = h_txt.shape
+    if day_has_news.shape != (bsz, seq_len):
+        raise ValueError(f"Expected day_has_news {(bsz, seq_len)}, got {tuple(day_has_news.shape)}")
+    if not math.isfinite(float(beta)) or not (0.0 <= float(beta) < 1.0):
+        raise ValueError(f"surprise beta must be in [0, 1), got {beta}")
+    if not math.isfinite(float(gamma_nov)) or not (0.0 <= float(gamma_nov) <= 1.0):
+        raise ValueError(f"surprise gamma_nov must be in [0, 1], got {gamma_nov}")
+    if not math.isfinite(float(eps)) or float(eps) <= 0.0:
+        raise ValueError(f"surprise eps must be > 0, got {eps}")
+
+    if bsz == 0 or seq_len == 0:
+        return h_txt.clone(), torch.ones((bsz, seq_len), device=h_txt.device, dtype=h_txt.dtype)
+
+    h_f = h_txt.float()
+    news_b = day_has_news.to(device=h_txt.device, dtype=torch.bool)
+    beta_f, gamma_f, eps_f = float(beta), float(gamma_nov), float(eps)
+
+    m_state = torch.zeros((bsz, dim), device=h_txt.device, dtype=torch.float32)
+    has_prior = torch.zeros((bsz,), device=h_txt.device, dtype=torch.bool)
+
+    surp_steps: list[torch.Tensor] = []
+    gnov_steps: list[torch.Tensor] = []
+    for t in range(seq_len):
+        h_t = h_f[:, t, :]
+        active_t = news_b[:, t]
+
+        m_norm = m_state.norm(dim=-1, keepdim=True)
+        h_norm = h_t.norm(dim=-1, keepdim=True)
+        use_prior = (has_prior & active_t & (m_norm.squeeze(-1) > eps_f)).unsqueeze(-1)
+
+        u_hat = m_state / m_norm.clamp_min(eps_f)
+        proj = (h_t * u_hat).sum(dim=-1, keepdim=True).clamp_min(0.0)
+        h_perp = torch.where(use_prior, h_t - proj * u_hat, h_t)
+
+        cos_sim = (h_t * m_state).sum(dim=-1, keepdim=True) / (h_norm * m_norm).clamp_min(eps_f)
+        g_t = torch.where(use_prior, 1.0 - gamma_f * cos_sim.clamp(min=0.0, max=1.0), torch.ones_like(cos_sim))
+
+        surp_steps.append(g_t * h_perp)
+        gnov_steps.append(g_t.squeeze(-1))
+
+        # Strictly causal post-read update: only news-active days update the EMA prototype.
+        act_exp = active_t.unsqueeze(-1)
+        has_p_exp = has_prior.unsqueeze(-1)
+        new_m = torch.where(has_p_exp, beta_f * m_state + (1.0 - beta_f) * h_t, h_t)
+        m_state = torch.where(act_exp, new_m, m_state)
+        has_prior = has_prior | active_t
+
+    h_surp = torch.stack(surp_steps, dim=1).to(dtype=h_txt.dtype)
+    g_nov = torch.stack(gnov_steps, dim=1).to(dtype=h_txt.dtype)
+    return h_surp, g_nov
+
+
+@register_fusion("msgca_surprise")
+class MSGCASurpriseFusion(MSGCAFusion):
+    """MSGCA fusion with strictly causal cross-day news surprise orthogonalization (Track 06 T3)."""
+
+    def __init__(
+        self,
+        d_token: int,
+        seq_len: int = 60,
+        horizon: int = 10,
+        d_text: int = 17,
+        n_heads: int = 4,
+        dropout: float = 0.0,
+        quantiles: Sequence[float] = STAGE1_QUANTILES,
+        *,
+        msgca_gate_init: float = 0.0,
+        enable_text_aux: bool = False,
+        use_news_scale: bool = True,
+        text_out_dim: int | None = None,
+        surprise_ema_beta: float = 0.7,
+        surprise_gamma_nov: float = 0.5,
+        surprise_eps: float = 1e-6,
+    ) -> None:
+        super().__init__(
+            d_token=d_token,
+            seq_len=seq_len,
+            horizon=horizon,
+            d_text=d_text,
+            n_heads=n_heads,
+            dropout=dropout,
+            quantiles=quantiles,
+            msgca_gate_init=msgca_gate_init,
+            enable_text_aux=enable_text_aux,
+            use_news_scale=use_news_scale,
+            text_out_dim=text_out_dim,
+        )
+        if not math.isfinite(float(surprise_ema_beta)) or not (0.0 <= float(surprise_ema_beta) < 1.0):
+            raise ValueError(f"surprise_ema_beta must be in [0, 1), got {surprise_ema_beta}")
+        if not math.isfinite(float(surprise_gamma_nov)) or not (0.0 <= float(surprise_gamma_nov) <= 1.0):
+            raise ValueError(f"surprise_gamma_nov must be in [0, 1], got {surprise_gamma_nov}")
+        if not math.isfinite(float(surprise_eps)) or float(surprise_eps) <= 0.0:
+            raise ValueError(f"surprise_eps must be > 0, got {surprise_eps}")
+        self.surprise_ema_beta: float = float(surprise_ema_beta)
+        self.surprise_gamma_nov: float = float(surprise_gamma_nov)
+        self.surprise_eps: float = float(surprise_eps)
+        self._last_mean_g_nov: float = 1.0
+
+    def get_fusion_diagnostics(self) -> dict[str, float]:
+        diag = super().get_fusion_diagnostics()
+        diag["msgca_surprise_ema_beta"] = self.surprise_ema_beta
+        diag["msgca_surprise_gamma_nov"] = self.surprise_gamma_nov
+        diag["msgca_surprise_mean_g_nov"] = self._last_mean_g_nov
+        return diag
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        pool_fn: Callable[[torch.Tensor], torch.Tensor],
+        x_text: torch.Tensor | None = None,
+    ) -> FusionState:
+        if x_text is None:
+            raise ValueError("x_text is required for MSGCASurpriseFusion")
+        bsz = tokens.size(0)
+        assert tokens.ndim == 3 and tokens.size(-1) == self.d_token and x_text.shape == (bsz, self.seq_len, self.d_text)
+
+        x_text_clean = torch.nan_to_num(x_text.to(device=tokens.device, dtype=tokens.dtype), nan=0.0, posinf=0.0, neginf=0.0)
+        day_has_news = x_text_clean.abs().sum(dim=-1) > 0
+        win_has_news = day_has_news.any(dim=-1)
+
+        if self.d_text > 1:
+            h_emb, meta = x_text_clean[..., :-1], x_text_clean[..., -1:]
+            h_surp, g_nov = causal_cross_day_surprise(
+                h_emb, day_has_news, beta=self.surprise_ema_beta, gamma_nov=self.surprise_gamma_nov, eps=self.surprise_eps,
+            )
+            x_text_surp = torch.cat([h_surp, meta], dim=-1)
+        else:
+            h_surp, g_nov = causal_cross_day_surprise(
+                x_text_clean, day_has_news, beta=self.surprise_ema_beta, gamma_nov=self.surprise_gamma_nov, eps=self.surprise_eps,
+            )
+            x_text_surp = h_surp
+
+        if bool(day_has_news.any()):
+            self._last_mean_g_nov = float(g_nov.detach().float()[day_has_news].mean().item())
+        else:
+            self._last_mean_g_nov = 1.0
+
+        pos = self.pos_emb.to(device=x_text_clean.device, dtype=x_text_clean.dtype)
+        h_d_raw, day_mask_f = self.text_in_proj(x_text_surp), day_has_news.unsqueeze(-1).to(dtype=x_text_clean.dtype)
+        h_d = (h_d_raw + pos) * day_mask_f
+        txt_pooled = (h_d_raw * day_mask_f).sum(dim=1) / day_mask_f.sum(dim=1).clamp_min(1.0)
+
+        safe_day = day_has_news.clone()
+        safe_day[:, 0] = safe_day[:, 0] | (~win_has_news)
+        h_att, _ = self.cross_attn(query=tokens, key=h_d, value=h_d, key_padding_mask=~safe_day, need_weights=False)
+        h_gated = self.proj_a(self.attn_norm(h_att)) * torch.sigmoid(self.proj_b(tokens))
+        gate_scale = torch.tanh(self.msgca_gate).to(device=tokens.device, dtype=tokens.dtype) * win_has_news.to(dtype=tokens.dtype).view(bsz, 1, 1)
+        h_repr = pool_fn(tokens + gate_scale * h_gated)
+
+        news_feats = (
+            compute_causal_news_scale_feats(x_text_clean, txt_pooled, day_has_news.unsqueeze(-1), win_has_news.to(dtype=x_text_clean.dtype).unsqueeze(-1))
+            if self.use_news_scale else None
+        )
+        zero_touch: torch.Tensor | None = None
+        if torch.is_grad_enabled() and not bool(win_has_news.any()):
+            zero_touch = self._compute_empty_batch_zero_touch(tokens)
+            h_repr = h_repr + zero_touch
+
+        branch_aux: dict[str, Any] | None = None
+        if self.training and self.text_aux_head is not None:
+            with torch.no_grad():
+                h_ts_det = pool_fn(tokens.detach()).detach()
+            branch_aux = {
+                "fusion_mode": "msgca_aux",
+                "h_ts_repr_det": h_ts_det,
+                "txt_aux_raw": self.text_aux_head(txt_pooled),
+                "win_has_news_mask": win_has_news,
+                "zero_touch": zero_touch,
+            }
+        elif zero_touch is not None:
+            branch_aux = {"fusion_mode": "msgca_surprise", "zero_touch": zero_touch}
+        return FusionState(h_repr=h_repr, branch_aux=branch_aux, news_scale_feats=news_feats, diagnostics=self.get_fusion_diagnostics())
+
+
 def compute_ogm_excess_ratio(loss_txt: float, loss_ts: float, loss_null: float, *, eps: float = 1e-4) -> float:
     eps_f, l0 = max(float(eps), 1e-12), float(loss_null)
     return float(max(l0 - float(loss_ts), eps_f) / max(l0 - float(loss_txt), eps_f))
@@ -295,4 +487,14 @@ def apply_excess_loss_ogm_ge(
     return {"k_ts": float(k_ts), "k_text": float(k_text), "rho_ts_excess": float(rho_ts), "loss_ts": float(loss_ts), "loss_txt": float(loss_txt), "loss_null": float(loss_null), "active": 1.0}
 
 
-__all__ = ["IdentityFusion", "MSGCAFusion", "TimeMMDFusion", "apply_excess_loss_ogm_ge", "compute_causal_news_scale_feats", "compute_ogm_excess_ratio", "compute_ogm_modulation_factor"]
+__all__ = [
+    "IdentityFusion",
+    "MSGCAFusion",
+    "MSGCASurpriseFusion",
+    "TimeMMDFusion",
+    "apply_excess_loss_ogm_ge",
+    "causal_cross_day_surprise",
+    "compute_causal_news_scale_feats",
+    "compute_ogm_excess_ratio",
+    "compute_ogm_modulation_factor",
+]
