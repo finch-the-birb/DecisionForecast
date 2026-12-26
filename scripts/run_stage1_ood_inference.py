@@ -54,14 +54,140 @@ from src.utils.device import resolve_device
 log = logging.getLogger(__name__)
 
 
+def _adapt_legacy_state_dict(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Map legacy Sprint 4.16 ``{'model', 'text_encoder'}`` checkpoints to ``Stage1Forecaster`` keys."""
+    if "forecaster" in payload and isinstance(payload["forecaster"], Mapping):
+        return cast(Mapping[str, Any], payload["forecaster"])
+    if "model" not in payload or not isinstance(payload["model"], Mapping):
+        return payload
+    raw_model = cast(Mapping[str, Any], payload["model"])
+    raw_txt = payload.get("text_encoder")
+    has_txt = isinstance(raw_txt, Mapping)
+    mapped: dict[str, Any] = {}
+    if has_txt:
+        for k, v in cast(Mapping[str, Any], raw_txt).items():
+            mapped[f"text_aggregator.{k}"] = v
+    for k, v in raw_model.items():
+        ks = str(k)
+        if ks.startswith("backbone.direct_head."):
+            mapped["quantile_head." + ks[len("backbone.direct_head.") :]] = v
+        elif ks.startswith("backbone.horizon_scale_head."):
+            mapped["scale_head." + ks[len("backbone.horizon_scale_head.") :]] = v
+        elif ks.startswith("direct_head."):
+            mapped["quantile_head." + ks[len("direct_head.") :]] = v
+        elif ks.startswith("horizon_scale_head."):
+            mapped["scale_head." + ks[len("horizon_scale_head.") :]] = v
+        elif ks.startswith("backbone."):
+            mapped[ks] = v
+        elif has_txt:
+            mapped[f"fusion.{ks}"] = v
+        else:
+            mapped[f"backbone.{ks}"] = v
+    return mapped
+
+
+def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
+    """Adapt legacy Sprint 4.16 ``model.*`` resolved configs to modular ``Stage1Forecaster`` sections."""
+    if cfg.get("backbone") is not None:
+        return cfg
+    mc = cfg_section_to_dict(cfg.get("model"))
+    if not mc:
+        return cfg
+    dc = cfg_section_to_dict(cfg.get("data"))
+    tc = cfg_section_to_dict(dc.get("text"))
+    mname = str(mc.get("name", mc.get("variant", "patchtst"))).strip().lower()
+    if "timemixer" in mname:
+        bb_name = "timemixer"
+    elif "timexer" in mname:
+        bb_name = "timexer"
+    elif "itransformer" in mname:
+        bb_name = "itransformer"
+    elif "dlinear" in mname:
+        bb_name = "dlinear"
+    else:
+        bb_name = "patchtst"
+    raw_fusion = str(mc.get("fusion_mode", "none")).strip().lower()
+    fusion_name = "none" if raw_fusion in ("", "none", "direct") else raw_fusion
+    dc_out = dict(dc)
+    dc_out.setdefault("d_endo", int(mc.get("d_endo", 3)))
+    dc_out.setdefault("d_exo", int(mc.get("d_exo", 19)))
+    bb_cfg: dict[str, Any] = {
+        "name": bb_name,
+        "d_model": int(mc.get("d_model", 64)),
+        "n_heads": int(mc.get("n_heads", 4)),
+        "e_layers": int(mc.get("e_layers", 2)),
+        "d_ff": int(mc.get("d_ff", 256)),
+        "dropout": float(mc.get("dropout", 0.1)),
+        "patch_len": int(mc.get("patch_len", dc.get("patch_len", 12))),
+        "patch_stride": int(mc.get("patch_stride", dc.get("patch_stride", 12))),
+        "use_instance_norm": bool(mc.get("use_instance_norm", True)),
+        "norm_scope": str(mc.get("norm_scope", "all")),
+        "channel_readout": str(mc.get("channel_readout", "target_only")),
+        "pool_mode": str(mc.get("pool_mode", "mean_last")),
+        "post_ln": bool(mc.get("post_ln", False)),
+    }
+    for extra in ("down_sampling_layers", "down_sampling_window", "moving_avg", "fmm_pool_mode", "channel_independent"):
+        if extra in mc:
+            bb_cfg[extra] = mc[extra]
+    fus_cfg: dict[str, Any] = {
+        "name": fusion_name,
+        "d_text": int(mc.get("d_text", 17)),
+        "n_heads": int(mc.get("fusion_n_heads", 4)),
+        "dropout": float(mc.get("fusion_dropout", 0.2)),
+        "gate_init": float(mc.get("msgca_gate_init", 0.05)),
+        "enable_text_aux": bool(mc.get("enable_text_aux", True)),
+        "use_news_scale": bool(mc.get("use_news_scale", fusion_name != "none")),
+    }
+    agg_cfg: dict[str, Any] = {
+        "name": str(tc.get("aggregation", "set_transformer")) if fusion_name != "none" else "none",
+        "raw_dim": int(tc.get("raw_dim", 768)),
+        "d_bot": int(tc.get("d_bot", 64)),
+        "d_mil": int(tc.get("d_mil", 32)),
+        "text_dim": int(tc.get("text_dim", 16)),
+        "n_heads": int(tc.get("n_heads", 4)),
+        "n_seeds": int(tc.get("n_seeds", 2)),
+        "dropout": float(tc.get("dropout", 0.4)),
+        "use_temporal_decay": bool(tc.get("use_temporal_decay", True)),
+        "alpha_age_init": float(tc.get("alpha_age_init", -1.5)),
+        "dedup_intra_bag_cos_threshold": float(tc.get("dedup_intra_bag_cos_threshold", 0.9)),
+        "dedup_duplicate_weight": float(tc.get("dedup_duplicate_weight", 0.1)),
+    }
+    head_cfg: dict[str, Any] = {
+        "type": str(mc.get("head_type", "direct_iqf")),
+        "hidden_dim": int(mc.get("direct_head_hidden", 64)),
+        "dropout": float(mc.get("head_dropout", 0.1)),
+        "student_t_df": float(mc.get("student_t_df", 5.0)),
+        "student_t_df_end": float(mc.get("student_t_df_end", 12.0)),
+        "init_residual_scale": float(mc.get("init_residual_scale", 0.25)),
+    }
+    scale_cfg: dict[str, Any] = {
+        "type": str(mc.get("scale_feature_mode", "asym_har_v2")),
+        "hidden_dim": int(mc.get("scale_head_hidden", 32)),
+        "max_log_scale": float(mc.get("max_log_scale", 1.25)),
+        "use_enc_repr": bool(mc.get("scale_use_enc_repr", True)),
+        "use_news_scale": bool(mc.get("use_news_scale", fusion_name != "none")),
+    }
+    quantiles = mc.get("quantiles", cfg.get("quantiles"))
+    rebuilt: dict[str, Any] = {
+        "data": dc_out,
+        "backbone": bb_cfg,
+        "fusion": fus_cfg,
+        "aggregator": agg_cfg,
+        "head": head_cfg,
+        "scale": scale_cfg,
+        "model": {"enable_contagion": False},
+    }
+    if quantiles is not None:
+        rebuilt["quantiles"] = quantiles
+    return cast(DictConfig, OmegaConf.create(rebuilt))
+
+
 def _load_checkpoint_weights(forecaster: Stage1Forecaster, checkpoint_path: Path, device: torch.device) -> None:
     payload = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    if isinstance(payload, Mapping) and "forecaster" in payload and isinstance(payload["forecaster"], Mapping):
-        forecaster.load_state_dict(cast(Mapping[str, Any], payload["forecaster"]))
-    elif isinstance(payload, Mapping):
-        forecaster.load_state_dict(cast(Mapping[str, Any], payload))
+    if isinstance(payload, Mapping):
+        forecaster.load_state_dict(_adapt_legacy_state_dict(payload))
     else:
-        raise ValueError(f"Unsupported checkpoint payload type at {checkpoint_path}: {type(payload)!r}")
+        raise TypeError(f"Unsupported checkpoint payload type at {checkpoint_path}: {type(payload)!r}")
 
 
 @torch.no_grad()
@@ -220,6 +346,7 @@ def run_stage1_ood_inference(
     cfg = OmegaConf.load(cfg_path)
     if not isinstance(cfg, DictConfig):
         raise TypeError(f"Expected DictConfig from {cfg_path}, got {type(cfg)!r}")
+    cfg = _normalize_legacy_cfg(cfg)
     dc, fc = cfg_section_to_dict(cfg.get("data")), cfg_section_to_dict(cfg.get("fusion"))
     fid = int(fold_id if fold_id is not None else dc.get("fold", 3))
     if fid < 1 or fid > len(DEFAULT_FOLDS):
