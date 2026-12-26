@@ -15,9 +15,11 @@ from src.stage1.contracts import Stage1Output
 from src.stage2.contracts import (
     MEAN_MODES,
     RISK_SCALE_SOURCES,
+    SCALE_FILTER_MODES,
     STAGE2_DEFAULT_QUANTILES,
     MeanMode,
     RiskScaleSource,
+    ScaleFilterMode,
 )
 
 
@@ -174,6 +176,204 @@ def apply_causal_ewma_scale(
     return out
 
 
+def compute_downside_es_scale(
+    q_hat: np.ndarray | torch.Tensor,
+    *,
+    quantiles: Sequence[float] = STAGE2_DEFAULT_QUANTILES,
+    es_alpha: float = 0.05,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Derive Gaussian-calibrated median-centered left-tail Expected Shortfall scale ``[T, N, H]`` float64.
+
+    Integrates all left-tail quantile nodes ``tau <= es_alpha`` (with linear interpolation at ``es_alpha``
+    when not aligned to a grid node and left-endpoint constant continuation on ``[0, tau_0]``) to compute
+    ``ES_alpha^left(q)`` and scales by ``c_N(alpha) = phi(Phi^{-1}(alpha)) / alpha``:
+
+        sigma_down = max(q(0.50) - ES_alpha^left, 0) / c_N(alpha)
+
+    Track 06 Extension T1: utilizes the full left tail (e.g. 0.005, 0.01, 0.015, 0.025, 0.035, 0.05)
+    while remaining completely invariant to upside shocks (``tau > 0.50``).
+    """
+    floor = float(sigma_floor)
+    if isinstance(sigma_floor, bool) or not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor!r}")
+    alpha_f = float(es_alpha)
+    if isinstance(es_alpha, bool) or not math.isfinite(alpha_f) or not (0.0 < alpha_f < 0.5):
+        raise ValueError(f"es_alpha must be finite and lie in (0, 0.5), got {es_alpha!r}")
+
+    q_arr = _to_float64_array(q_hat)
+    if q_arr.ndim != 4:
+        raise ValueError(f"Expected q_hat 4D [T, N, H, Q], got shape {q_arr.shape}")
+    t_len, n_assets, h_len, n_quantiles = q_arr.shape
+
+    taus = np.asarray(tuple(float(q) for q in quantiles), dtype=np.float64)
+    if taus.ndim != 1 or taus.shape[0] != n_quantiles:
+        raise ValueError(f"len(quantiles)={taus.shape[0]} does not match q_hat Q={n_quantiles}")
+    if n_quantiles < 2 or not np.all(np.isfinite(taus)) or np.any((taus <= 0.0) | (taus >= 1.0)):
+        raise ValueError(f"quantiles must contain >= 2 finite levels strictly in (0, 1), got {quantiles!r}")
+    if np.any(np.diff(taus) <= 0.0):
+        raise ValueError(f"quantiles must be strictly increasing, got {quantiles!r}")
+
+    med_matches = np.nonzero(np.isclose(taus, 0.50, rtol=0.0, atol=1e-9))[0]
+    if med_matches.size == 0:
+        raise ValueError(f"Median quantile 0.50 not found in quantiles={taus.tolist()}")
+    med_idx = int(med_matches[0])
+
+    # Build left-tail integration nodes up to es_alpha.
+    left_idx = np.nonzero(taus <= alpha_f + 1e-12)[0]
+    if left_idx.size == 0:
+        # es_alpha is strictly smaller than the lowest quantile node: use lowest node directly.
+        tau_nodes = np.array([float(taus[0])], dtype=np.float64)
+        q_nodes = q_arr[:, :, :, [0]]
+        needed_finite = np.isfinite(q_nodes[:, :, :, 0])
+    else:
+        exact_end = math.isclose(float(taus[int(left_idx[-1])]), alpha_f, rel_tol=0.0, abs_tol=1e-12)
+        if exact_end:
+            tau_nodes = taus[left_idx]
+            q_nodes = q_arr[:, :, :, left_idx]
+            needed_finite = np.all(np.isfinite(q_nodes), axis=3)
+        else:
+            lo_idx = int(left_idx[-1])
+            hi_idx = min(lo_idx + 1, n_quantiles - 1)
+            if hi_idx == lo_idx or float(taus[hi_idx]) <= float(taus[lo_idx]):
+                tau_nodes = taus[left_idx]
+                q_nodes = q_arr[:, :, :, left_idx]
+                needed_finite = np.all(np.isfinite(q_nodes), axis=3)
+            else:
+                frac = (alpha_f - float(taus[lo_idx])) / (float(taus[hi_idx]) - float(taus[lo_idx]))
+                q_lo = q_arr[:, :, :, lo_idx]
+                q_hi = q_arr[:, :, :, hi_idx]
+                q_interp = q_lo + frac * (q_hi - q_lo)
+                tau_nodes = np.concatenate([taus[left_idx], np.array([alpha_f], dtype=np.float64)])
+                q_nodes = np.concatenate([q_arr[:, :, :, left_idx], q_interp[:, :, :, None]], axis=3)
+                needed_finite = np.all(np.isfinite(q_nodes), axis=3) & np.isfinite(q_hi)
+
+    q_med = q_arr[:, :, :, med_idx]
+    all_finite = needed_finite & np.isfinite(q_med)
+
+    # Trapezoidal integral on [tau_0, tau_m] + left-endpoint constant continuation on [0, tau_0].
+    q_nodes_clean = np.where(all_finite[:, :, :, None], q_nodes, 0.0)
+    q_med_clean = np.where(all_finite, q_med, 0.0)
+    tau_end = float(tau_nodes[-1])
+    if tau_nodes.size == 1:
+        es_left = q_nodes_clean[:, :, :, 0]
+    else:
+        dt = np.diff(tau_nodes)  # [M-1]
+        mid_q = 0.5 * (q_nodes_clean[:, :, :, :-1] + q_nodes_clean[:, :, :, 1:])  # [T, N, H, M-1]
+        trap_int = np.tensordot(mid_q, dt, axes=([3], [0]))  # [T, N, H]
+        # Scale by effective endpoint tau_end (equals alpha_f whenever grid covers >= es_alpha).
+        es_left = (float(tau_nodes[0]) * q_nodes_clean[:, :, :, 0] + trap_int) / max(tau_end, 1e-12)
+
+    z_alpha = float(stats.norm.ppf(alpha_f))
+    c_norm = max(float(stats.norm.pdf(z_alpha) / alpha_f), 1e-6)
+    down_spread = np.maximum(q_med_clean - es_left, 0.0) / c_norm
+    out = np.ascontiguousarray(
+        np.maximum(np.where(all_finite & np.isfinite(down_spread), down_spread, floor), floor),
+        dtype=np.float64,
+    )
+    assert out.shape == (t_len, n_assets, h_len)
+    return out
+
+
+def apply_event_gated_ewma_scale(
+    sigma: np.ndarray,
+    *,
+    lambda_max: float = 0.90,
+    lambda_min: float = 0.15,
+    kappa: float = 3.0,
+    delta0: float = 0.15,
+    news_boost: float = 0.50,
+    msg_count: np.ndarray | torch.Tensor | None = None,
+    valid_mask: np.ndarray | None = None,
+    sigma_floor: float = 1e-4,
+) -> np.ndarray:
+    """Apply strictly causal event/jump-gated adaptive EWMA filtering to conditional scales ``[T, N]``.
+
+    Track 06 Extension T2:
+        z_jump = max(0, (sigma_raw[t,k] - sigma_filt[t-1,k]) / max(sigma_filt[t-1,k], floor) - delta0)
+                 + news_boost * 1[msg_count[t,k] > 0] * 1[sigma_raw[t,k] > sigma_filt[t-1,k]]
+        lambda[t,k] = max(lambda_min, lambda_max * exp(-kappa * z_jump))
+        sigma_filt[t,k] = lambda[t,k] * sigma_filt[t-1,k] + (1 - lambda[t,k]) * sigma_raw[t,k]
+    """
+    if isinstance(lambda_max, bool) or not math.isfinite(float(lambda_max)) or not (0.0 <= float(lambda_max) < 1.0):
+        raise ValueError(f"lambda_max must be finite and lie in [0, 1), got {lambda_max!r}")
+    if isinstance(lambda_min, bool) or not math.isfinite(float(lambda_min)) or not (0.0 <= float(lambda_min) < 1.0):
+        raise ValueError(f"lambda_min must be finite and lie in [0, 1), got {lambda_min!r}")
+    if float(lambda_min) > float(lambda_max):
+        raise ValueError(f"Require lambda_min <= lambda_max, got ({lambda_min}, {lambda_max})")
+    if isinstance(kappa, bool) or not math.isfinite(float(kappa)) or float(kappa) < 0.0:
+        raise ValueError(f"kappa must be finite and >= 0, got {kappa!r}")
+    if isinstance(delta0, bool) or not math.isfinite(float(delta0)) or float(delta0) < 0.0:
+        raise ValueError(f"delta0 must be finite and >= 0, got {delta0!r}")
+    if isinstance(news_boost, bool) or not math.isfinite(float(news_boost)) or float(news_boost) < 0.0:
+        raise ValueError(f"news_boost must be finite and >= 0, got {news_boost!r}")
+    if isinstance(sigma_floor, bool) or not math.isfinite(float(sigma_floor)) or float(sigma_floor) <= 0.0:
+        raise ValueError(f"sigma_floor must be finite and > 0, got {sigma_floor!r}")
+
+    lam_max = float(lambda_max)
+    lam_min = float(lambda_min)
+    kappa_f = float(kappa)
+    delta0_f = float(delta0)
+    boost_f = float(news_boost)
+    floor = float(sigma_floor)
+
+    arr = np.ascontiguousarray(sigma, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D sigma [T, N], got shape {arr.shape}")
+    t_len, n_assets = arr.shape
+    if t_len == 0 or n_assets == 0:
+        return arr
+
+    vm: np.ndarray | None = None
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool)
+        if vm.shape != (t_len, n_assets):
+            raise ValueError(f"Expected valid_mask shape {(t_len, n_assets)}, got {vm.shape}")
+
+    has_news: np.ndarray | None = None
+    if msg_count is not None:
+        mc_arr = _to_float64_array(msg_count)
+        if mc_arr.ndim == 2 and mc_arr.shape == (t_len, n_assets):
+            has_news = np.isfinite(mc_arr) & (mc_arr > 0.0)
+        elif mc_arr.ndim == 1 and mc_arr.shape == (t_len,):
+            has_news = np.broadcast_to((np.isfinite(mc_arr) & (mc_arr > 0.0))[:, None], (t_len, n_assets))
+        else:
+            raise ValueError(
+                f"Expected msg_count shape {(t_len, n_assets)} or ({t_len},), got {mc_arr.shape}"
+            )
+
+    obs_valid = np.isfinite(arr) if vm is None else (vm & np.isfinite(arr))
+    out = np.empty((t_len, n_assets), dtype=np.float64)
+    state = np.full(n_assets, floor, dtype=np.float64)
+    initialized = np.zeros(n_assets, dtype=bool)
+
+    for t in range(t_len):
+        valid_t = obs_valid[t]
+        if np.any(valid_t):
+            s_t = np.maximum(np.where(valid_t, arr[t], floor), floor)
+            first_t = valid_t & (~initialized)
+            upd_t = valid_t & initialized
+            if np.any(first_t):
+                state[first_t] = s_t[first_t]
+                initialized[first_t] = True
+            if np.any(upd_t):
+                prev_u = state[upd_t]
+                raw_u = s_t[upd_t]
+                denom_u = np.maximum(prev_u, floor)
+                rel_jump = (raw_u - prev_u) / denom_u
+                z_jump = np.maximum(0.0, rel_jump - delta0_f)
+                if has_news is not None and boost_f > 0.0:
+                    news_u = has_news[t, upd_t] & (raw_u > prev_u)
+                    z_jump = z_jump + boost_f * news_u.astype(np.float64)
+                lam_u = np.maximum(lam_min, lam_max * np.exp(-kappa_f * z_jump))
+                state[upd_t] = lam_u * prev_u + (1.0 - lam_u) * raw_u
+        out[t] = state
+
+    out = np.ascontiguousarray(np.maximum(out, floor), dtype=np.float64)
+    assert bool(np.all(np.isfinite(out)))
+    return out
+
+
 def extract_stage1_funnel_inputs(
     stage1_out: Stage1Output,
     *,
@@ -188,6 +388,15 @@ def extract_stage1_funnel_inputs(
     sigma_floor: float = 1e-4,
     scale_ewma_lambda: float = 0.0,
     use_ito_drift: bool = False,
+    downside_es_eta: float = 0.5,
+    downside_es_alpha: float = 0.05,
+    scale_filter_mode: ScaleFilterMode = "ewma",
+    jump_gate_lambda_max: float = 0.90,
+    jump_gate_lambda_min: float = 0.15,
+    jump_gate_kappa: float = 3.0,
+    jump_gate_delta0: float = 0.15,
+    jump_gate_news_boost: float = 0.50,
+    msg_count: np.ndarray | torch.Tensor | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract funnel-aggregated ``(mu_bar, sigma_bar, q_med_fun)`` in ``float64 [T, N]`` from ``Stage1Output``."""
     del unified_cal_scale  # Preserved in signature for backward compatibility; scale routing uses risk_scale_source.
@@ -203,6 +412,14 @@ def extract_stage1_funnel_inputs(
     ):
         raise ValueError(f"scale_ewma_lambda must be finite and lie in [0, 1), got {scale_ewma_lambda!r}")
     ewma_lam = float(scale_ewma_lambda)
+    if scale_filter_mode not in SCALE_FILTER_MODES:
+        raise ValueError(f"scale_filter_mode must be one of {SCALE_FILTER_MODES}, got {scale_filter_mode!r}")
+    if (
+        isinstance(downside_es_eta, bool)
+        or not math.isfinite(float(downside_es_eta))
+        or not (0.0 <= float(downside_es_eta) <= 1.0)
+    ):
+        raise ValueError(f"downside_es_eta must be finite and lie in [0, 1], got {downside_es_eta!r}")
     if mean_mode not in MEAN_MODES:
         raise ValueError(f"mean_mode must be one of {MEAN_MODES}, got {mean_mode!r}")
     if not math.isfinite(mu_shrink_c) or float(mu_shrink_c) < 0.0:
@@ -258,6 +475,30 @@ def extract_stage1_funnel_inputs(
                 alpha=alpha_f,
                 sigma_floor=floor,
             )
+    elif risk_scale_source == "downside_es":
+        used_quantile_spread = True
+        raw_scale = compute_downside_es_scale(
+            q_hat,
+            quantiles=taus,
+            es_alpha=downside_es_alpha,
+            sigma_floor=floor,
+        )
+    elif risk_scale_source == "asymmetric_downside_blend":
+        used_quantile_spread = True
+        eta = float(downside_es_eta)
+        sigma_down = compute_downside_es_scale(
+            q_hat,
+            quantiles=taus,
+            es_alpha=downside_es_alpha,
+            sigma_floor=floor,
+        )
+        sigma_sym = compute_quantile_spread_scale(
+            q_hat,
+            quantiles=taus,
+            alpha=alpha_f,
+            sigma_floor=floor,
+        )
+        raw_scale = eta * sigma_down + (1.0 - eta) * sigma_sym
     elif risk_scale_source == "sigma_panel":
         if sigma_panel is None:
             raise ValueError("risk_scale_source='sigma_panel' requires non-None sigma_panel")
@@ -287,7 +528,7 @@ def extract_stage1_funnel_inputs(
     sigma_agg = np.tensordot(scale_clamped[:, :, nz], w[nz], axes=([2], [0]))
     sigma_bar = np.ascontiguousarray(np.maximum(sigma_agg, floor), dtype=np.float64)
 
-    if ewma_lam > 0.0:
+    if scale_filter_mode == "event_gated_ewma" or ewma_lam > 0.0:
         raw_finite_2d = np.all(np.isfinite(raw_scale[:, :, nz]), axis=2)
         if used_quantile_spread:
             raw_finite_2d = raw_finite_2d & np.all(np.isfinite(q_hat[:, :, nz, :]), axis=(2, 3))
@@ -310,7 +551,20 @@ def extract_stage1_funnel_inputs(
             vm_2d = vm_stage1 & raw_finite_2d
         else:
             vm_2d = raw_finite_2d
-        sigma_bar = apply_causal_ewma_scale(sigma_bar, ewma_lambda=ewma_lam, valid_mask=vm_2d, sigma_floor=floor)
+        if scale_filter_mode == "event_gated_ewma":
+            sigma_bar = apply_event_gated_ewma_scale(
+                sigma_bar,
+                lambda_max=jump_gate_lambda_max,
+                lambda_min=jump_gate_lambda_min,
+                kappa=jump_gate_kappa,
+                delta0=jump_gate_delta0,
+                news_boost=jump_gate_news_boost,
+                msg_count=msg_count,
+                valid_mask=vm_2d,
+                sigma_floor=floor,
+            )
+        else:
+            sigma_bar = apply_causal_ewma_scale(sigma_bar, ewma_lambda=ewma_lam, valid_mask=vm_2d, sigma_floor=floor)
     else:
         sigma_bar = apply_causal_ewma_scale(sigma_bar, ewma_lambda=0.0, sigma_floor=floor)
 
@@ -754,7 +1008,9 @@ __all__ = [
     "WoodburyFactorCovariance",
     "aggregate_targets_funnel",
     "apply_causal_ewma_scale",
+    "apply_event_gated_ewma_scale",
     "causal_calibration_indices",
+    "compute_downside_es_scale",
     "compute_quantile_spread_scale",
     "compute_trajectory_funnel_weights",
     "extract_stage1_funnel_inputs",

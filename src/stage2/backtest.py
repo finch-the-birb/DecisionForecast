@@ -451,6 +451,11 @@ def compute_dsr_and_mintrl(
     return dsr, mintrl_out
 
 
+def _is_candidate_strategy(name: str) -> bool:
+    """Return True for Stage 2 ``Port-*`` candidate strategies (excluding classical baselines/strawmen)."""
+    return str(name).startswith("Port-")
+
+
 def romano_wolf_stepdown_pvalues(
     cand_returns: Mapping[str, np.ndarray],
     ref_returns: np.ndarray,
@@ -458,8 +463,15 @@ def romano_wolf_stepdown_pvalues(
     block_len: int = 10,
     n_boot: int = 5000,
     seed: int = 42,
+    alternative: Literal["two-sided", "greater"] = "two-sided",
 ) -> dict[str, float]:
-    """Romano & Wolf (2005, 2016) studentized circular block-bootstrap stepdown FWER p-values."""
+    """Romano & Wolf (2005, 2016) studentized circular block-bootstrap stepdown FWER p-values.
+
+    Supports ``alternative="two-sided"`` (|SR_a - SR_b|) and ``alternative="greater"``
+    (one-sided upper-tail SR_a > SR_b).
+    """
+    if alternative not in ("two-sided", "greater"):
+        raise ValueError(f"alternative must be 'two-sided' or 'greater', got {alternative!r}")
     if not cand_returns:
         return {}
     ref_raw = np.asarray(ref_returns, dtype=np.float64)
@@ -470,6 +482,7 @@ def romano_wolf_stepdown_pvalues(
     t_len = int(ref_raw.size)
     if t_len < 4 or int(n_boot) < 1:
         return {name: 1.0 for name in names}
+    one_sided = alternative == "greater"
 
     finite = np.isfinite(ref_raw)
     cand_arrays: list[np.ndarray] = []
@@ -494,7 +507,7 @@ def romano_wolf_stepdown_pvalues(
     t_tilde = n_blocks * b_len
     lag_l = min(b_len, t_eff - 1)
 
-    t_obs = np.zeros(s_cnt, dtype=np.float64)
+    t_obs = np.full(s_cnt, -np.inf, dtype=np.float64)
     active_flags = np.zeros(s_cnt, dtype=bool)
     delta_raw = np.zeros(s_cnt, dtype=np.float64)
     v_mats: list[np.ndarray | None] = [None] * s_cnt
@@ -525,7 +538,7 @@ def romano_wolf_stepdown_pvalues(
         se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_eff))
         if not math.isfinite(se_obs) or se_obs <= 1e-15:
             continue
-        t_obs[idx] = abs(d_raw) / se_obs
+        t_obs[idx] = (d_raw / se_obs) if one_sided else (abs(d_raw) / se_obs)
         delta_raw[idx] = d_raw
         active_flags[idx] = True
         v_mats[idx] = v_mat
@@ -569,9 +582,10 @@ def romano_wolf_stepdown_pvalues(
             psi_star = np.mean(eta_mk * eta_mk, axis=1)
             se_star = np.sqrt(np.maximum(psi_star, 0.0) / float(t_tilde))
             valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
+            centered_diff = (d_star - delta_raw[s_idx]) if one_sided else np.abs(d_star - delta_raw[s_idx])
             t_star[start_m:end_m, s_idx] = np.where(
                 valid_m,
-                np.abs(d_star - delta_raw[s_idx]) / np.maximum(se_star, 1e-15),
+                centered_diff / np.maximum(se_star, 1e-15),
                 t_obs[s_idx],
             )
 
@@ -582,13 +596,190 @@ def romano_wolf_stepdown_pvalues(
         if not active_flags[s_idx]:
             p_adj = 1.0
         else:
-            rem_idx = order[pos:]
+            rem_idx = [int(r) for r in order[pos:].tolist() if active_flags[int(r)]]
             max_star = np.max(t_star[:, rem_idx], axis=1)
             exceed = int(np.sum(max_star >= t_obs[s_idx] - 1e-12))
             p_raw = float((1 + exceed) / (n_reps + 1))
             running_max_p = max(running_max_p, p_raw)
             p_adj = float(np.clip(running_max_p, 0.0, 1.0))
         out[names[s_idx]] = p_adj
+    return out
+
+
+def romano_wolf_stepdown_pairs(
+    pairs: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    *,
+    block_len: int = 10,
+    n_boot: int = 5000,
+    seed: int = 42,
+    alternative: Literal["two-sided", "greater"] = "greater",
+) -> dict[str, dict[str, float]]:
+    """Romano & Wolf (2005, 2016) studentized stepdown FWER test across arbitrary paired ``(label, ret_a, ret_b)``.
+
+    Shares identical circular block-bootstrap start indices across all pairs.
+    """
+    if alternative not in ("two-sided", "greater"):
+        raise ValueError(f"alternative must be 'two-sided' or 'greater', got {alternative!r}")
+    if not pairs:
+        return {}
+    one_sided = alternative == "greater"
+    n_pairs = len(pairs)
+    names = [str(p[0]) for p in pairs]
+    a_list = [np.asarray(p[1], dtype=np.float64) for p in pairs]
+    b_list = [np.asarray(p[2], dtype=np.float64) for p in pairs]
+    t_len = int(a_list[0].size)
+    for lbl, aa, bb in zip(names, a_list, b_list, strict=True):
+        if aa.ndim != 1 or bb.ndim != 1 or aa.shape != (t_len,) or bb.shape != (t_len,):
+            raise ValueError(f"Pair {lbl!r} must be matching 1D arrays of length {t_len}, got {aa.shape} vs {bb.shape}")
+
+    if t_len < 4 or int(n_boot) < 1:
+        return {
+            lbl: {"delta_sharpe": 0.0, "t_stat": 0.0, "p_raw": 1.0, "p_rw": 1.0, "step_rank": float(i + 1)}
+            for i, lbl in enumerate(names)
+        }
+
+    finite = np.ones(t_len, dtype=bool)
+    for aa, bb in zip(a_list, b_list, strict=True):
+        finite = finite & np.isfinite(aa) & np.isfinite(bb)
+    t_eff = int(np.sum(finite))
+    if t_eff < 4:
+        return {
+            lbl: {"delta_sharpe": 0.0, "t_stat": 0.0, "p_raw": 1.0, "p_rw": 1.0, "step_rank": float(i + 1)}
+            for i, lbl in enumerate(names)
+        }
+
+    b_len = min(max(1, int(block_len)), max(1, t_eff // 2))
+    n_reps = int(n_boot)
+    n_blocks = math.ceil(t_eff / b_len)
+    t_tilde = n_blocks * b_len
+    lag_l = min(b_len, t_eff - 1)
+
+    t_obs = np.full(n_pairs, -np.inf, dtype=np.float64)
+    delta_sr = np.zeros(n_pairs, dtype=np.float64)
+    delta_raw = np.zeros(n_pairs, dtype=np.float64)
+    active_flags = np.zeros(n_pairs, dtype=bool)
+    v_mats: list[np.ndarray | None] = [None] * n_pairs
+
+    for idx, (aa_full, bb_full) in enumerate(zip(a_list, b_list, strict=True)):
+        a_vec = np.ascontiguousarray(aa_full[finite], dtype=np.float64)
+        b_vec = np.ascontiguousarray(bb_full[finite], dtype=np.float64)
+        std_a = float(np.std(a_vec, ddof=1))
+        std_b = float(np.std(b_vec, ddof=1))
+        if (
+            not math.isfinite(std_a)
+            or not math.isfinite(std_b)
+            or std_a <= 1e-12
+            or std_b <= 1e-12
+            or np.allclose(a_vec, b_vec, rtol=0.0, atol=1e-15)
+        ):
+            continue
+        delta_sr[idx] = float(_SQRT_252 * (float(np.mean(a_vec)) / std_a - float(np.mean(b_vec)) / std_b))
+        v_mat = np.column_stack([a_vec, b_vec, a_vec * a_vec, b_vec * b_vec])
+        nu_hat = np.mean(v_mat, axis=0)
+        mu_a, mu_b, gam_a, gam_b = float(nu_hat[0]), float(nu_hat[1]), float(nu_hat[2]), float(nu_hat[3])
+        var_a = gam_a - mu_a * mu_a
+        var_b = gam_b - mu_b * mu_b
+        if var_a <= 1e-24 or var_b <= 1e-24:
+            continue
+        d_raw = mu_a / math.sqrt(var_a) - mu_b / math.sqrt(var_b)
+        if not math.isfinite(d_raw) or abs(d_raw) <= 1e-15:
+            continue
+        va_15 = var_a**1.5
+        vb_15 = var_b**1.5
+        grad_f = np.array([gam_a / va_15, -gam_b / vb_15, -0.5 * mu_a / va_15, 0.5 * mu_b / vb_15], dtype=np.float64)
+        g = (v_mat - nu_hat[None, :]) @ grad_f
+        psi_obs = float(np.dot(g, g)) / float(t_eff)
+        for j in range(1, lag_l + 1):
+            w_j = 1.0 - float(j) / float(lag_l + 1)
+            psi_obs += 2.0 * w_j * (float(np.dot(g[j:], g[:-j])) / float(t_eff))
+        se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_eff))
+        if not math.isfinite(se_obs) or se_obs <= 1e-15:
+            continue
+        t_obs[idx] = (d_raw / se_obs) if one_sided else (abs(d_raw) / se_obs)
+        delta_raw[idx] = d_raw
+        active_flags[idx] = True
+        v_mats[idx] = v_mat
+
+    if not np.any(active_flags):
+        return {
+            lbl: {
+                "delta_sharpe": float(delta_sr[i]),
+                "t_stat": 0.0,
+                "p_raw": 1.0,
+                "p_rw": 1.0,
+                "step_rank": float(i + 1),
+            }
+            for i, lbl in enumerate(names)
+        }
+
+    rng = np.random.default_rng(int(seed))
+    offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
+    t_star = np.zeros((n_reps, n_pairs), dtype=np.float64)
+    chunk_size = max(1, min(n_reps, 250))
+
+    for start_m in range(0, n_reps, chunk_size):
+        end_m = min(n_reps, start_m + chunk_size)
+        m_chunk = end_m - start_m
+        starts = rng.integers(0, t_eff, size=(m_chunk, n_blocks), dtype=np.int64)
+        idx_blk = (starts[:, :, None] + offsets) % t_eff
+        for s_idx in range(n_pairs):
+            if not active_flags[s_idx]:
+                continue
+            vm = v_mats[s_idx]
+            assert vm is not None
+            v_blk = vm[idx_blk]
+            nu_star = np.mean(v_blk, axis=(1, 2))
+            mu_a_s = nu_star[:, 0]
+            mu_b_s = nu_star[:, 1]
+            gam_a_s = nu_star[:, 2]
+            gam_b_s = nu_star[:, 3]
+            var_a_s = gam_a_s - mu_a_s * mu_a_s
+            var_b_s = gam_b_s - mu_b_s * mu_b_s
+            safe_va_s = np.maximum(var_a_s, 1e-24)
+            safe_vb_s = np.maximum(var_b_s, 1e-24)
+            d_star = mu_a_s / np.sqrt(safe_va_s) - mu_b_s / np.sqrt(safe_vb_s)
+            va_s_15 = safe_va_s**1.5
+            vb_s_15 = safe_vb_s**1.5
+            grad_star = np.column_stack(
+                [gam_a_s / va_s_15, -gam_b_s / vb_s_15, -0.5 * mu_a_s / va_s_15, 0.5 * mu_b_s / vb_s_15]
+            )
+            block_sums = np.sum(v_blk - nu_star[:, None, None, :], axis=2) / math.sqrt(float(b_len))
+            eta_mk = np.einsum("mkc,mc->mk", block_sums, grad_star)
+            psi_star = np.mean(eta_mk * eta_mk, axis=1)
+            se_star = np.sqrt(np.maximum(psi_star, 0.0) / float(t_tilde))
+            valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
+            centered_diff = (d_star - delta_raw[s_idx]) if one_sided else np.abs(d_star - delta_raw[s_idx])
+            t_star[start_m:end_m, s_idx] = np.where(
+                valid_m,
+                centered_diff / np.maximum(se_star, 1e-15),
+                t_obs[s_idx],
+            )
+
+    order = np.argsort(-t_obs)
+    out: dict[str, dict[str, float]] = {}
+    running_max_p = 0.0
+    for pos, s_idx in enumerate(order.tolist()):
+        if not active_flags[s_idx]:
+            p_raw_single = 1.0
+            p_adj = 1.0
+            t_val = 0.0
+        else:
+            t_val = float(t_obs[s_idx])
+            exceed_single = int(np.sum(t_star[:, s_idx] >= t_val - 1e-12))
+            p_raw_single = float(np.clip((1 + exceed_single) / (n_reps + 1), 0.0, 1.0))
+            rem_idx = [int(r) for r in order[pos:].tolist() if active_flags[int(r)]]
+            max_star = np.max(t_star[:, rem_idx], axis=1)
+            exceed = int(np.sum(max_star >= t_val - 1e-12))
+            p_tilde = float((1 + exceed) / (n_reps + 1))
+            running_max_p = max(running_max_p, p_tilde, p_raw_single)
+            p_adj = float(np.clip(running_max_p, 0.0, 1.0))
+        out[names[s_idx]] = {
+            "delta_sharpe": float(delta_sr[s_idx]),
+            "t_stat": t_val,
+            "p_raw": p_raw_single,
+            "p_rw": p_adj,
+            "step_rank": float(pos + 1),
+        }
     return out
 
 
@@ -954,16 +1145,16 @@ def _simulate_daily_mtm_with_terminal(
     if not math.isfinite(w_hold_cash):
         raise ValueError(f"initial_cash_weight must be finite, got {initial_cash_weight}")
 
-    if exec_lag == 0:
-        delist_on_exit_bar: dict[int, list[tuple[int, float]]] = {}
-        if delisting_events:
-            for ev in delisting_events:
-                ex_b = int(ev["exit_bar"])
-                ap_b = int(ev.get("applied_bar", ex_b))
-                hc_ev = float(ev["haircut"])
-                if ap_b == ex_b and hc_ev != 0.0:
-                    delist_on_exit_bar.setdefault(ex_b, []).append((int(ev["asset_idx"]), hc_ev))
+    delist_on_exit_bar: dict[int, list[tuple[int, float]]] = {}
+    if delisting_events:
+        for ev in delisting_events:
+            ex_b = int(ev["exit_bar"])
+            ap_b = int(ev.get("applied_bar", ex_b))
+            hc_ev = float(ev["haircut"])
+            if ap_b == ex_b and hc_ev != 0.0:
+                delist_on_exit_bar.setdefault(ex_b, []).append((int(ev["asset_idx"]), hc_ev))
 
+    if exec_lag == 0:
         for dec_idx, dec in enumerate(decisions):
             local_t = int(dec.step_idx) - int(test_start_idx)
             if not (0 <= local_t < t_test):
@@ -1059,6 +1250,13 @@ def _simulate_daily_mtm_with_terminal(
             w_risky_t = np.ascontiguousarray(c_t * w_simplex, dtype=np.float64)
             w_cash_t = float(1.0 - c_t)
 
+            # Settle terminal delisting haircuts when a permanent exit lands directly on the T+1 execution bar.
+            delist_loss = 0.0
+            if exec_start in delist_on_exit_bar:
+                for k_ev, hc_ev in delist_on_exit_bar[exec_start]:
+                    if 0 <= k_ev < n_assets and w_hold_risky[k_ev] > 0.0 and w_risky_t[k_ev] == 0.0:
+                        delist_loss += float(w_hold_risky[k_ev]) * (-hc_ev)
+
             two_way_risky = float(np.sum(np.abs(w_risky_t - w_hold_risky)))
             one_way_to = float(0.5 * (two_way_risky + abs(w_cash_t - w_hold_cash)))
             tc = float(cost_bps) * 1e-4 * two_way_risky
@@ -1099,7 +1297,7 @@ def _simulate_daily_mtm_with_terminal(
                     r_d = ret_test[d_local]
                     r_f_d = float(rf_vec[d_local])
                     r_p_gross = float(np.dot(w_cur_risky, r_d) + w_cur_cash * r_f_d)
-                    r_p_net = (r_p_gross - tc) if d_local == exec_start else r_p_gross
+                    r_p_net = (r_p_gross - tc - delist_loss) if d_local == exec_start else r_p_gross
                     net_returns[d_local] = r_p_net
                     denom = max(1.0 + r_p_gross, 1e-8)
                     w_cur_risky = w_cur_risky * (1.0 + r_d) / denom
@@ -2636,12 +2834,20 @@ def _apply_multiplicity_metrics(
         ("Port-4", "Port-3", "vs_Port-3"),
         ("Port-3", "Port-0", "vs_Port-0"),
     )
+    key_rw_pair_specs: tuple[tuple[str, str, str], ...] = (
+        ("Port-3_lora_cal4", "Port-3", "Port-3_lora_cal4_vs_Port-3"),
+        ("Port-5", "Port-4", "Port-5_vs_Port-4"),
+    )
 
     for c_bps, idxs in sorted(by_cost.items()):
         names_at_cost = {str(summaries[i]["strategy_name"]): i for i in idxs}
-        n_trials = max(1, len(idxs))
+        cand_idxs = [i for i in idxs if _is_candidate_strategy(str(summaries[i]["strategy_name"]))]
+        trial_idxs = cand_idxs if cand_idxs else idxs
+        n_trials_scope = "port_candidates_only" if cand_idxs else "all_strategies"
+        n_trials = max(1, len(trial_idxs))
+        n_trials_full = max(1, len(idxs))
         sr_daily_list: list[float] = []
-        for i in idxs:
+        for i in trial_idxs:
             s_name = str(summaries[i]["strategy_name"])
             ex_vec = excess_by_key[(s_name, c_bps)]
             if ex_vec.size >= 2:
@@ -2650,7 +2856,7 @@ def _apply_multiplicity_metrics(
                     sr_daily_list.append(float(np.mean(ex_vec)) / sd)
         sr_std_daily = float(np.std(sr_daily_list, ddof=1)) if len(sr_daily_list) >= 2 else None
 
-        # DSR & MinTRL per strategy at this cost_bps.
+        # DSR & MinTRL per strategy using candidate-only Port-* trial count & cross-trial Sharpe std.
         for i in idxs:
             s_name = str(summaries[i]["strategy_name"])
             ex_vec = excess_by_key[(s_name, c_bps)]
@@ -2681,8 +2887,44 @@ def _apply_multiplicity_metrics(
                 summaries[names_at_cost[strat_a]]["paired_lw_pvalues"][label] = float(p_val)
                 paired_out[f"{strat_a}_vs_{strat_b}"] = {"delta_sharpe": float(d_sr), "pvalue": float(p_val)}
 
+        # Paired Romano-Wolf stepdown over key pairs (primary: one-sided greater; secondary: two-sided).
+        key_pairs_payload: list[tuple[str, np.ndarray, np.ndarray]] = []
+        key_pair_owner: dict[str, str] = {}
+        for strat_a, strat_b, pair_lbl in key_rw_pair_specs:
+            if strat_a in names_at_cost and strat_b in names_at_cost:
+                key_pairs_payload.append((pair_lbl, excess_by_key[(strat_a, c_bps)], excess_by_key[(strat_b, c_bps)]))
+                key_pair_owner[pair_lbl] = strat_a
+        paired_rw_one_sided: dict[str, dict[str, float]] = {}
+        paired_rw_two_sided: dict[str, dict[str, float]] = {}
+        if key_pairs_payload:
+            paired_rw_one_sided = romano_wolf_stepdown_pairs(
+                key_pairs_payload,
+                block_len=bootstrap_block_len,
+                n_boot=bootstrap_reps,
+                seed=seed + 411,
+                alternative="greater",
+            )
+            paired_rw_two_sided = romano_wolf_stepdown_pairs(
+                key_pairs_payload,
+                block_len=bootstrap_block_len,
+                n_boot=bootstrap_reps,
+                seed=seed + 411,
+                alternative="two-sided",
+            )
+            for pair_lbl, item in paired_rw_one_sided.items():
+                owner = key_pair_owner[pair_lbl]
+                summaries[names_at_cost[owner]]["rw_stepdown_pvalues"][f"paired_{pair_lbl}"] = float(item["p_rw"])
+            for pair_lbl, item in paired_rw_two_sided.items():
+                owner = key_pair_owner[pair_lbl]
+                summaries[names_at_cost[owner]]["rw_stepdown_pvalues"][f"paired_{pair_lbl}_two_sided"] = float(
+                    item["p_rw"]
+                )
+
         # Romano-Wolf stepdown against EW and LW-MinVar-Capped.
+        # Primary: one-sided (alternative="greater") candidate-only Port-* family.
+        # Secondary diagnostic: two-sided full strategy family.
         rw_out: dict[str, dict[str, float]] = {}
+        rw_out_two_sided_full: dict[str, dict[str, float]] = {}
         for ref_name, rw_key, s_off in (
             ("equal_weight_1_n", "vs_ew", 211),
             ("ledoit_wolf_min_var_capped", "vs_lw_minvar_capped", 311),
@@ -2690,30 +2932,56 @@ def _apply_multiplicity_metrics(
             if ref_name not in names_at_cost:
                 continue
             ref_ex = excess_by_key[(ref_name, c_bps)]
-            cands = {
+            cands_port = {
+                str(summaries[i]["strategy_name"]): excess_by_key[(str(summaries[i]["strategy_name"]), c_bps)]
+                for i in trial_idxs
+                if str(summaries[i]["strategy_name"]) != ref_name
+            }
+            cands_full = {
                 str(summaries[i]["strategy_name"]): excess_by_key[(str(summaries[i]["strategy_name"]), c_bps)]
                 for i in idxs
                 if str(summaries[i]["strategy_name"]) != ref_name
             }
-            if cands:
-                p_rw = romano_wolf_stepdown_pvalues(
-                    cands,
+            if cands_port:
+                p_rw_primary = romano_wolf_stepdown_pvalues(
+                    cands_port,
                     ref_ex,
                     block_len=bootstrap_block_len,
                     n_boot=bootstrap_reps,
                     seed=seed + s_off,
+                    alternative="greater",
                 )
-                for s_name, pv in p_rw.items():
+                for s_name, pv in p_rw_primary.items():
                     summaries[names_at_cost[s_name]]["rw_stepdown_pvalues"][rw_key] = float(pv)
                 summaries[names_at_cost[ref_name]]["rw_stepdown_pvalues"][rw_key] = 1.0
-                rw_out[rw_key] = {k: float(v) for k, v in p_rw.items()}
+                rw_out[rw_key] = {k: float(v) for k, v in p_rw_primary.items()}
+            if cands_full:
+                p_rw_full = romano_wolf_stepdown_pvalues(
+                    cands_full,
+                    ref_ex,
+                    block_len=bootstrap_block_len,
+                    n_boot=bootstrap_reps,
+                    seed=seed + s_off,
+                    alternative="two-sided",
+                )
+                for s_name, pv in p_rw_full.items():
+                    summaries[names_at_cost[s_name]]["rw_stepdown_pvalues"][f"{rw_key}_two_sided_full"] = float(pv)
+                summaries[names_at_cost[ref_name]]["rw_stepdown_pvalues"][f"{rw_key}_two_sided_full"] = 1.0
+                rw_out_two_sided_full[rw_key] = {k: float(v) for k, v in p_rw_full.items()}
 
         mt_report[f"{c_bps:g}bps"] = {
             "n_trials": int(n_trials),
+            "n_trials_full": int(n_trials_full),
+            "n_trials_scope": n_trials_scope,
+            "primary_rw_alternative": "greater",
+            "primary_rw_family": n_trials_scope,
             "sr_trials_std_daily": None if sr_std_daily is None else float(sr_std_daily),
             "n_days": int(rf_daily_vec.size),
             "paired_lw": paired_out,
+            "paired_rw_stepdown": paired_rw_one_sided,
+            "paired_rw_stepdown_two_sided": paired_rw_two_sided,
             "romano_wolf_stepdown": rw_out,
+            "romano_wolf_stepdown_two_sided_full": rw_out_two_sided_full,
         }
     return mt_report
 
@@ -2844,6 +3112,9 @@ def run_stage2_ablation_backtest(
     test_sigma_panel: np.ndarray | torch.Tensor | None = None,
     val2_msg_vol: np.ndarray | torch.Tensor | None = None,
     test_msg_vol: np.ndarray | torch.Tensor | None = None,
+    val2_msg_count: np.ndarray | torch.Tensor | None = None,
+    test_msg_count: np.ndarray | torch.Tensor | None = None,
+    test_target_valid_mask: np.ndarray | torch.Tensor | None = None,
     val2_h_repr: np.ndarray | torch.Tensor | None = None,
     test_h_repr: np.ndarray | torch.Tensor | None = None,
     val1_out: Stage1Output | None = None,
@@ -2851,6 +3122,7 @@ def run_stage2_ablation_backtest(
     val1_valid_mask: np.ndarray | torch.Tensor | None = None,
     val1_sigma_panel: np.ndarray | torch.Tensor | None = None,
     val1_msg_vol: np.ndarray | torch.Tensor | None = None,
+    val1_msg_count: np.ndarray | torch.Tensor | None = None,
     val1_h_repr: np.ndarray | torch.Tensor | None = None,
     val1_date_idx: np.ndarray | None = None,
     embargo_out: Stage1Output | None = None,
@@ -2858,6 +3130,7 @@ def run_stage2_ablation_backtest(
     embargo_valid_mask: np.ndarray | torch.Tensor | None = None,
     embargo_sigma_panel: np.ndarray | torch.Tensor | None = None,
     embargo_msg_vol: np.ndarray | torch.Tensor | None = None,
+    embargo_msg_count: np.ndarray | torch.Tensor | None = None,
     embargo_h_repr: np.ndarray | torch.Tensor | None = None,
     embargo_date_idx: np.ndarray | None = None,
     val2_date_idx: np.ndarray | None = None,
@@ -2963,6 +3236,10 @@ def run_stage2_ablation_backtest(
         val2_msg_vol, embargo_msg_vol, test_msg_vol,
         t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="msg_vol",
     )
+    msg_count_all = _stitch_optional_panel_3way(
+        val2_msg_count, embargo_msg_count, test_msg_count,
+        t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="msg_count",
+    )
     h_repr_all = _stitch_optional_panel_3way(
         val2_h_repr, embargo_h_repr, test_h_repr,
         t_val2=t_val2, t_emb=t_emb, t_test=t_test, name="h_repr",
@@ -2973,11 +3250,32 @@ def run_stage2_ablation_backtest(
     assert daily_ret_test_base.shape == (t_test, n_assets)
 
     # Optional continuous year-end MTM using H - 1 trailing incremental daily returns from test_targets[-1].
-    te_fin_1d = np.isfinite(te_y[:, :, 0])
+    te_tvm_3d: np.ndarray | None = None
+    if test_target_valid_mask is not None:
+        tvm_raw = (
+            test_target_valid_mask.detach().cpu().numpy()
+            if isinstance(test_target_valid_mask, torch.Tensor)
+            else np.asarray(test_target_valid_mask)
+        )
+        tvm_arr = np.asarray(tvm_raw, dtype=bool)
+        if tvm_arr.ndim == 3 and tvm_arr.shape == (t_test, n_assets, h_len):
+            te_tvm_3d = tvm_arr
+            te_fin_1d = tvm_arr[:, :, 0] & np.isfinite(te_y[:, :, 0])
+        elif tvm_arr.ndim == 2 and tvm_arr.shape == (t_test, n_assets):
+            te_fin_1d = tvm_arr & np.isfinite(te_y[:, :, 0])
+        else:
+            raise ValueError(
+                f"Expected test_target_valid_mask shape {(t_test, n_assets)} or {(t_test, n_assets, h_len)}, "
+                f"got {tvm_arr.shape}"
+            )
+    else:
+        te_fin_1d = te_vm & np.isfinite(te_y[:, :, 0])
     if include_trailing_mtm and h_len > 1:
         trailing_ret = extract_trailing_daily_simple_returns(te_y, valid_mask_last=te_vm[-1])
         trailing_vm = np.repeat(te_vm[-1:], trailing_ret.shape[0], axis=0)
         trailing_fin = np.isfinite(te_y[-1, :, 1:].T) & np.isfinite(te_y[-1, :, :-1].T)
+        if te_tvm_3d is not None:
+            trailing_fin = trailing_fin & te_tvm_3d[-1, :, 1:].T & te_tvm_3d[-1, :, :-1].T
         daily_ret_mtm_raw = np.ascontiguousarray(np.concatenate([daily_ret_test_base, trailing_ret], axis=0), dtype=np.float64)
         valid_mask_mtm = np.ascontiguousarray(np.concatenate([te_vm, trailing_vm], axis=0), dtype=bool)
         fin_mask_mtm = np.ascontiguousarray(np.concatenate([te_fin_1d, trailing_fin], axis=0), dtype=bool)
@@ -3034,6 +3332,15 @@ def run_stage2_ablation_backtest(
         sigma_floor=cfg.sigma_floor,
         scale_ewma_lambda=cfg.scale_ewma_lambda,
         use_ito_drift=cfg.use_ito_drift,
+        downside_es_eta=cfg.downside_es_eta,
+        downside_es_alpha=cfg.downside_es_alpha,
+        scale_filter_mode=cfg.scale_filter_mode,
+        jump_gate_lambda_max=cfg.jump_gate_lambda_max,
+        jump_gate_lambda_min=cfg.jump_gate_lambda_min,
+        jump_gate_kappa=cfg.jump_gate_kappa,
+        jump_gate_delta0=cfg.jump_gate_delta0,
+        jump_gate_news_boost=cfg.jump_gate_news_boost,
+        msg_count=msg_count_all,
     )
     y_fun_traj = aggregate_targets_funnel(targets_all, w_fun_traj)
 
@@ -3051,6 +3358,15 @@ def run_stage2_ablation_backtest(
         sigma_floor=cfg.sigma_floor,
         scale_ewma_lambda=cfg.scale_ewma_lambda,
         use_ito_drift=cfg.use_ito_drift,
+        downside_es_eta=cfg.downside_es_eta,
+        downside_es_alpha=cfg.downside_es_alpha,
+        scale_filter_mode=cfg.scale_filter_mode,
+        jump_gate_lambda_max=cfg.jump_gate_lambda_max,
+        jump_gate_lambda_min=cfg.jump_gate_lambda_min,
+        jump_gate_kappa=cfg.jump_gate_kappa,
+        jump_gate_delta0=cfg.jump_gate_delta0,
+        jump_gate_news_boost=cfg.jump_gate_news_boost,
+        msg_count=msg_count_all,
     )
     y_fun_single = aggregate_targets_funnel(targets_all, w_fun_single)
 
@@ -3241,6 +3557,7 @@ def run_stage2_ablation_backtest(
         )
         v1_sp = _as_float64(val1_sigma_panel) if val1_sigma_panel is not None else None
         v1_mv = _as_float64(val1_msg_vol) if val1_msg_vol is not None else None
+        v1_mc = _as_float64(val1_msg_count) if val1_msg_count is not None else None
         v1_hr = _as_float64(val1_h_repr) if val1_h_repr is not None else None
         v1_d = np.asarray(val1_date_idx, dtype=np.int64) if val1_date_idx is not None else None
         val1_payload = {
@@ -3249,6 +3566,7 @@ def run_stage2_ablation_backtest(
             "valid_mask": v1_vm,
             "sigma_panel": v1_sp,
             "msg_vol": v1_mv,
+            "msg_count": v1_mc,
             "h_repr": v1_hr,
             "date_idx": v1_d,
         }
@@ -3844,6 +4162,7 @@ def _fit_val2_lora_and_adapt_series(
         v1_vm = cast(np.ndarray, val1_payload["valid_mask"])
         v1_sp = cast(np.ndarray | None, val1_payload.get("sigma_panel"))
         v1_mv = cast(np.ndarray | None, val1_payload.get("msg_vol"))
+        v1_mc = cast(np.ndarray | None, val1_payload.get("msg_count"))
         v1_hr_raw = cast(np.ndarray | None, val1_payload.get("h_repr"))
         v1_date = cast(np.ndarray | None, val1_payload.get("date_idx"))
 
@@ -3859,6 +4178,15 @@ def _fit_val2_lora_and_adapt_series(
             sigma_floor=cfg.sigma_floor,
             scale_ewma_lambda=cfg.scale_ewma_lambda,
             use_ito_drift=cfg.use_ito_drift,
+            downside_es_eta=cfg.downside_es_eta,
+            downside_es_alpha=cfg.downside_es_alpha,
+            scale_filter_mode=cfg.scale_filter_mode,
+            jump_gate_lambda_max=cfg.jump_gate_lambda_max,
+            jump_gate_lambda_min=cfg.jump_gate_lambda_min,
+            jump_gate_kappa=cfg.jump_gate_kappa,
+            jump_gate_delta0=cfg.jump_gate_delta0,
+            jump_gate_news_boost=cfg.jump_gate_news_boost,
+            msg_count=v1_mc,
         )
         y_fit = aggregate_targets_funnel(v1_targets, w_fun_series)
         vm_fit = v1_vm
@@ -4453,6 +4781,7 @@ __all__ = [
     "ledoit_wolf_sharpe_bootstrap_pvalue",
     "load_rf_daily_csv",
     "resolve_delisting_haircut_map",
+    "romano_wolf_stepdown_pairs",
     "romano_wolf_stepdown_pvalues",
     "run_stage2_ablation_backtest",
     "simulate_daily_mtm_backtest",

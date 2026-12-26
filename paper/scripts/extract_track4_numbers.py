@@ -454,12 +454,17 @@ def _pair_studentized_bootstrap(
     starts: np.ndarray,
     block_len: int,
     annualization: float = TRADING_DAYS_PER_YEAR,
+    alternative: Literal["two-sided", "greater"] = "two-sided",
 ) -> dict[str, Any]:
     """Studentized circular block bootstrap (Ledoit & Wolf, 2008, Sec. 3.2) using supplied start offsets.
 
-    Returns observed stats, raw two-sided p-value, and centered studentized bootstrap vector ``t_star``
+    Returns observed stats, raw p-value, and centered studentized bootstrap vector ``t_star``
     so joint Romano-Wolf stepdown can share identical block resamples across all hypotheses.
+    Supports ``alternative="two-sided"`` and one-sided upper-tail ``alternative="greater"``.
     """
+    if alternative not in ("two-sided", "greater"):
+        raise ValueError(f"alternative must be 'two-sided' or 'greater', got {alternative!r}")
+    one_sided = alternative == "greater"
     a_raw = np.asarray(ret_a, dtype=np.float64)
     b_raw = np.asarray(ret_b, dtype=np.float64)
     if a_raw.ndim != 1 or b_raw.ndim != 1 or a_raw.shape != b_raw.shape:
@@ -530,7 +535,8 @@ def _pair_studentized_bootstrap(
         psi_obs += 2.0 * w_j * (float(np.dot(g[j:], g[:-j])) / float(t_len))
     se_obs = math.sqrt(max(psi_obs, 0.0) / float(t_len))
     use_studentized = math.isfinite(se_obs) and se_obs > 1e-15
-    t_obs = float(abs(delta_raw) / se_obs) if use_studentized else float(abs(delta_raw))
+    stat_obs_raw = delta_raw if one_sided else abs(delta_raw)
+    t_obs = float(stat_obs_raw / se_obs) if use_studentized else float(stat_obs_raw)
 
     t_tilde = float(n_blocks * b_len)
     offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
@@ -553,10 +559,11 @@ def _pair_studentized_bootstrap(
         safe_va_s = np.maximum(var_a_s, 1e-24)
         safe_vb_s = np.maximum(var_b_s, 1e-24)
         delta_star = mu_a_s / np.sqrt(safe_va_s) - mu_b_s / np.sqrt(safe_vb_s)
+        centered_diff = (delta_star - delta_raw) if one_sided else np.abs(delta_star - delta_raw)
 
         if not use_studentized:
             valid_u = (var_a_s > 1e-24) & (var_b_s > 1e-24) & np.isfinite(delta_star)
-            t_star[start_i:end_i] = np.where(valid_u, np.abs(delta_star - delta_raw), t_obs)
+            t_star[start_i:end_i] = np.where(valid_u, centered_diff, t_obs)
             continue
 
         va_s_15 = safe_va_s**1.5
@@ -577,7 +584,7 @@ def _pair_studentized_bootstrap(
         valid_m = (var_a_s > 1e-24) & (var_b_s > 1e-24) & (se_star > 1e-15) & np.isfinite(se_star)
         t_star[start_i:end_i] = np.where(
             valid_m,
-            np.abs(delta_star - delta_raw) / np.maximum(se_star, 1e-15),
+            centered_diff / np.maximum(se_star, 1e-15),
             t_obs,
         )
 
@@ -669,8 +676,9 @@ def ledoit_wolf_sharpe_test(
     n_boot: int = DEFAULT_N_BOOT,
     seed: int = DEFAULT_BOOT_SEED,
     annualization: float = TRADING_DAYS_PER_YEAR,
+    alternative: Literal["two-sided", "greater"] = "two-sided",
 ) -> dict[str, float]:
-    """Two-sided studentized circular block-bootstrap Ledoit & Wolf (2008) Sharpe difference test."""
+    """Studentized circular block-bootstrap Ledoit & Wolf (2008) Sharpe difference test."""
     if int(n_boot) < 1:
         raise ValueError(f"n_boot must be >= 1, got {n_boot}")
     a_raw = np.asarray(ret_a, dtype=np.float64)
@@ -687,6 +695,7 @@ def ledoit_wolf_sharpe_test(
         starts=starts,
         block_len=eff_block_len,
         annualization=annualization,
+        alternative=alternative,
     )
     power_stats = compute_empirical_rho_and_mdes(a_raw, b_raw, annualization=annualization)
     return {
@@ -711,13 +720,17 @@ def romano_wolf_stepdown(
     n_boot: int = DEFAULT_N_BOOT,
     seed: int = DEFAULT_BOOT_SEED,
     annualization: float = TRADING_DAYS_PER_YEAR,
+    alternative: Literal["two-sided", "greater"] = "two-sided",
 ) -> dict[str, dict[str, float]]:
     """Romano & Wolf (2005, 2016) studentized stepdown FWER-adjusted p-values.
 
     Shares identical circular block-bootstrap indices across all hypotheses in ``pairs`` to capture
     exact cross-strategy dependence. Guarantees ``p_raw <= p_rw <= 1.0`` and monotone stepdown
     ordering (if ``t_obs[i] >= t_obs[j]`` then ``p_rw[i] <= p_rw[j]``).
+    Supports ``alternative="two-sided"`` and one-sided upper-tail ``alternative="greater"``.
     """
+    if alternative not in ("two-sided", "greater"):
+        raise ValueError(f"alternative must be 'two-sided' or 'greater', got {alternative!r}")
     if len(pairs) == 0:
         return {}
     if int(n_boot) < 1:
@@ -746,25 +759,41 @@ def romano_wolf_stepdown(
     stats_list: list[dict[str, Any]] = []
     for label, a, b in cleaned:
         res = _pair_studentized_bootstrap(
-            a, b, starts=starts, block_len=eff_block_len, annualization=annualization
+            a,
+            b,
+            starts=starts,
+            block_len=eff_block_len,
+            annualization=annualization,
+            alternative=alternative,
         )
         res["label"] = label
         stats_list.append(res)
 
     n_hyp = len(stats_list)
-    order = sorted(range(n_hyp), key=lambda i: (-float(stats_list[i]["t_obs"]), str(stats_list[i]["label"])))
+    order = sorted(
+        range(n_hyp),
+        key=lambda i: (
+            1 if bool(stats_list[i]["degenerate"]) else 0,
+            -float(stats_list[i]["t_obs"]),
+            str(stats_list[i]["label"]),
+        ),
+    )
 
-    t_star_sorted = np.stack([stats_list[i]["t_star"] for i in order], axis=0)  # [S, B]
-    running_max = np.empty_like(t_star_sorted)
-    running_max[-1] = t_star_sorted[-1]
-    for j in range(n_hyp - 2, -1, -1):
-        running_max[j] = np.maximum(t_star_sorted[j], running_max[j + 1])
+    # Exclude degenerate hypotheses from the stepdown running-max vector so zero columns never distort active tests.
+    active_count = sum(1 for i in order if not bool(stats_list[i]["degenerate"]))
+    running_max: np.ndarray | None = None
+    if active_count > 0:
+        t_star_active = np.stack([stats_list[i]["t_star"] for i in order[:active_count]], axis=0)  # [S_act, B]
+        running_max = np.empty_like(t_star_active)
+        running_max[-1] = t_star_active[-1]
+        for j in range(active_count - 2, -1, -1):
+            running_max[j] = np.maximum(t_star_active[j], running_max[j + 1])
 
     p_rw_sorted = np.empty(n_hyp, dtype=np.float64)
     prev_p = 0.0
     for j, idx in enumerate(order):
         item = stats_list[idx]
-        if bool(item["degenerate"]):
+        if bool(item["degenerate"]) or running_max is None:
             p_tilde = 1.0
         else:
             t_obs = float(item["t_obs"])
@@ -1120,27 +1149,37 @@ def agg_stage2_group(
                 cost_excess[sname] = exc
                 ensemble_returns.setdefault(sname, {})[cost_key] = exc
 
+            # Candidate-only Port-* family for DSR n_trials & primary one-sided Romano-Wolf FWER.
+            cand_excess = {s: r for s, r in cost_excess.items() if s.startswith("Port-")}
+            trial_excess = cand_excess if cand_excess else cost_excess
+            n_trials_scope = "port_candidates_only" if cand_excess else "all_strategies"
             family_srs_daily = [
                 float(np.mean(r)) / float(np.std(r, ddof=1))
-                for r in cost_excess.values()
+                for r in trial_excess.values()
                 if r.size >= 4 and float(np.std(r, ddof=1)) > 1e-12
             ]
             n_trials = max(len(family_srs_daily), 1)
+            n_trials_full = max(len(cost_excess), 1)
             sr_trials_std_daily = (
                 float(np.std(family_srs_daily, ddof=1)) if len(family_srs_daily) >= 2 else None
             )
 
             cost_test_summary: dict[str, Any] = {
                 "method": "ensemble_return_bootstrap",
+                "primary_rw_alternative": "greater",
+                "primary_rw_family": n_trials_scope,
                 "n_boot": int(n_boot),
                 "block_len": int(block_len),
                 "n_seeds": len(reports),
                 "n_trials": n_trials,
+                "n_trials_full": n_trials_full,
+                "n_trials_scope": n_trials_scope,
                 "sr_trials_std_daily": sr_trials_std_daily,
                 "rf_subtracted": rf_subtracted,
                 "rf_annual_mean": rf_annual_mean,
                 "dsr_mintrl": {},
                 "vs_benchmarks": {},
+                "vs_benchmarks_two_sided_full": {},
             }
 
             for sname, exc_ret in cost_excess.items():
@@ -1164,58 +1203,113 @@ def agg_stage2_group(
                     continue
                 bench_ret = cost_excess[bench_name]
                 suffix = BENCHMARK_KEY_SUFFIX[bench_name]
-                pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
-                for sname, exc_ret in cost_excess.items():
-                    if sname == bench_name or exc_ret.shape != bench_ret.shape:
-                        continue
-                    pairs.append((sname, exc_ret, bench_ret))
-                if not pairs:
+                pairs_port: list[tuple[str, np.ndarray, np.ndarray]] = [
+                    (sname, exc_ret, bench_ret)
+                    for sname, exc_ret in trial_excess.items()
+                    if sname != bench_name and exc_ret.shape == bench_ret.shape
+                ]
+                pairs_full: list[tuple[str, np.ndarray, np.ndarray]] = [
+                    (sname, exc_ret, bench_ret)
+                    for sname, exc_ret in cost_excess.items()
+                    if sname != bench_name and exc_ret.shape == bench_ret.shape
+                ]
+                if not pairs_full:
                     continue
 
-                rw_res = romano_wolf_stepdown(
-                    pairs,
+                # Secondary diagnostic: two-sided full strategy family.
+                rw_full_res = romano_wolf_stepdown(
+                    pairs_full,
                     block_len=block_len,
                     n_boot=n_boot,
                     seed=seed,
+                    alternative="two-sided",
                 )
-                bench_block: dict[str, Any] = {}
-                for sname, rw_item in rw_res.items():
+                bench_full_block: dict[str, Any] = {}
+                for sname, rw_item in rw_full_res.items():
                     pwr = compute_empirical_rho_and_mdes(cost_excess[sname], bench_ret)
-                    combined = {
+                    combined_full = {
                         **rw_item,
                         "rho": float(pwr["rho"]),
                         "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
                         "method": "ensemble_return_bootstrap",
+                        "alternative": "two-sided",
+                        "family_scope": "all_strategies",
                         "rf_subtracted": rf_subtracted,
                     }
-                    bench_block[sname] = combined
+                    bench_full_block[sname] = combined_full
                     if sname in port_out and cost_key in port_out[sname]:
-                        port_out[sname][cost_key][f"lw_pval_vs_{suffix}"] = {
-                            "mean": float(rw_item["p_raw"]),
-                            "value": float(rw_item["p_raw"]),
-                            "p_rw": float(rw_item["p_rw"]),
-                            "delta_sharpe": float(rw_item["delta_sharpe"]),
-                            "t_stat": float(rw_item["t_stat"]),
+                        port_out[sname][cost_key][f"rw_pval_vs_{suffix}_two_sided_full"] = float(rw_item["p_rw"])
+                        if sname not in trial_excess:
+                            port_out[sname][cost_key][f"lw_pval_vs_{suffix}"] = {
+                                "mean": float(rw_item["p_raw"]),
+                                "value": float(rw_item["p_raw"]),
+                                "p_rw": float(rw_item["p_rw"]),
+                                "delta_sharpe": float(rw_item["delta_sharpe"]),
+                                "t_stat": float(rw_item["t_stat"]),
+                                "rho": float(pwr["rho"]),
+                                "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
+                                "method": "ensemble_return_bootstrap",
+                                "alternative": "two-sided",
+                                "family_scope": "all_strategies",
+                                "rf_subtracted": rf_subtracted,
+                                "n_seeds": len(reports),
+                                "n_obs": int(rw_item["n_obs"]),
+                                "n_boot": int(n_boot),
+                                "block_len": int(rw_item["block_len"]),
+                            }
+                cost_test_summary["vs_benchmarks_two_sided_full"][bench_name] = bench_full_block
+
+                # Primary: one-sided (alternative="greater") candidate-only Port-* Romano-Wolf stepdown.
+                if pairs_port:
+                    rw_res = romano_wolf_stepdown(
+                        pairs_port,
+                        block_len=block_len,
+                        n_boot=n_boot,
+                        seed=seed,
+                        alternative="greater",
+                    )
+                    bench_block: dict[str, Any] = {}
+                    for sname, rw_item in rw_res.items():
+                        pwr = compute_empirical_rho_and_mdes(cost_excess[sname], bench_ret)
+                        combined = {
+                            **rw_item,
                             "rho": float(pwr["rho"]),
                             "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
                             "method": "ensemble_return_bootstrap",
+                            "alternative": "greater",
+                            "family_scope": n_trials_scope,
                             "rf_subtracted": rf_subtracted,
-                            "n_seeds": len(reports),
-                            "n_obs": int(rw_item["n_obs"]),
-                            "n_boot": int(n_boot),
-                            "block_len": int(rw_item["block_len"]),
                         }
-                        port_out[sname][cost_key][f"rw_pval_vs_{suffix}"] = float(rw_item["p_rw"])
-                cost_test_summary["vs_benchmarks"][bench_name] = bench_block
-
-            ensemble_tests[cost_key] = cost_test_summary
+                        bench_block[sname] = combined
+                        if sname in port_out and cost_key in port_out[sname]:
+                            port_out[sname][cost_key][f"lw_pval_vs_{suffix}"] = {
+                                "mean": float(rw_item["p_raw"]),
+                                "value": float(rw_item["p_raw"]),
+                                "p_rw": float(rw_item["p_rw"]),
+                                "delta_sharpe": float(rw_item["delta_sharpe"]),
+                                "t_stat": float(rw_item["t_stat"]),
+                                "rho": float(pwr["rho"]),
+                                "mdes_ann": _json_safe_float(pwr["mdes_ann"]),
+                                "method": "ensemble_return_bootstrap",
+                                "alternative": "greater",
+                                "family_scope": n_trials_scope,
+                                "rf_subtracted": rf_subtracted,
+                                "n_seeds": len(reports),
+                                "n_obs": int(rw_item["n_obs"]),
+                                "n_boot": int(n_boot),
+                                "block_len": int(rw_item["block_len"]),
+                            }
+                            port_out[sname][cost_key][f"rw_pval_vs_{suffix}"] = float(rw_item["p_rw"])
+                    cost_test_summary["vs_benchmarks"][bench_name] = bench_block
 
             cost_paired: dict[str, Any] = {}
+            paired_rw_inputs: list[tuple[str, np.ndarray, np.ndarray]] = []
             available_names = sorted(cost_excess.keys())
             for pair_label, cand_a, cand_b in _PAIRED_CONTROL_SPECS:
                 sa = _pick_strategy(available_names, cand_a)
                 sb = _pick_strategy(available_names, cand_b)
                 if sa is not None and sb is not None and cost_excess[sa].shape == cost_excess[sb].shape:
+                    paired_rw_inputs.append((pair_label, cost_excess[sa], cost_excess[sb]))
                     cost_paired[pair_label] = {
                         "strategy_a": sa,
                         "strategy_b": sb,
@@ -1228,8 +1322,33 @@ def agg_stage2_group(
                             seed=seed,
                         ),
                     }
+            if paired_rw_inputs:
+                paired_rw_greater = romano_wolf_stepdown(
+                    paired_rw_inputs,
+                    block_len=block_len,
+                    n_boot=n_boot,
+                    seed=seed,
+                    alternative="greater",
+                )
+                paired_rw_two_sided = romano_wolf_stepdown(
+                    paired_rw_inputs,
+                    block_len=block_len,
+                    n_boot=n_boot,
+                    seed=seed,
+                    alternative="two-sided",
+                )
+                cost_test_summary["paired_rw_stepdown"] = paired_rw_greater
+                cost_test_summary["paired_rw_stepdown_two_sided"] = paired_rw_two_sided
+                for pair_label, pair_rec in cost_paired.items():
+                    if pair_label in paired_rw_greater:
+                        pair_rec["p_rw"] = float(paired_rw_greater[pair_label]["p_rw"])
+                        pair_rec["p_raw_greater"] = float(paired_rw_greater[pair_label]["p_raw"])
+                    if pair_label in paired_rw_two_sided:
+                        pair_rec["p_rw_two_sided"] = float(paired_rw_two_sided[pair_label]["p_rw"])
             if cost_paired:
                 paired_controls[cost_key] = cost_paired
+
+            ensemble_tests[cost_key] = cost_test_summary
         else:
             has_legacy_pvals = False
             for sname in strat_names:
