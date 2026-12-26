@@ -9,10 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
-
 
 OUT_PATH = Path("paper/vak_k1_ru/figures/fig0_architecture_two_stage.png")
 
@@ -260,7 +260,7 @@ def main() -> None:
         fontsize=8.6,
         fontweight="bold",
         color="#0F172A",
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F1F5F9", edgecolor="#475569", lw=1.0),
+        bbox={"boxstyle": "round,pad=0.28", "facecolor": "#F1F5F9", "edgecolor": "#475569", "lw": 1.0},
         zorder=5,
     )
 

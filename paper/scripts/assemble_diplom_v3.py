@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-
 EXTRA_VERIFIED_BIB = [
     "Agrawal, A., Amos, B., Barratt, S., Boyd, S., Diamond, S., & Kolter, J. Z. (2019). Differentiable convex optimization layers. In *Advances in Neural Information Processing Systems (NeurIPS)*, 32.",
     "Amos, B., & Kolter, J. Z. (2017). OptNet: Differentiable optimization as a layer in neural networks. In *Proceedings of the 34th International Conference on Machine Learning (ICML)*, PMLR 70, 136–145.",
@@ -71,7 +70,7 @@ def main() -> None:
     c5_full = demote_headings(strip_hr((ch_dir / "05_ch5_stage2_exp_concl.md").read_text(encoding="utf-8")))
 
     # Split Chapter 5 + Заключение from Приложение А/Б so Список литературы sits cleanly before Приложения
-    app_m = re.search(r"^##\s+Приложение\s+А\b", c5_full, re.M)
+    app_m = re.search(r"^##\s+Приложение\s+А\b", c5_full, re.MULTILINE)
     if app_m:
         c5_main = strip_hr(c5_full[: app_m.start()])
         c5_app_body = demote_headings(strip_hr(c5_full[app_m.start() :]))
@@ -80,7 +79,7 @@ def main() -> None:
         c5_main = c5_full
         c5_app = ""
 
-    body_for_bib = "\n\n".join([c1, c2, c3, c4, c5_main, c5_app])
+    body_for_bib = f"{c1}\n\n{c2}\n\n{c3}\n\n{c4}\n\n{c5_main}\n\n{c5_app}"
 
     # Merge base verified bib + extra verified Stage 2/Level 3 bib, deduplicating by (first_author, year)
     pool: dict[tuple[str, str], str] = {}

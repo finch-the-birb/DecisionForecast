@@ -12,10 +12,10 @@ import json
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-
 
 PACK_PATH = Path("paper/diplom_v3_ru/evidence_pack.json")
 
@@ -194,7 +194,7 @@ def plot_fig2_calibration_ladder(pack: dict, out_dir: Path) -> None:
                 fontsize=8.3,
                 fontweight="bold",
                 color=C_DARK,
-                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="none", alpha=0.88),
+                bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": "none", "alpha": 0.88},
             )
         else:
             ax1.text(bar.get_x() + bar.get_width() / 2 + 0.03, v + 2.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.2, color=C_DARK)
@@ -246,7 +246,7 @@ def plot_fig2_calibration_ladder(pack: dict, out_dir: Path) -> None:
         transform=ax2.transAxes,
         ha="right", va="bottom",
         fontsize=8.4,
-        bbox=dict(boxstyle="round,pad=0.45", facecolor="#FEF2F2", edgecolor=C_RED, alpha=0.94),
+        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#FEF2F2", "edgecolor": C_RED, "alpha": 0.94},
     )
     ax2.legend(loc="upper left", frameon=True, framealpha=0.93)
 
@@ -308,7 +308,7 @@ def plot_fig3_ewma_and_decomp(pack: dict, out_dir: Path) -> None:
         yearly: dict[str, dict[str, list[float]]] = {}
         for r in runs:
             for p in r["portfolios"]:
-                if int(round(p["cost_bps"])) != 5:
+                if round(p["cost_bps"]) != 5:
                     continue
                 sn = p["strategy_name"]
                 d = by_strat.setdefault(sn, {"sh": [], "ret": [], "vol": []})
@@ -318,7 +318,7 @@ def plot_fig3_ewma_and_decomp(pack: dict, out_dir: Path) -> None:
             for fi, (_, fobj) in enumerate(sorted(r["folds"].items())):
                 yr = str(2021 + fi)
                 for p in fobj["portfolios"]:
-                    if int(round(p["cost_bps"])) != 5:
+                    if round(p["cost_bps"]) != 5:
                         continue
                     sn = p["strategy_name"]
                     yearly.setdefault(yr, {}).setdefault(sn, []).append(100.0 * float(p["net_annual_return"]))
@@ -386,7 +386,7 @@ def plot_fig4_yearly_and_baselines(pack: dict, out_dir: Path, title_a: str) -> N
         yr_s: dict[str, dict[str, list[float]]] = {}
         for r in runs:
             for p in r["portfolios"]:
-                if int(round(p["cost_bps"])) != 5:
+                if round(p["cost_bps"]) != 5:
                     continue
                 sn = p["strategy_name"]
                 d = by_s.setdefault(sn, {"ret": [], "vol": []})
@@ -395,7 +395,7 @@ def plot_fig4_yearly_and_baselines(pack: dict, out_dir: Path, title_a: str) -> N
             for fi, (_, fobj) in enumerate(sorted(r["folds"].items())):
                 yr = str(2021 + fi)
                 for p in fobj["portfolios"]:
-                    if int(round(p["cost_bps"])) != 5:
+                    if round(p["cost_bps"]) != 5:
                         continue
                     yr_s.setdefault(yr, {}).setdefault(p["strategy_name"], []).append(100.0 * float(p["net_annual_return"]))
         agg = {sn: {"ret": float(np.mean(v["ret"])), "vol": float(np.mean(v["vol"]))} for sn, v in by_s.items()}

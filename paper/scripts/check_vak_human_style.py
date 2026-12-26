@@ -12,13 +12,11 @@ Audits paper/vak_k1_ru/Статья_ВАК_К1.md against:
 from __future__ import annotations
 
 import json
-import math
 import re
 import sys
 from pathlib import Path
 
 import numpy as np
-
 
 ARTICLE_PATH = Path("paper/vak_k1_ru/Статья_ВАК_К1.md")
 PACK_PATH = Path("paper/diplom_v3_ru/evidence_pack.json")
@@ -37,7 +35,7 @@ def strip_non_prose_for_sentences(text: str) -> list[str]:
         if s == "## Abstract":
             in_en = True
             continue
-        if in_en and (s.startswith("---") or s.startswith("## 1.")):
+        if in_en and (s.startswith(("---", "## 1."))):
             in_en = False
         if s == "## Список литературы":
             in_bib = True
@@ -49,7 +47,7 @@ def strip_non_prose_for_sentences(text: str) -> list[str]:
             continue
         if in_dd:
             continue
-        if not s or s.startswith("#") or s.startswith("|") or s.startswith("![") or s.startswith("---") or s.startswith("**Таблица") or s.startswith("*Рисунок") or s.startswith("**Ключевые") or s.startswith("**Keywords"):
+        if not s or s.startswith(("#", "|", "![", "---", "**Таблица", "*Рисунок", "**Ключевые", "**Keywords")):
             continue
         # Strip list prefix like "1. "
         s = re.sub(r"^\d+\.\s+", "", s)
@@ -84,16 +82,16 @@ def main() -> int:
     bib_text = text[bib_idx:]
 
     # Extract RU Abstract
-    m_ru_abs = re.search(r"## Аннотация\s+(.*?)\*\*Ключевые слова:", text, re.S)
+    m_ru_abs = re.search(r"## Аннотация\s+(.*?)\*\*Ключевые слова:", text, re.DOTALL)
     assert m_ru_abs, "Missing RU Аннотация"
     ru_abs_words = len(m_ru_abs.group(1).split())
 
-    m_en_abs = re.search(r"## Abstract\s+(.*?)\*\*Keywords:", text, re.S)
+    m_en_abs = re.search(r"## Abstract\s+(.*?)\*\*Keywords:", text, re.DOTALL)
     assert m_en_abs, "Missing EN Abstract"
     en_abs_words = len(m_en_abs.group(1).split())
 
     # Russian body word count (excluding EN Abstract & Bibliography)
-    body_ru_only = re.sub(r"## Abstract.*?(?=---)", "", body_all, flags=re.S)
+    body_ru_only = re.sub(r"## Abstract.*?(?=---)", "", body_all, flags=re.DOTALL)
     ru_words = len(body_ru_only.split())
 
     print(f"Word counts: RU body (excl. EN abs & bib) = {ru_words} (target 5500-7500), RU Abstract = {ru_abs_words} (target 120-180), EN Abstract = {en_abs_words}")
