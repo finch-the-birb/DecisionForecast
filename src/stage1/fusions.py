@@ -15,8 +15,8 @@ from torch import nn
 from src.models.direct_quantile_heads import NEWS_SCALE_FEAT_DIM
 from src.models.quantile_losses import (
     STAGE1_QUANTILES,
+    ScaleNormalizedTrapezoidalCRPSLoss,
     _validate_quantiles,
-    pinball_loss,
 )
 from src.stage1.contracts import FusionState, Stage1Output
 from src.stage1.registry import register_fusion
@@ -237,6 +237,7 @@ def apply_excess_loss_ogm_ge(
     ogm_alpha: float = 0.5, k_min: float = 0.5, ge_std: float = 0.0, eps: float = 1e-4,
     valid_mask: torch.Tensor | None = None, quantiles: Sequence[float] = STAGE1_QUANTILES,
     generator: torch.Generator | None = None,
+    scale_sigma: torch.Tensor | None = None,
 ) -> dict[str, float]:
     if not math.isfinite(float(ogm_alpha)) or float(ogm_alpha) < 0.0 or not math.isfinite(float(k_min)) or not (0.0 < float(k_min) <= 1.0) or not math.isfinite(float(ge_std)) or float(ge_std) < 0.0:
         raise ValueError("Invalid OGM-GE parameters")
@@ -258,10 +259,28 @@ def apply_excess_loss_ogm_ge(
     if not bool(active_mask.any()):
         return {"k_ts": 1.0, "k_text": 1.0, "rho_ts_excess": 1.0, "active": 0.0}
 
-    eval_fn = loss_fn if loss_fn is not None else (lambda pred, tgt: pinball_loss(pred, tgt, quantiles=quantiles))
+    resolved_sigma: torch.Tensor | None = scale_sigma
+    if resolved_sigma is None and isinstance(diagnostics_or_output, Stage1Output):
+        resolved_sigma = diagnostics_or_output.sigma_h.detach()
     with torch.no_grad():
         y_act = y_target[active_mask].float()
-        loss_ts, loss_txt, loss_null = float(eval_fn(q_ts.detach()[active_mask].float(), y_act).item()), float(eval_fn(q_txt.detach()[active_mask].float(), y_act).item()), float(eval_fn(q_null.detach()[active_mask].float(), y_act).item())
+        if loss_fn is not None:
+            eval_fn = loss_fn
+            loss_ts = float(eval_fn(q_ts.detach()[active_mask].float(), y_act).item())
+            loss_txt = float(eval_fn(q_txt.detach()[active_mask].float(), y_act).item())
+            loss_null = float(eval_fn(q_null.detach()[active_mask].float(), y_act).item())
+        else:
+            crps_fn = ScaleNormalizedTrapezoidalCRPSLoss(
+                quantiles=quantiles, delta=1e-3, lambda_cross=0.0, tail_weight=0.0, sigma_floor=1e-4, use_huber=False,
+            ).to(device=y_act.device)
+            sig_act = (
+                resolved_sigma.detach().to(device=y_target.device, dtype=torch.float32)[active_mask]
+                if resolved_sigma is not None and resolved_sigma.shape == y_target.shape
+                else None
+            )
+            loss_ts = float(crps_fn(q_ts.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
+            loss_txt = float(crps_fn(q_txt.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
+            loss_null = float(crps_fn(q_null.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
 
     rho_ts = compute_ogm_excess_ratio(loss_txt, loss_ts, loss_null, eps=eps)
     k_ts, k_text = compute_ogm_modulation_factor(rho_ts, ogm_alpha, k_min=k_min), compute_ogm_modulation_factor(1.0 / max(rho_ts, 1e-12), ogm_alpha, k_min=k_min)

@@ -43,7 +43,7 @@ class SynchronizedPanelDataset(Dataset):
         is_tradable_panel: np.ndarray,
         sample_indices: Sequence[int] | np.ndarray,
         *,
-        lookback: int = 96,
+        lookback: int = 60,
         horizon: int = 10,
         quantiles: Sequence[float] = _DEFAULT_STAGE1_QUANTILES,
         endo_ret_idx: int = 0,
@@ -61,6 +61,7 @@ class SynchronizedPanelDataset(Dataset):
         msg_count_panel: np.ndarray | None = None,
         text_bag_mode: Literal["dense", "indexed"] = "dense",
         text_bag_store: IndexedTextBagStore | None = None,
+        shift_news_days: int = 0,
     ) -> None:
         super().__init__()
         self.calendar = pd.DatetimeIndex(pd.to_datetime(calendar)).normalize()
@@ -166,6 +167,9 @@ class SynchronizedPanelDataset(Dataset):
 
         if text_bag_mode not in ("dense", "indexed") or (text_bag_mode == "dense" and text_bag_store is not None):
             raise ValueError("Invalid text_bag_mode / text_bag_store combination")
+        if isinstance(shift_news_days, bool) or int(shift_news_days) < 0:
+            raise ValueError(f"shift_news_days must be a non-negative integer, got {shift_news_days!r}")
+        self.shift_news_days = int(shift_news_days)
         self.text_bag_mode: Literal["dense", "indexed"] = text_bag_mode
         self.text_bag_store: IndexedTextBagStore | None = None
         bag_flags = (bag_embs_panel is not None, bag_mask_panel is not None, msg_count_panel is not None)
@@ -177,13 +181,29 @@ class SynchronizedPanelDataset(Dataset):
         self.msg_count_panel: np.ndarray | None = None
         self._has_text_bags = False
         if text_bag_mode == "indexed":
+            base_store: IndexedTextBagStore | None = None
             if text_bag_store is not None:
                 if (text_bag_store.n_dates, text_bag_store.n_tickers) != (n_dates, n_tickers):
                     raise ValueError("text_bag_store dimensions do not match panel")
-                self.text_bag_store = text_bag_store
+                base_store = text_bag_store
             elif all(bag_flags):
                 assert bag_embs_panel is not None and bag_mask_panel is not None and msg_count_panel is not None
-                self.text_bag_store = IndexedTextBagStore.from_dense_arrays(bag_embs_panel, bag_mask_panel, msg_count_panel)
+                base_store = IndexedTextBagStore.from_dense_arrays(bag_embs_panel, bag_mask_panel, msg_count_panel)
+            if base_store is not None and self.shift_news_days > 0:
+                shifted_cell = torch.full_like(base_store.cell_to_slot, -1)
+                if self.shift_news_days < base_store.n_dates:
+                    shifted_cell[self.shift_news_days :] = base_store.cell_to_slot[: -self.shift_news_days]
+                self.text_bag_store = IndexedTextBagStore(
+                    cell_to_slot=shifted_cell,
+                    slot_embs=base_store.slot_embs,
+                    slot_mask=base_store.slot_mask,
+                    slot_msg_count=base_store.slot_msg_count,
+                    slot_age_hours=base_store.slot_age_hours,
+                    slot_is_offhours=base_store.slot_is_offhours,
+                    storage_dtype=base_store.storage_dtype,
+                )
+            else:
+                self.text_bag_store = base_store
         elif all(bag_flags):
             be, bm, mc = np.asarray(bag_embs_panel, dtype=np.float32), np.asarray(bag_mask_panel, dtype=bool), np.asarray(msg_count_panel, dtype=np.int64)
             if be.ndim not in (4, 5) or be.shape[:2] != (n_dates, n_tickers) or bm.shape != (n_dates, n_tickers, be.shape[2]) or mc.shape != (n_dates, n_tickers):
@@ -205,6 +225,7 @@ class SynchronizedPanelDataset(Dataset):
         gjr_cum_out = np.empty((n_tickers, self.horizon), dtype=np.float32)
         regime_stats_out = np.empty((n_tickers, 4), dtype=np.float32)
         tradable = self.is_tradable_panel[t_origin].copy()
+        target_valid_mask = np.zeros((n_tickers, self.horizon), dtype=bool)
         h_sqrt = np.sqrt(np.arange(1, self.horizon + 1, dtype=np.float64))
 
         for k in range(n_tickers):
@@ -250,42 +271,46 @@ class SynchronizedPanelDataset(Dataset):
 
             x_endo_out[k], x_exo_out[k], mu_out[k], sigma_out[k], gjr_cum_out[k], regime_stats_out[k] = endo_norm, exo_pass, mu, sigma, gjr_cum, reg_stats
             p0, p_fut = self.close_panel[t_origin, k], self.close_panel[end_idx : end_idx + self.horizon, k]
-            if bool(np.isfinite(p0) and p0 > 0.0 and np.isfinite(p_fut).all() and (p_fut > 0.0).all()):
-                y_out[k] = np.log(p_fut / p0).astype(np.float32)
-            else:
-                y_out[k], tradable[k] = 0.0, False
-
-        har_out = np.ascontiguousarray(self.har_features_panel[t_origin], dtype=np.float32)
-        if self.anchor_panel is not None:
-            a_mu = np.ascontiguousarray(self.anchor_panel.anchor_mu[t_origin], dtype=np.float32)
-            a_sig = np.ascontiguousarray(self.anchor_panel.anchor_sigma[t_origin], dtype=np.float32)
-            a_gjr_sig = np.ascontiguousarray(self.anchor_panel.anchor_gjr_sigma[t_origin], dtype=np.float32)
-            a_u = np.ascontiguousarray(self.anchor_panel.anchor_u_init, dtype=np.float32)
-            a_v = np.ascontiguousarray(self.anchor_panel.anchor_v_init, dtype=np.float32)
-            a_gjr_mu = np.ascontiguousarray(self.anchor_panel.anchor_gjr_mu[t_origin], dtype=np.float32) if self.anchor_panel.anchor_gjr_mu is not None else a_mu
-            a_zq = np.ascontiguousarray(self.anchor_panel.anchor_z_q, dtype=np.float32) if self.anchor_panel.anchor_z_q is not None else np.broadcast_to(self._default_z_q[None, :], (n_tickers, len(self.quantiles))).copy()
-        else:
-            h_steps = np.arange(1, self.horizon + 1, dtype=np.float32)[None, :]
-            a_mu = a_gjr_mu = np.ascontiguousarray(mu_out[:, None] * h_steps, dtype=np.float32)
-            a_sig = a_gjr_sig = np.ascontiguousarray(gjr_cum_out, dtype=np.float32)
-            a_u, a_v = np.zeros(n_tickers, dtype=np.float32), np.zeros(n_tickers, dtype=np.float32)
-            a_zq = np.broadcast_to(self._default_z_q[None, :], (n_tickers, len(self.quantiles))).copy()
+            p0_valid = bool(np.isfinite(p0) and p0 > 0.0)
+            if not p0_valid:
+                tradable[k] = False
+            elif tradable[k]:
+                fut_ok = np.isfinite(p_fut) & (p_fut > 0.0)
+                target_valid_mask[k] = fut_ok
+                if bool(fut_ok.any()):
+                    safe_p_fut = np.where(fut_ok, p_fut, p0)
+                    y_out[k] = np.where(fut_ok, np.log(safe_p_fut / p0), 0.0).astype(np.float32)
 
         out: dict[str, torch.Tensor] = {
             "x_endo": torch.from_numpy(x_endo_out), "x_exo": torch.from_numpy(x_exo_out), "y": torch.from_numpy(y_out),
             "revin_mu": torch.from_numpy(mu_out), "revin_sigma": torch.from_numpy(sigma_out), "gjr_cum_sigma": torch.from_numpy(gjr_cum_out),
-            "regime_stats": torch.from_numpy(regime_stats_out), "har_features": torch.from_numpy(har_out),
-            "anchor_mu": torch.from_numpy(a_mu), "anchor_sigma": torch.from_numpy(a_sig), "anchor_gjr_mu": torch.from_numpy(a_gjr_mu),
-            "anchor_gjr_sigma": torch.from_numpy(a_gjr_sig), "anchor_z_q": torch.from_numpy(a_zq),
-            "anchor_u_init": torch.from_numpy(a_u), "anchor_v_init": torch.from_numpy(a_v),
-            "is_tradable": torch.from_numpy(tradable), "date_idx": torch.tensor(end_idx, dtype=torch.int64),
+            "regime_stats": torch.from_numpy(regime_stats_out),
+            "is_tradable": torch.from_numpy(tradable), "target_valid_mask": torch.from_numpy(target_valid_mask),
+            "date_idx": torch.tensor(end_idx, dtype=torch.int64),
         }
+        if self.anchor_panel is not None:
+            out["anchor_gjr_sigma"] = torch.from_numpy(np.ascontiguousarray(self.anchor_panel.anchor_gjr_sigma[t_origin], dtype=np.float32))
         if self.text_bag_mode == "dense" and self._has_text_bags:
             assert self.bag_embs_panel is not None and self.bag_mask_panel is not None and self.msg_count_panel is not None
-            be_out = np.ascontiguousarray(np.swapaxes(self.bag_embs_panel[start_idx:end_idx], 0, 1), dtype=np.float32)
+            if self.shift_news_days == 0:
+                be_out = np.ascontiguousarray(np.swapaxes(self.bag_embs_panel[start_idx:end_idx], 0, 1), dtype=np.float32)
+                bm_out = np.ascontiguousarray(np.swapaxes(self.bag_mask_panel[start_idx:end_idx], 0, 1), dtype=bool)
+                mc_out = np.ascontiguousarray(np.swapaxes(self.msg_count_panel[start_idx:end_idx], 0, 1), dtype=np.int64)
+            else:
+                s_lo = max(0, start_idx - self.shift_news_days)
+                s_hi = max(0, end_idx - self.shift_news_days)
+                pad_left = max(0, self.shift_news_days - start_idx)
+                n_copy = max(0, s_hi - s_lo)
+                be_out = np.zeros((n_tickers, self.lookback, *self.bag_embs_panel.shape[2:]), dtype=np.float32)
+                bm_out = np.zeros((n_tickers, self.lookback, self.bag_mask_panel.shape[2]), dtype=bool)
+                mc_out = np.zeros((n_tickers, self.lookback), dtype=np.int64)
+                if n_copy > 0:
+                    be_out[:, pad_left : pad_left + n_copy] = np.swapaxes(self.bag_embs_panel[s_lo:s_hi], 0, 1)
+                    bm_out[:, pad_left : pad_left + n_copy] = np.swapaxes(self.bag_mask_panel[s_lo:s_hi], 0, 1)
+                    mc_out[:, pad_left : pad_left + n_copy] = np.swapaxes(self.msg_count_panel[s_lo:s_hi], 0, 1)
             if not np.isfinite(be_out).all():
                 be_out = np.nan_to_num(be_out, nan=0.0, posinf=0.0, neginf=0.0)
             out["bag_embs"] = torch.from_numpy(be_out)
-            out["bag_mask"] = torch.from_numpy(np.ascontiguousarray(np.swapaxes(self.bag_mask_panel[start_idx:end_idx], 0, 1), dtype=bool))
-            out["msg_count"] = torch.from_numpy(np.ascontiguousarray(np.swapaxes(self.msg_count_panel[start_idx:end_idx], 0, 1), dtype=np.int64))
+            out["bag_mask"] = torch.from_numpy(bm_out)
+            out["msg_count"] = torch.from_numpy(mc_out)
         return out

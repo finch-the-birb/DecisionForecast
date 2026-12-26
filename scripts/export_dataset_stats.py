@@ -169,14 +169,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--ticker-set", default="paper_clean_300")
     ap.add_argument("--fold", type=int, default=3)
     ap.add_argument("--top-k", type=int, default=300)
+    ap.add_argument("--oos-losses-npz", type=Path, default=None, help="Optional .npz containing oos_losses [T, K] (and optional ticker_order/tickers, delist_tickers/delist_idx).")
     ap.add_argument("--benchmark-models", action="store_true")
     ap.add_argument("--output-json", type=Path, default=None)
     ap.add_argument("--output-md", type=Path, default=None)
     args = ap.parse_args(list(argv) if argv is not None else None)
+    oos_losses: np.ndarray | None = None
+    ticker_order: list[str] | None = None
+    delist_dates: dict[str, int] | None = None
+    if args.oos_losses_npz is not None:
+        if not args.oos_losses_npz.is_file():
+            raise FileNotFoundError(f"OOS losses NPZ not found at {args.oos_losses_npz}")
+        with np.load(args.oos_losses_npz, allow_pickle=False) as lnpz:
+            l_key = "oos_losses" if "oos_losses" in lnpz.files else "losses"
+            if l_key not in lnpz.files:
+                raise KeyError(f"{args.oos_losses_npz} must contain 'oos_losses' or 'losses'; found {lnpz.files}")
+            oos_losses = np.asarray(lnpz[l_key], dtype=np.float64)
+            if "ticker_order" in lnpz.files:
+                ticker_order = [str(t) for t in lnpz["ticker_order"].tolist()]
+            elif "tickers" in lnpz.files:
+                ticker_order = [str(t) for t in lnpz["tickers"].tolist()]
+            if "delist_tickers" in lnpz.files and "delist_idx" in lnpz.files:
+                delist_dates = {str(t): int(i) for t, i in zip(lnpz["delist_tickers"].tolist(), lnpz["delist_idx"].tolist(), strict=True)}
     p_cache, t_cache = s1c.stage1_panel_cache_path(args.data_root, args.ticker_set, int(args.fold)), s1c.stage1_text_bag_cache_path(args.data_root, args.ticker_set, int(args.fold))
     m_sec = json.loads(m_p.read_text(encoding="utf-8")).get("sector_map") if (m_p := args.data_root / "cache" / f"{args.ticker_set}_universe.json").is_file() else None
     p_dir = next((d for d in (s1p.local_prices_dir(args.data_root), args.data_root / "prices", args.data_root) if d.is_dir() and (any(d.glob("*.csv")) or any(d.glob("*.parquet")))), None)
-    payload: dict[str, Any] = {"ticker_set": args.ticker_set, "top_k": int(args.top_k), **({"descriptive_stats": audit_fnspid_descriptive_stats(s1c.load_stage1_panel_cache(p_cache), s1c.load_stage1_text_bag_cache(t_cache) if t_cache.is_file() else None, sector_map=m_sec if isinstance(m_sec, Mapping) else None)} if p_cache.is_file() else {}), **({"survivorship": audit_survivorship_sensitivity(p_dir, top_k=int(args.top_k))} if p_dir is not None else {}), **({"model_benchmarks": benchmark_stage1_models()} if args.benchmark_models else {})}
+    payload: dict[str, Any] = {
+        "ticker_set": args.ticker_set,
+        "top_k": int(args.top_k),
+        **({"descriptive_stats": audit_fnspid_descriptive_stats(s1c.load_stage1_panel_cache(p_cache), s1c.load_stage1_text_bag_cache(t_cache) if t_cache.is_file() else None, sector_map=m_sec if isinstance(m_sec, Mapping) else None)} if p_cache.is_file() else {}),
+        **({"survivorship": audit_survivorship_sensitivity(p_dir, top_k=int(args.top_k), oos_losses=oos_losses, ticker_order=ticker_order, delist_dates=delist_dates)} if p_dir is not None else {}),
+        **({"model_benchmarks": benchmark_stage1_models()} if args.benchmark_models else {}),
+    }
     for out_p, text in ((args.output_json, json.dumps(payload, indent=2, sort_keys=True) + "\n"), (args.output_md, render_markdown_summary(payload))):
         if out_p is not None:
             out_p.parent.mkdir(parents=True, exist_ok=True)

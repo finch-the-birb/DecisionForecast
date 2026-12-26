@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from scipy import stats  # type: ignore[import-untyped]
@@ -115,6 +115,46 @@ class RobustExoScaler:
             if role in ("rsi", "pctb", "bounded"):
                 arr[..., idx] = _normalize_column(arr[..., idx], role)
         return arr.astype(out_dtype)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize fitted RobustExoScaler parameters for frozen zero-shot OOD transfer."""
+        if not self._fitted:
+            raise RuntimeError("RobustExoScaler must be fitted before to_dict()")
+        assert self.median_ is not None and self.iqr_ is not None
+        return {
+            "iqr_floor": float(self.iqr_floor),
+            "clip_value": None if self.clip_value is None else float(self.clip_value),
+            "sqrt_semivar": bool(self.sqrt_semivar),
+            "names": list(self.names_),
+            "roles": list(self.roles_),
+            "stat_idx": [int(i) for i in self.stat_idx_],
+            "semivar_idx": [int(i) for i in self.semivar_idx_],
+            "median": [float(v) for v in self.median_.tolist()],
+            "iqr": [float(v) for v in self.iqr_.tolist()],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> RobustExoScaler:
+        """Restore a frozen RobustExoScaler from a serialized dict."""
+        scaler = cls(
+            iqr_floor=float(payload["iqr_floor"]),
+            clip_value=None if payload.get("clip_value") is None else float(payload["clip_value"]),
+            sqrt_semivar=bool(payload.get("sqrt_semivar", True)),
+        )
+        names = tuple(str(n) for n in payload["names"])
+        roles = tuple(str(r) for r in payload.get("roles", (_exo_role(n) for n in names)))
+        stat_idx = [int(i) for i in payload["stat_idx"]]
+        semivar_idx = [int(i) for i in payload.get("semivar_idx", ())]
+        med = np.asarray(payload["median"], dtype=np.float64)
+        iqr = np.asarray(payload["iqr"], dtype=np.float64)
+        if len(roles) != len(names) or med.shape != (len(stat_idx),) or iqr.shape != (len(stat_idx),):
+            raise ValueError("Invalid RobustExoScaler serialized payload dimensions")
+        if not (np.isfinite(med).all() and np.isfinite(iqr).all() and (iqr > 0.0).all()):
+            raise ValueError("RobustExoScaler median/iqr must be finite and iqr > 0")
+        scaler.names_, scaler.roles_, scaler.stat_idx_, scaler.semivar_idx_ = names, roles, stat_idx, semivar_idx
+        scaler.median_, scaler.iqr_ = med, iqr
+        scaler._fitted = True
+        return scaler
 
 
 @dataclass(frozen=True)
