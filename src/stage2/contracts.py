@@ -40,7 +40,14 @@ ClassicalBaselineName = Literal[
 ]
 MeanMode = Literal["risk_only", "shrunk_mu"]
 RadiusMode = Literal["projected_1d", "joint"]
-RiskScaleSource = Literal["quantile_spread", "sigma_h", "sigma_panel"]
+RiskScaleSource = Literal[
+    "quantile_spread",
+    "sigma_h",
+    "sigma_panel",
+    "downside_es",
+    "asymmetric_downside_blend",
+]
+ScaleFilterMode = Literal["ewma", "event_gated_ewma"]
 LoraFitSplit = Literal["val1", "val2"]
 
 CALIBRATION_LEVELS: tuple[CalibrationLevel, ...] = (
@@ -70,7 +77,14 @@ CLASSICAL_BASELINES: tuple[ClassicalBaselineName, ...] = (
 )
 MEAN_MODES: tuple[MeanMode, ...] = ("risk_only", "shrunk_mu")
 RADIUS_MODES: tuple[RadiusMode, ...] = ("projected_1d", "joint")
-RISK_SCALE_SOURCES: tuple[RiskScaleSource, ...] = ("quantile_spread", "sigma_h", "sigma_panel")
+RISK_SCALE_SOURCES: tuple[RiskScaleSource, ...] = (
+    "quantile_spread",
+    "sigma_h",
+    "sigma_panel",
+    "downside_es",
+    "asymmetric_downside_blend",
+)
+SCALE_FILTER_MODES: tuple[ScaleFilterMode, ...] = ("ewma", "event_gated_ewma")
 LORA_FIT_SPLITS: tuple[LoraFitSplit, ...] = ("val1", "val2")
 _LEGACY_IGNORED_KEYS: frozenset[str] = frozenset({"stage1_gamma", "unified_cal_scale", "tail_mode"})
 _VALID_SOLVER_BACKENDS: frozenset[str] = frozenset({"auto", "native", "cvxpy"})
@@ -100,7 +114,15 @@ class Stage2Config:
     funnel_beta: float = 0.85
     mean_mode: MeanMode = "risk_only"
     risk_scale_source: RiskScaleSource = "quantile_spread"
+    downside_es_eta: float = 0.5
+    downside_es_alpha: float = 0.05
+    scale_filter_mode: ScaleFilterMode = "ewma"
     scale_ewma_lambda: float = 0.0
+    jump_gate_lambda_max: float = 0.90
+    jump_gate_lambda_min: float = 0.15
+    jump_gate_kappa: float = 3.0
+    jump_gate_delta0: float = 0.15
+    jump_gate_news_boost: float = 0.50
     mu_shrink_c: float = 0.25
     n_factors: int = 10
     psi_floor: float = 1e-4
@@ -188,12 +210,73 @@ class Stage2Config:
                 f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {self.risk_scale_source!r}"
             )
         if (
+            isinstance(self.downside_es_eta, bool)
+            or not math.isfinite(self.downside_es_eta)
+            or not (0.0 <= self.downside_es_eta <= 1.0)
+        ):
+            raise ValueError(
+                f"downside_es_eta must be finite and lie in [0, 1], got {self.downside_es_eta!r}"
+            )
+        if (
+            isinstance(self.downside_es_alpha, bool)
+            or not math.isfinite(self.downside_es_alpha)
+            or not (0.0 < self.downside_es_alpha < 0.5)
+        ):
+            raise ValueError(
+                f"downside_es_alpha must be finite and lie in (0, 0.5), got {self.downside_es_alpha!r}"
+            )
+        if self.scale_filter_mode not in SCALE_FILTER_MODES:
+            raise ValueError(
+                f"scale_filter_mode must be one of {SCALE_FILTER_MODES}, got {self.scale_filter_mode!r}"
+            )
+        if (
             isinstance(self.scale_ewma_lambda, bool)
             or not math.isfinite(self.scale_ewma_lambda)
             or not (0.0 <= self.scale_ewma_lambda < 1.0)
         ):
             raise ValueError(
                 f"scale_ewma_lambda must be finite and lie in [0, 1), got {self.scale_ewma_lambda!r}"
+            )
+        if (
+            isinstance(self.jump_gate_lambda_max, bool)
+            or not math.isfinite(self.jump_gate_lambda_max)
+            or not (0.0 <= self.jump_gate_lambda_max < 1.0)
+        ):
+            raise ValueError(
+                f"jump_gate_lambda_max must be finite and lie in [0, 1), got {self.jump_gate_lambda_max!r}"
+            )
+        if (
+            isinstance(self.jump_gate_lambda_min, bool)
+            or not math.isfinite(self.jump_gate_lambda_min)
+            or not (0.0 <= self.jump_gate_lambda_min < 1.0)
+        ):
+            raise ValueError(
+                f"jump_gate_lambda_min must be finite and lie in [0, 1), got {self.jump_gate_lambda_min!r}"
+            )
+        if self.jump_gate_lambda_min > self.jump_gate_lambda_max:
+            raise ValueError(
+                f"Require jump_gate_lambda_min <= jump_gate_lambda_max, "
+                f"got ({self.jump_gate_lambda_min}, {self.jump_gate_lambda_max})"
+            )
+        if (
+            isinstance(self.jump_gate_kappa, bool)
+            or not math.isfinite(self.jump_gate_kappa)
+            or self.jump_gate_kappa < 0.0
+        ):
+            raise ValueError(f"jump_gate_kappa must be finite and >= 0, got {self.jump_gate_kappa!r}")
+        if (
+            isinstance(self.jump_gate_delta0, bool)
+            or not math.isfinite(self.jump_gate_delta0)
+            or self.jump_gate_delta0 < 0.0
+        ):
+            raise ValueError(f"jump_gate_delta0 must be finite and >= 0, got {self.jump_gate_delta0!r}")
+        if (
+            isinstance(self.jump_gate_news_boost, bool)
+            or not math.isfinite(self.jump_gate_news_boost)
+            or self.jump_gate_news_boost < 0.0
+        ):
+            raise ValueError(
+                f"jump_gate_news_boost must be finite and >= 0, got {self.jump_gate_news_boost!r}"
             )
         if not math.isfinite(self.mu_shrink_c) or self.mu_shrink_c < 0.0:
             raise ValueError(f"mu_shrink_c must be finite and >= 0, got {self.mu_shrink_c}")
@@ -339,6 +422,7 @@ class Stage2Config:
             "mean_mode",
             "radius_mode",
             "risk_scale_source",
+            "scale_filter_mode",
             "solver_backend",
             "lora_fit_split",
         }
@@ -374,6 +458,12 @@ class Stage2Config:
                             f"risk_scale_source must be one of {RISK_SCALE_SOURCES}, got {val!r}"
                         )
                     kwargs[key] = cast(RiskScaleSource, val)
+                elif key == "scale_filter_mode":
+                    if val not in SCALE_FILTER_MODES:
+                        raise ValueError(
+                            f"scale_filter_mode must be one of {SCALE_FILTER_MODES}, got {val!r}"
+                        )
+                    kwargs[key] = cast(ScaleFilterMode, val)
                 elif key == "lora_fit_split":
                     if val not in LORA_FIT_SPLITS:
                         raise ValueError(
@@ -498,6 +588,7 @@ __all__ = [
     "PORTFOLIO_LEVELS",
     "RADIUS_MODES",
     "RISK_SCALE_SOURCES",
+    "SCALE_FILTER_MODES",
     "STAGE2_DEFAULT_QUANTILES",
     "CalibrationLevel",
     "ClassicalBaselineName",
@@ -507,6 +598,7 @@ __all__ = [
     "PortfolioStepOutput",
     "RadiusMode",
     "RiskScaleSource",
+    "ScaleFilterMode",
     "Stage2BacktestSummary",
     "Stage2Config",
 ]

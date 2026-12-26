@@ -32,7 +32,7 @@ from src.stage2.backtest import (
     load_rf_daily_csv,
     resolve_delisting_haircut_map,
 )
-from src.stage2.contracts import LORA_FIT_SPLITS
+from src.stage2.contracts import LORA_FIT_SPLITS, SCALE_FILTER_MODES
 from src.utils.run_summary import classify_exception_status, write_run_summary
 
 log = logging.getLogger("run_stage2_socp")
@@ -80,13 +80,64 @@ def build_parser() -> argparse.ArgumentParser:
         "--risk-scale-source",
         choices=RISK_SCALE_SOURCES,
         default=None,
-        help="Override conditional risk scale source ('quantile_spread', 'sigma_h', or 'sigma_panel').",
+        help=(
+            "Override conditional risk scale source "
+            "('quantile_spread', 'sigma_h', 'sigma_panel', 'downside_es', or 'asymmetric_downside_blend')."
+        ),
+    )
+    parser.add_argument(
+        "--downside-es-eta",
+        type=float,
+        default=None,
+        help="Blend weight eta in [0, 1] for asymmetric_downside_blend (eta * sigma_down + (1 - eta) * sigma_sym).",
+    )
+    parser.add_argument(
+        "--downside-es-alpha",
+        type=float,
+        default=None,
+        help="Left-tail ES alpha in (0, 0.5) for downside_es / asymmetric_downside_blend (default: 0.05).",
+    )
+    parser.add_argument(
+        "--scale-filter-mode",
+        choices=SCALE_FILTER_MODES,
+        default=None,
+        help="Temporal filter mode for Stage 2 conditional risk scale ('ewma' or 'event_gated_ewma').",
     )
     parser.add_argument(
         "--scale-ewma-lambda",
         type=float,
         default=None,
         help="Override causal EWMA smoothing factor lambda in [0, 1) for Stage 2 conditional risk scale.",
+    )
+    parser.add_argument(
+        "--jump-gate-lambda-max",
+        type=float,
+        default=None,
+        help="Quiet-regime decay lambda_max in [0, 1) for event_gated_ewma (default: 0.90).",
+    )
+    parser.add_argument(
+        "--jump-gate-lambda-min",
+        type=float,
+        default=None,
+        help="Shock-regime decay floor lambda_min in [0, 1) for event_gated_ewma (default: 0.15).",
+    )
+    parser.add_argument(
+        "--jump-gate-kappa",
+        type=float,
+        default=None,
+        help="Jump-gate sensitivity kappa >= 0 for event_gated_ewma (default: 3.0).",
+    )
+    parser.add_argument(
+        "--jump-gate-delta0",
+        type=float,
+        default=None,
+        help="Relative jump deadband delta0 >= 0 for event_gated_ewma (default: 0.15).",
+    )
+    parser.add_argument(
+        "--jump-gate-news-boost",
+        type=float,
+        default=None,
+        help="Additive news jump boost >= 0 when msg_count > 0 and sigma rises (default: 0.50).",
     )
     parser.add_argument(
         "--mu-shrink-c",
@@ -266,8 +317,24 @@ def _load_stage2_config(args: argparse.Namespace) -> Stage2Config:
         cfg_dict["mean_mode"] = str(args.mean_mode)
     if args.risk_scale_source is not None:
         cfg_dict["risk_scale_source"] = str(args.risk_scale_source)
+    if getattr(args, "downside_es_eta", None) is not None:
+        cfg_dict["downside_es_eta"] = float(args.downside_es_eta)
+    if getattr(args, "downside_es_alpha", None) is not None:
+        cfg_dict["downside_es_alpha"] = float(args.downside_es_alpha)
+    if getattr(args, "scale_filter_mode", None) is not None:
+        cfg_dict["scale_filter_mode"] = str(args.scale_filter_mode)
     if getattr(args, "scale_ewma_lambda", None) is not None:
         cfg_dict["scale_ewma_lambda"] = float(args.scale_ewma_lambda)
+    if getattr(args, "jump_gate_lambda_max", None) is not None:
+        cfg_dict["jump_gate_lambda_max"] = float(args.jump_gate_lambda_max)
+    if getattr(args, "jump_gate_lambda_min", None) is not None:
+        cfg_dict["jump_gate_lambda_min"] = float(args.jump_gate_lambda_min)
+    if getattr(args, "jump_gate_kappa", None) is not None:
+        cfg_dict["jump_gate_kappa"] = float(args.jump_gate_kappa)
+    if getattr(args, "jump_gate_delta0", None) is not None:
+        cfg_dict["jump_gate_delta0"] = float(args.jump_gate_delta0)
+    if getattr(args, "jump_gate_news_boost", None) is not None:
+        cfg_dict["jump_gate_news_boost"] = float(args.jump_gate_news_boost)
     if args.mu_shrink_c is not None:
         cfg_dict["mu_shrink_c"] = float(args.mu_shrink_c)
     if args.n_factors is not None:
@@ -501,6 +568,35 @@ def _extract_bundle_dates(bundle: Mapping[str, Any], expected_len: int) -> list[
     return None
 
 
+def _extract_bundle_msg_count(bundle: Mapping[str, Any], expected_shape: tuple[int, int]) -> np.ndarray | None:
+    """Extract optional per-ticker ``msg_count`` or ``day_has_news`` ``[T, N]`` from a Stage 1 bundle."""
+    for key in ("msg_count", "day_has_news"):
+        raw = bundle.get(key)
+        if raw is None:
+            continue
+        arr = _to_numpy(raw, dtype=np.float64)
+        if arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = arr[:, :, 0]
+        if arr.shape == expected_shape:
+            return np.ascontiguousarray(arr, dtype=np.float64)
+    return None
+
+
+def _extract_bundle_target_valid_mask(
+    bundle: Mapping[str, Any],
+    targets: np.ndarray,
+    valid_mask: np.ndarray,
+) -> np.ndarray | None:
+    """Extract optional ``target_valid_mask`` (3D ``[T, N, H]`` or 2D ``[T, N]``) from a Stage 1 bundle."""
+    raw = bundle.get("target_valid_mask")
+    if raw is None:
+        return None
+    tvm = _to_numpy(raw, dtype=bool)
+    if tvm.shape == targets.shape or tvm.shape == valid_mask.shape:
+        return np.ascontiguousarray(tvm, dtype=bool)
+    return None
+
+
 def _load_optional_split_bundle(
     path: Path | None,
     *,
@@ -535,6 +631,7 @@ def _load_optional_split_bundle(
     )
     msg_raw = bundle.get("msg_vol")
     msg_vol = _to_numpy(msg_raw, dtype=np.float64) if msg_raw is not None else None
+    msg_count = _extract_bundle_msg_count(bundle, (t_len, n_assets))
     h_raw = bundle.get("h_repr")
     h_repr = _to_numpy(h_raw, dtype=np.float64) if h_raw is not None else None
     return {
@@ -545,8 +642,10 @@ def _load_optional_split_bundle(
         ),
         "targets": y_arr,
         "valid_mask": vm,
+        "target_valid_mask": _extract_bundle_target_valid_mask(bundle, y_arr, vm),
         "sigma_panel": sig_panel,
         "msg_vol": msg_vol,
+        "msg_count": msg_count,
         "h_repr": h_repr,
         "date_idx": _extract_bundle_date_idx(bundle, t_len),
     }
@@ -672,6 +771,19 @@ def _load_fold_inputs(
         emb_path, quantiles=quantiles, cfg=cfg, n_assets=n_assets, excl_idx=excl_idx
     )
 
+    v2_msg_count = _extract_bundle_msg_count(val2_bundle, (int(v2_q.shape[0]), n_assets))
+    te_msg_count = _extract_bundle_msg_count(test_bundle, (int(te_q.shape[0]), n_assets))
+    if v2_msg_count is None or te_msg_count is None:
+        v2_msg_count = None
+        te_msg_count = None
+
+    te_target_vm = _extract_bundle_target_valid_mask(test_bundle, te_targets, te_vm)
+    if te_target_vm is not None:
+        te_tvm_1d = te_target_vm[:, :, 0] if te_target_vm.ndim == 3 else te_target_vm
+        te_fin_1d = np.ascontiguousarray(te_tvm_1d & np.isfinite(te_targets[:, :, 0]), dtype=bool)
+    else:
+        te_fin_1d = np.ascontiguousarray(te_vm & np.isfinite(te_targets[:, :, 0]), dtype=bool)
+
     val2_out = Stage1Output(
         q_hat=torch.from_numpy(v2_q),
         sigma_h=torch.from_numpy(v2_sig_h),
@@ -687,11 +799,15 @@ def _load_fold_inputs(
         "test_out": test_out,
         "val2_targets": v2_targets,
         "test_targets": te_targets,
+        "test_target_valid_mask": te_target_vm,
+        "te_fin_1d": te_fin_1d,
         "quantiles": quantiles,
         "val2_sigma_panel": v2_sig_panel,
         "test_sigma_panel": te_sig_panel,
         "val2_msg_vol": v2_msg,
         "test_msg_vol": te_msg,
+        "val2_msg_count": v2_msg_count,
+        "test_msg_count": te_msg_count,
         "val2_h_repr": v2_h_repr,
         "test_h_repr": te_h_repr,
         "val2_date_idx": _extract_bundle_date_idx(val2_bundle, int(v2_q.shape[0])),
@@ -1195,6 +1311,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     test_sigma_panel=fold_inputs["test_sigma_panel"],
                     val2_msg_vol=fold_inputs["val2_msg_vol"],
                     test_msg_vol=fold_inputs["test_msg_vol"],
+                    val2_msg_count=fold_inputs.get("val2_msg_count"),
+                    test_msg_count=fold_inputs.get("test_msg_count"),
+                    test_target_valid_mask=fold_inputs.get("test_target_valid_mask"),
                     val2_h_repr=fold_inputs["val2_h_repr"],
                     test_h_repr=fold_inputs["test_h_repr"],
                     val1_out=v1_b["out"] if v1_b is not None else None,
@@ -1202,6 +1321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     val1_valid_mask=v1_b["valid_mask"] if v1_b is not None else None,
                     val1_sigma_panel=v1_b["sigma_panel"] if v1_b is not None else None,
                     val1_msg_vol=v1_b["msg_vol"] if v1_b is not None else None,
+                    val1_msg_count=v1_b["msg_count"] if v1_b is not None else None,
                     val1_h_repr=v1_b["h_repr"] if v1_b is not None else None,
                     val1_date_idx=v1_b["date_idx"] if v1_b is not None else None,
                     embargo_out=em_b["out"] if em_b is not None else None,
@@ -1209,6 +1329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     embargo_valid_mask=em_b["valid_mask"] if em_b is not None else None,
                     embargo_sigma_panel=em_b["sigma_panel"] if em_b is not None else None,
                     embargo_msg_vol=em_b["msg_vol"] if em_b is not None else None,
+                    embargo_msg_count=em_b["msg_count"] if em_b is not None else None,
                     embargo_h_repr=em_b["h_repr"] if em_b is not None else None,
                     embargo_date_idx=em_b["date_idx"] if em_b is not None else None,
                     val2_date_idx=fold_inputs.get("val2_date_idx"),
