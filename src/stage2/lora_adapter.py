@@ -200,6 +200,7 @@ def fit_val2_detached_lora(
     eps_tc: float = 1e-4,
     lambda_tc: float = 5e-4,
     lambda_div: float = 1e-2,
+    lambda_real: float = 0.0,
     w_max: float = 1.0,
     seed: int = 42,
 ) -> tuple[DetachedRadiusLoRAAdapter, LoRAFitSummary]:
@@ -232,6 +233,9 @@ def fit_val2_detached_lora(
         raise ValueError(f"lr must be > 0, got {lr}")
     if not (math.isfinite(w_max) and 0.0 < float(w_max) <= 1.0):
         raise ValueError(f"w_max must lie in (0, 1], got {w_max}")
+    if isinstance(lambda_real, bool) or not math.isfinite(float(lambda_real)) or not (0.0 <= float(lambda_real) <= 1.0):
+        raise ValueError(f"lambda_real must be finite and lie in [0, 1], got {lambda_real!r}")
+    lam_real = float(lambda_real)
 
     if valid_mask_lora is None:
         mask_all = torch.ones((t_lora, n_assets), dtype=torch.bool)
@@ -334,14 +338,19 @@ def fit_val2_detached_lora(
                 w_max=float(w_max),
             )  # [N]
 
-            # Pure decision-focused outer loss [Yeh_2025_E2E_Conformal_Calibration.pdf | p. 7 | Sec. 3.3]:
-            # depends on DeltaW exclusively through w_m (and w_prev_t), never directly on live f_t/d_t.
+            # Fisher-consistent decision-focused outer loss matching the inner SOCP scale and L2 term:
+            # E[grad_{DeltaW} L_out | DeltaW = 0] = 0 for all lambda_real in [0, 1].
             diff_w = w_m - w_prev_t
             p_turn = torch.sum(torch.sqrt(diff_w * diff_w + eps_tc * eps_tc) - eps_tc)
+            div_reg = 0.5 * float(lambda_div) * torch.sum(w_m * w_m)
             ft_base_w = torch.matmul(f_base_det.transpose(0, 1), w_m)  # [K]
             quad_base = torch.sum(ft_base_w * ft_base_w) + torch.sum(d_base_det * (w_m * w_m))
-            risk_reg = 0.5 * r_t * torch.sqrt(quad_base + eps_w)
-            step_loss = -torch.dot(w_m, y_t) + float(lambda_tc) * p_turn + risk_reg
+            sigma_base = torch.sqrt(quad_base + eps_w)
+            y_tilde = y_t - mu_t
+            r_real_m = 0.5 * ((torch.dot(w_m, y_tilde) ** 2) / sigma_base + sigma_base)
+            risk_term = r_t * ((1.0 - lam_real) * sigma_base + lam_real * r_real_m)
+            mu_target = y_t if adapt_mu else torch.zeros_like(y_t)
+            step_loss = -torch.dot(w_m, mu_target) + float(lambda_tc) * p_turn + div_reg + risk_term
             losses.append(step_loss)
             w_prev_t = w_m
 

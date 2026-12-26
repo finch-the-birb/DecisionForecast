@@ -9,6 +9,7 @@ Grounded in:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,6 +37,21 @@ class ConformalSetStep:
     joint_box_upper: np.ndarray | None
     exo_shock_z: float
     n_cal_samples: int
+    alpha_saturated: bool = False
+    n_alpha_saturations: int = 0
+
+
+def summarize_alpha_telemetry(steps: Sequence[ConformalSetStep]) -> dict[str, int | float]:
+    """Summarize alpha saturation count and min/max ``alpha_t`` across calibration steps."""
+    if not steps:
+        return {"n_alpha_saturations": 0, "min_alpha_t": 0.0, "max_alpha_t": 0.0}
+    alphas = [float(s.alpha_t) for s in steps]
+    n_sat = sum(1 for s in steps if bool(s.alpha_saturated))
+    return {
+        "n_alpha_saturations": int(n_sat),
+        "min_alpha_t": float(min(alphas)),
+        "max_alpha_t": float(max(alphas)),
+    }
 
 
 def finite_sample_conformal_quantile(scores: np.ndarray, alpha_tail: float) -> float:
@@ -215,6 +231,7 @@ def run_causal_calibration_ladder(
     eval_start_idx: int,
     horizon_lag: int | None = None,
     msg_vol: np.ndarray | None = None,
+    date_idx: np.ndarray | None = None,
 ) -> tuple[list[ConformalSetStep], list[WoodburyFactorCovariance]]:
     """Run causal ``Cal-0..Cal-5`` uncertainty set & Woodbury covariance estimation from ``eval_start_idx``."""
     if cal_level not in CALIBRATION_LEVELS:
@@ -240,11 +257,19 @@ def run_causal_calibration_ladder(
     if h_lag < 1:
         raise ValueError(f"horizon_lag must be >= 1, got {h_lag}")
 
+    date_arr: np.ndarray | None = None
+    if date_idx is not None:
+        date_arr = np.asarray(date_idx, dtype=np.int64)
+        if date_arr.ndim != 1 or date_arr.shape[0] != t_len:
+            raise ValueError(f"Expected 1D date_idx of shape ({t_len},), got {date_arr.shape}")
+        if t_len > 1 and np.any(np.diff(date_arr) < 0):
+            raise ValueError("date_idx must be non-decreasing")
+
     sb_all = np.where(np.isfinite(sig_arr), np.maximum(sig_arr, cfg.sigma_floor), cfg.sigma_floor)
     mu_clean = np.where(np.isfinite(mu_arr), mu_arr, 0.0)
     vol_series, news_series = _prepare_exo_series(sb_all, vm_arr, msg_vol)
 
-    # Strictly causal buffers populated ONLY when lag = t - h_lag arrives (never reading future y_fun).
+    # Strictly causal buffers populated ONLY when outcomes mature (never reading future y_fun).
     std_resid = np.zeros((t_len, n_assets), dtype=np.float64)
     valid_obs = np.zeros((t_len, n_assets), dtype=bool)
     realized_scores = np.full(t_len, np.nan, dtype=np.float64)
@@ -255,15 +280,26 @@ def run_causal_calibration_ladder(
     past_covs: list[WoodburyFactorCovariance] = []
 
     alpha_curr = float(np.clip(cfg.alpha, cfg.alpha_min, cfg.alpha_max))
+    n_alpha_saturations = 0
+    next_reveal = 0
     min_req = max(2, int(cfg.min_cov_samples))
 
     out_steps: list[ConformalSetStep] = []
     out_covs: list[WoodburyFactorCovariance] = []
 
     for t in range(t_len):
-        # 1. Reveal newly realized outcome at lag = t - h_lag (strictly causal: lag + h_lag == t).
-        lag = t - h_lag
-        if lag >= 0:
+        # 1. Reveal newly matured outcomes strictly satisfying maturity condition.
+        if date_arr is None:
+            lag = t - h_lag
+            reveal_indices = [lag] if lag >= 0 else []
+        else:
+            reveal_indices = []
+            t_date = int(date_arr[t])
+            while next_reveal < t and int(date_arr[next_reveal]) + h_lag <= t_date:
+                reveal_indices.append(next_reveal)
+                next_reveal += 1
+
+        for lag in reveal_indices:
             obs_lag = vm_arr[lag] & np.isfinite(y_arr[lag]) & np.isfinite(mu_arr[lag])
             valid_obs[lag] = obs_lag
             resid_lag = np.where(obs_lag, y_arr[lag] - mu_clean[lag], 0.0)
@@ -282,10 +318,10 @@ def run_causal_calibration_ladder(
                         np.clip(alpha_curr + cfg.aci_gamma * (cfg.alpha - err_lag), cfg.alpha_min, cfg.alpha_max)
                     )
 
-        # 2. Fit step-t causal Woodbury covariance strictly on cal_idx (all i + h_lag <= t).
+        # 2. Fit step-t causal Woodbury covariance strictly on cal_idx.
         active_t = vm_arr[t] & np.isfinite(mu_arr[t])
         n_active = max(int(np.sum(active_t)), 1)
-        cal_idx = causal_calibration_indices(t, h_lag, cfg.cal_window, min_idx=0)
+        cal_idx = causal_calibration_indices(t, h_lag, cfg.cal_window, min_idx=0, date_idx=date_arr)
 
         u_win = std_resid[cal_idx]
         v_win = valid_obs[cal_idx]
@@ -375,6 +411,12 @@ def run_causal_calibration_ladder(
             applied_radius[t] = r_t
 
         if t >= start_int:
+            alpha_sat_t = bool(
+                cal_level in ("Cal-3", "Cal-4", "Cal-5")
+                and (alpha_step <= float(cfg.alpha_min) + 1e-12 or alpha_step >= float(cfg.alpha_max) - 1e-12)
+            )
+            if alpha_sat_t:
+                n_alpha_saturations += 1
             out_steps.append(
                 ConformalSetStep(
                     cal_level=cal_level,
@@ -387,6 +429,8 @@ def run_causal_calibration_ladder(
                     joint_box_upper=j_box_u,
                     exo_shock_z=exo_z,
                     n_cal_samples=n_cal,
+                    alpha_saturated=alpha_sat_t,
+                    n_alpha_saturations=n_alpha_saturations,
                 )
             )
             out_covs.append(cov_t)
