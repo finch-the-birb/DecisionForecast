@@ -19,6 +19,7 @@ from src.stage1.registry import register_embedding_provider
 EmbeddingDType = Literal["float32", "float16"]
 PoolingMode = Literal["mean", "cls"]
 _EMPTY_TOKENS = frozenset({"", "nan", "none", "null", "nat"})
+FINBERT_PINNED_REVISION: str = "4556d13015211d73dccd3fdd39d39f32513d4572"
 
 
 def encoder_slug(model_name: str) -> str:
@@ -75,10 +76,11 @@ class FinBERTEmbeddingProvider:
     model_name: str = "ProsusAI/finbert"
     raw_dim: int = 768
 
-    def __init__(self, model_name: str = "ProsusAI/finbert", raw_dim: int = 768, *, layer_index: int = 11, batch_size: int = 32, max_length: int = 256, dtype: EmbeddingDType = "float32", device: str | torch.device | None = None, provider_name: str = "finbert", encode_fn: Callable[[Sequence[str]], np.ndarray] | None = None) -> None:
+    def __init__(self, model_name: str = "ProsusAI/finbert", raw_dim: int = 768, *, layer_index: int = 11, batch_size: int = 32, max_length: int = 256, dtype: EmbeddingDType = "float32", device: str | torch.device | None = None, provider_name: str = "finbert", revision: str | None = None, encode_fn: Callable[[Sequence[str]], np.ndarray] | None = None) -> None:
         if int(raw_dim) < 1 or int(layer_index) < 0 or int(batch_size) < 1 or int(max_length) < 1 or not str(provider_name).strip():
             raise ValueError("Invalid FinBERTEmbeddingProvider configuration.")
         self.provider_name, self.model_name, self.raw_dim = str(provider_name).strip(), str(model_name), int(raw_dim)
+        self.revision: str | None = FINBERT_PINNED_REVISION if (revision is None and self.model_name == "ProsusAI/finbert") else revision
         self.layer_index, self.batch_size, self.max_length, self.dtype = int(layer_index), int(batch_size), int(max_length), dtype
         self._out_dtype, self._device, self._encode_fn = _np_dtype(dtype), _torch_device(device), encode_fn
         self._tokenizer: Any = None
@@ -96,8 +98,9 @@ class FinBERTEmbeddingProvider:
         else:
             if self._tokenizer is None or self._model is None:
                 from transformers import AutoModel, AutoTokenizer  # type: ignore[import-untyped]
-                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-                self._model = AutoModel.from_pretrained(self.model_name, output_hidden_states=True).to(self._device).eval()
+                hf_kw: dict[str, Any] = {"revision": self.revision} if self.revision is not None else {}
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, **hf_kw)
+                self._model = AutoModel.from_pretrained(self.model_name, output_hidden_states=True, **hf_kw).to(self._device).eval()
             chunks: list[np.ndarray] = []
             with torch.no_grad():
                 for s in range(0, len(active), self.batch_size):
@@ -257,4 +260,4 @@ class PrecomputedEmbeddingProvider:
             elif k.strip() and self.strict:
                 raise KeyError(f"Missing precomputed embedding for key: {k!r}")
         return out
-__all__ = ["EmbeddingDType", "FinBERTEmbeddingProvider", "HFTransformerEmbeddingProvider", "PoolingMode", "PrecomputedEmbeddingProvider", "article_cache_key", "build_embedding_cache_metadata", "encoder_slug", "resolve_article_text"]
+__all__ = ["FINBERT_PINNED_REVISION", "EmbeddingDType", "FinBERTEmbeddingProvider", "HFTransformerEmbeddingProvider", "PoolingMode", "PrecomputedEmbeddingProvider", "article_cache_key", "build_embedding_cache_metadata", "encoder_slug", "resolve_article_text"]

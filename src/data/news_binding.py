@@ -131,23 +131,61 @@ def deduplicate_session_texts(
     return kept, len(texts), len(kept)
 
 
+def _has_naive_timestamp(ts_input: Any) -> bool:
+    if isinstance(ts_input, pd.DatetimeIndex):
+        return ts_input.tz is None and bool((~ts_input.isna()).any())
+    if isinstance(ts_input, pd.Series) and pd.api.types.is_datetime64_any_dtype(ts_input.dtype):
+        return getattr(ts_input.dt, "tz", None) is None and bool(ts_input.notna().any())
+    if isinstance(ts_input, np.ndarray) and np.issubdtype(ts_input.dtype, np.datetime64):
+        return bool((~pd.isna(ts_input)).any())
+    for item in ts_input:
+        if item is None or (isinstance(item, float) and np.isnan(item)):
+            continue
+        try:
+            if pd.isna(item):
+                continue
+        except (TypeError, ValueError):
+            pass
+        if isinstance(item, pd.Timestamp) or hasattr(item, "tzinfo"):
+            if getattr(item, "tzinfo", None) is None:
+                return True
+            continue
+        if isinstance(item, np.datetime64):
+            return True
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                continue
+            try:
+                t = pd.Timestamp(s)
+            except (ValueError, TypeError):
+                continue
+            if not pd.isna(t) and t.tzinfo is None:
+                return True
+    return False
+
+
 def bind_news_to_sessions(
     article_timestamps: Sequence[Any] | np.ndarray | pd.Series, trading_dates: pd.DatetimeIndex | pd.Series | np.ndarray, *,
-    market_tz: str = "America/New_York", close_hour: int = 16, close_minute: int = 0,
+    market_tz: str = "America/New_York", close_hour: int = 16, close_minute: int = 0, assume_utc_for_naive: bool = False,
 ) -> np.ndarray:
-    return bind_news_to_sessions_with_timing(article_timestamps, trading_dates, market_tz=market_tz, close_hour=close_hour, close_minute=close_minute)[0]
+    return bind_news_to_sessions_with_timing(
+        article_timestamps, trading_dates, market_tz=market_tz, close_hour=close_hour, close_minute=close_minute, assume_utc_for_naive=assume_utc_for_naive
+    )[0]
 
 
 def bind_news_to_sessions_with_timing(
     article_timestamps: Sequence[Any] | np.ndarray | pd.Series, trading_dates: pd.DatetimeIndex | pd.Series | np.ndarray, *,
     market_tz: str = "America/New_York", open_hour: int = 9, open_minute: int = 30,
-    close_hour: int = 16, close_minute: int = 0, max_age_hours: float = 168.0,
+    close_hour: int = 16, close_minute: int = 0, max_age_hours: float = 168.0, assume_utc_for_naive: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not np.isfinite(max_age_hours) or float(max_age_hours) < 0.0:
         raise ValueError(f"max_age_hours must be finite and >= 0.0, got {max_age_hours!r}")
     n_art = len(article_timestamps)
     if n_art == 0:
         return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    if not assume_utc_for_naive and _has_naive_timestamp(article_timestamps):
+        raise ValueError("Timezone-naive article timestamps encountered; pass tz-aware timestamps or set assume_utc_for_naive=True.")
     raw = pd.DatetimeIndex(pd.to_datetime(trading_dates, utc=False))
     sess = (raw.tz_convert(market_tz) if raw.tz is not None else raw).tz_localize(None).normalize()
     if len(sess) > 0 and (not sess.is_monotonic_increasing or not sess.is_unique):
@@ -190,7 +228,7 @@ def fold_text_cache_path(cache_root: Path, ticker: str, fold_id: int, *, prefix:
 def pack_daily_news_bags(
     article_embeddings: np.ndarray, bound_session_idx: np.ndarray, n_sessions: int, max_articles_per_day: int, *,
     article_age_hours: np.ndarray | None = None, article_is_offhours: np.ndarray | None = None,
-    stratified_recency: bool = False, carryover_threshold_hours: float = 24.0, return_metadata: Literal[False] = False,
+    stratified_recency: bool = True, carryover_threshold_hours: float = 24.0, return_metadata: Literal[False] = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
 
@@ -198,14 +236,14 @@ def pack_daily_news_bags(
 def pack_daily_news_bags(
     article_embeddings: np.ndarray, bound_session_idx: np.ndarray, n_sessions: int, max_articles_per_day: int, *,
     article_age_hours: np.ndarray | None = None, article_is_offhours: np.ndarray | None = None,
-    stratified_recency: bool = False, carryover_threshold_hours: float = 24.0, return_metadata: Literal[True],
+    stratified_recency: bool = True, carryover_threshold_hours: float = 24.0, return_metadata: Literal[True],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]: ...
 
 
 def pack_daily_news_bags(
     article_embeddings: np.ndarray, bound_session_idx: np.ndarray, n_sessions: int, max_articles_per_day: int, *,
     article_age_hours: np.ndarray | None = None, article_is_offhours: np.ndarray | None = None,
-    stratified_recency: bool = False, carryover_threshold_hours: float = 24.0, return_metadata: bool = False,
+    stratified_recency: bool = True, carryover_threshold_hours: float = 24.0, return_metadata: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if n_sessions < 0 or max_articles_per_day < 1 or not np.isfinite(carryover_threshold_hours) or float(carryover_threshold_hours) <= 0.0:
         raise ValueError("Invalid packing dimensions or carryover_threshold_hours")

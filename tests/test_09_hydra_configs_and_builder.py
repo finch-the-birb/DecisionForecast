@@ -38,7 +38,7 @@ def test_hydra_all_180_combinations_and_w26_canonical_defaults() -> None:
     assert default_cfg.data.name == "c300"
     assert default_cfg.data.lookback_T == 60
     assert default_cfg.data.patch_len == 12
-    assert default_cfg.data.patch_stride == 6
+    assert default_cfg.data.patch_stride == 12
     assert default_cfg.train.batch_size == 16
     assert float(default_cfg.train.calibration.gamma) == 0.0
     assert default_cfg.train.calibration.score_scale_mode == "sigma"
@@ -65,7 +65,7 @@ def test_hydra_all_180_combinations_and_w26_canonical_defaults() -> None:
                             composed_count += 1
                             assert cfg.data.lookback_T == 60
                             assert cfg.data.patch_len == 12
-                            assert cfg.data.patch_stride == 6
+                            assert cfg.data.patch_stride == 12
                             assert cfg.train.batch_size == 16
                             assert float(cfg.train.calibration.gamma) == 0.0
                             assert cfg.train.calibration.score_scale_mode == "sigma"

@@ -5,7 +5,7 @@ universe_manifest: ${data.root}/cache/paper_clean_universe.json
 dev_tickers: [AAPL, MSFT, NVDA, JPM, XOM]
 lookback_T: 60
 patch_len: 12
-patch_stride: 6
+patch_stride: 12
 horizon: 10
 d_endo: 3
 d_exo: 19

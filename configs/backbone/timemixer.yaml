@@ -10,7 +10,7 @@ decomp_method: moving_avg
 moving_avg: 15
 top_k: 5
 channel_independence: true
-fmm_pool_mode: mean_last
+fmm_pool_mode: sum
 pool_mode: mean_last
 exo_subset: vol_macro
 use_instance_norm: false

@@ -103,12 +103,25 @@ def _resolve_clean_exclude_non_equity(cfg: DictConfig, cli_value: bool | None = 
 
 def resolve_ticker_universe(
     cfg: DictConfig, *, root: Path, ticker_set: str, folds: Sequence[int], start_date: str = "2015-01-01",
-    end_date: str = "2023-12-31", horizon: int = 10, embargo_bars: int = 14, lookback: int = 120,
+    end_date: str = "2023-12-31", horizon: int = 10, embargo_bars: int = 14, lookback: int = 60,
     spy_path: Path | None = None, scan_clean_universe: bool = False, clean_universe_size: int | None = None,
     min_valid_ratio: float | None = None, clean_universe_manifest: Path | None = None,
     exclude_non_equity: bool | None = None, overwrite: bool = False,
+    custom_tickers: Sequence[str] | None = None, manifest_json: Path | None = None,
+    no_survivor_filter: bool = False,
 ) -> tuple[list[str], Path | None]:
-    """Resolve ticker list for ``dev``, ``paper``, ``paper_clean``, or ``paper_clean_300``."""
+    """Resolve ticker list for ``dev``, ``paper``, ``paper_clean``, ``paper_clean_300``, or custom/OOD manifests."""
+    if custom_tickers:
+        deduped = list(dict.fromkeys(str(t).strip().upper() for t in custom_tickers if str(t).strip()))
+        if not deduped:
+            raise ValueError("--custom-tickers provided but empty after normalization")
+        return deduped, None
+    if manifest_json is not None:
+        loaded_m = load_clean_universe_manifest(manifest_json)
+        deduped_m = list(dict.fromkeys(str(t).strip().upper() for t in loaded_m.get("tickers", []) if str(t).strip()))
+        if not deduped_m:
+            raise ValueError(f"Manifest JSON at {manifest_json} contains 0 tickers")
+        return deduped_m, Path(manifest_json)
     cfg_sz = int(cfg.get("clean_universe_size", 100))
     target_size = int(clean_universe_size) if clean_universe_size is not None else (300 if (ticker_set == "paper_clean_300" and cfg_sz == 100) else cfg_sz)
     valid_ratio = float(min_valid_ratio if min_valid_ratio is not None else cfg.get("clean_min_valid_ratio", 0.98))
@@ -120,7 +133,8 @@ def resolve_ticker_universe(
         manifest = select_clean_liquid_universe(
             local_prices_dir(root), _load_spy_df_for_root(root, spy_path=spy_path),
             start_date=start_date, end_date=end_date, target_size=target_size, min_valid_ratio=valid_ratio,
-            folds=folds, horizon=horizon, embargo_bars=embargo_bars, lookback=max(int(lookback), 120), exclude_non_equity=res_excl,
+            folds=folds, horizon=horizon, embargo_bars=embargo_bars, lookback=max(int(lookback), 120),
+            exclude_non_equity=res_excl, skip_survivor_filter=bool(no_survivor_filter),
         )
         written = save_clean_universe_manifest(manifest_path, manifest)
 
@@ -153,7 +167,8 @@ def resolve_ticker_universe(
     manifest = select_clean_liquid_universe(
         local_prices_dir(root), _load_spy_df_for_root(root, spy_path=spy_path),
         start_date=start_date, end_date=end_date, target_size=target_size, min_valid_ratio=valid_ratio,
-        folds=folds, horizon=horizon, embargo_bars=embargo_bars, lookback=max(int(lookback), 120), exclude_non_equity=res_excl,
+        folds=folds, horizon=horizon, embargo_bars=embargo_bars, lookback=max(int(lookback), 120),
+        exclude_non_equity=res_excl, skip_survivor_filter=bool(no_survivor_filter),
     )
     written = save_clean_universe_manifest(manifest_path, manifest)
     tickers = [str(t) for t in manifest["tickers"]]
@@ -162,7 +177,7 @@ def resolve_ticker_universe(
     return tickers, written
 
 
-def diagnose_panel_tradable_coverage(panel: Mapping[str, Any], *, folds: Sequence[int] = (1, 2, 3), horizon: int = 10, embargo_bars: int = 14, lookback: int = 96) -> dict[str, Any]:
+def diagnose_panel_tradable_coverage(panel: Mapping[str, Any], *, folds: Sequence[int] = (1, 2, 3), horizon: int = 10, embargo_bars: int = 14, lookback: int = 60) -> dict[str, Any]:
     calendar = pd.DatetimeIndex(pd.to_datetime(panel["calendar"])).normalize()
     tickers = [str(t) for t in np.asarray(panel["tickers"]).tolist()]
     is_trad = np.asarray(panel["is_tradable_panel"], dtype=bool)
@@ -255,7 +270,7 @@ def _summarize_news_slice(non_empty: np.ndarray, counts: np.ndarray, n_sessions:
     return out
 
 
-def diagnose_text_bag_coverage(text_cache: Mapping[str, Any], panel: Mapping[str, Any] | None = None, *, folds: Sequence[int] = (1, 2, 3), horizon: int = 10, embargo_bars: int = 14, lookback: int = 96) -> dict[str, Any]:
+def diagnose_text_bag_coverage(text_cache: Mapping[str, Any], panel: Mapping[str, Any] | None = None, *, folds: Sequence[int] = (1, 2, 3), horizon: int = 10, embargo_bars: int = 14, lookback: int = 60) -> dict[str, Any]:
     cal = pd.DatetimeIndex(pd.to_datetime(text_cache["calendar"])).normalize()
     tickers = [str(t) for t in np.asarray(text_cache["tickers"]).tolist()]
     n_d, n_t = len(cal), len(tickers)
@@ -318,7 +333,7 @@ def diagnose_text_bag_coverage(text_cache: Mapping[str, Any], panel: Mapping[str
     return {"n_tickers": n_t, "folds": fold_reports}
 
 
-def diagnose_existing_panel_caches(*, root: Path, ticker_set: str, folds: Sequence[int], horizon: int = 10, embargo_bars: int = 14, lookback: int = 96, layer_mode: Literal["layer11", "scalar_mix"] = "layer11", prices_dir: Path | None = None) -> tuple[list[Path], dict[int, dict[str, Any]]]:
+def diagnose_existing_panel_caches(*, root: Path, ticker_set: str, folds: Sequence[int], horizon: int = 10, embargo_bars: int = 14, lookback: int = 60, layer_mode: Literal["layer11", "scalar_mix"] = "layer11", prices_dir: Path | None = None) -> tuple[list[Path], dict[int, dict[str, Any]]]:
     checked: list[Path] = []
     reports: dict[int, dict[str, Any]] = {}
     res_p = prices_dir if prices_dir is not None else local_prices_dir(root)
@@ -366,7 +381,7 @@ def prepare_stage1_caches(
     recover_missing_symbols: bool = False, use_ticker_aliases: bool = False, stratified_recency_pack: bool = True,
     batch_size: int = 32, max_length: int = 256, device: str | None = None, overwrite: bool = False,
     encoder_fn: Callable[[Sequence[str]], np.ndarray] | None = None,
-    horizon: int = 10, embargo_bars: int = 14, lookback: int = 96, exclude_non_equity: bool = True,
+    horizon: int = 10, embargo_bars: int = 14, lookback: int = 60, exclude_non_equity: bool = True,
 ) -> list[Path]:
     """Build fold-isolated Stage 1 panel and/or text-bag caches."""
     written: list[Path] = []
@@ -438,7 +453,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Build Stage 1 synchronized panel and fold-isolated text-bag caches.")
     p.add_argument("--config", default="configs/data/c100.yaml")
     p.add_argument("--root", default=None)
-    p.add_argument("--ticker-set", default="paper_clean", choices=["dev", "paper", "paper_clean", "paper_clean_300"])
+    p.add_argument("--ticker-set", default="paper_clean", help="Cache universe slug (e.g. paper_clean, paper_clean_300, ood_stress).")
+    p.add_argument("--custom-tickers", nargs="+", default=None, help="Explicit ticker list overriding universe selection.")
+    p.add_argument("--manifest-json", type=Path, default=None, help="JSON manifest file containing 'tickers' list for custom/OOD caches.")
+    p.add_argument("--no-survivor-filter", action="store_true", help="Bypass min_valid_ratio/end-date survivor filters so bankrupt/halted/M&A tickers keep full trajectories.")
     p.add_argument("--folds", nargs="+", type=int, default=None)
     p.add_argument("--spy-path", type=Path, default=None)
     p.add_argument("--vix-path", type=Path, default=None)
@@ -501,6 +519,8 @@ def main(argv: Sequence[str] | None = None) -> list[Path]:
         scan_clean_universe=bool(args.scan_clean_universe), clean_universe_size=args.clean_universe_size,
         min_valid_ratio=args.min_valid_ratio, clean_universe_manifest=args.clean_universe_manifest,
         exclude_non_equity=excl_neq, overwrite=bool(args.overwrite),
+        custom_tickers=args.custom_tickers, manifest_json=args.manifest_json,
+        no_survivor_filter=bool(args.no_survivor_filter),
     )
     build_panel = not args.skip_panel
     build_text = (not args.skip_text) and bool(text_cfg.get("enabled", True))

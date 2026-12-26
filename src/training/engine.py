@@ -130,6 +130,7 @@ def train_one_epoch(
             ogm = apply_excess_loss_ogm_ge(
                 out, y_f32, pgroups, ogm_alpha=float(ogm_alpha), k_min=float(ogm_k_min),
                 ge_std=float(ogm_ge_std), valid_mask=valid_mask, quantiles=quantiles,
+                scale_sigma=sig_f32,
             )
             if ogm.get("active", 0.0) > 0.0:
                 sum_k_ts, sum_k_txt, sum_rho = sum_k_ts + float(ogm["k_ts"]), sum_k_txt + float(ogm["k_text"]), sum_rho + float(ogm["rho_ts_excess"])
@@ -256,6 +257,38 @@ def _make_loader(ds: Dataset[Any], bs: int, shuffle: bool, nw: int, pin: bool) -
     return DataLoader(**kw)
 
 
+def fit_reference_exo_scaler(
+    panel_cache: Mapping[str, Any],
+    *,
+    fold_id: int,
+    lookback: int = 60,
+    horizon: int = 10,
+    embargo_bars: int = 14,
+    exo_clip: float | None = 10.0,
+) -> tuple[RobustExoScaler, np.ndarray]:
+    """Fit RobustExoScaler and train-split volatility strictly on a reference panel's Fold-Train slice."""
+    calendar = pd.DatetimeIndex(pd.to_datetime(panel_cache["calendar"])).normalize()
+    exo_raw = np.asarray(panel_cache["exo_panel"], dtype=np.float32)
+    endo_p = np.asarray(panel_cache["endo_panel"], dtype=np.float32)
+    trad_p = np.asarray(panel_cache["is_tradable_panel"], dtype=bool)
+    fw = stage1_walk_forward_splits(
+        calendar, horizon=int(horizon), embargo=int(embargo_bars), lookback=int(lookback), folds=(DEFAULT_FOLDS[int(fold_id) - 1],)
+    )[0]
+    tr_last = int(fw.train_end_idx.max())
+    tr_mask = np.zeros(len(calendar), dtype=bool)
+    tr_mask[:tr_last] = True
+    scaler = RobustExoScaler(clip_value=None if exo_clip is None else float(exo_clip)).fit(
+        exo_raw, list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS), tr_mask, is_tradable=trad_p
+    )
+    n_tickers = int(endo_p.shape[1])
+    sig_tr = np.ones(n_tickers, dtype=np.float64)
+    for k in range(n_tickers):
+        vr = endo_p[:tr_last, k, 0][trad_p[:tr_last, k]]
+        vr = vr[np.isfinite(vr)]
+        sig_tr[k] = max(float(np.std(vr, ddof=0)) if vr.size > 1 else 0.015, 1e-6)
+    return scaler, sig_tr
+
+
 def build_stage1_dataloaders(
     cfg: DictConfig | Mapping[str, Any],
 ) -> tuple[DataLoader[Any], DataLoader[Any], DataLoader[Any], DataLoader[Any], IndexedTextBagStore | None, dict[str, Any]]:
@@ -311,12 +344,13 @@ def build_stage1_dataloaders(
     tr_mask = np.zeros(len(calendar), dtype=bool)
     tr_mask[:tr_last] = True
     clip_raw = dc.get("exo_clip", 10.0)
-    exo_scaled = RobustExoScaler(clip_value=None if clip_raw is None else float(clip_raw)).fit(exo_raw, list(EXO_TECH_COLUMNS) + list(EXO_MACRO_COLUMNS), tr_mask, is_tradable=trad_p).transform(exo_raw)
-    sig_tr = np.ones(len(tickers), dtype=np.float64)
-    for k in range(len(tickers)):
-        vr = endo_p[:tr_last, k, 0][trad_p[:tr_last, k]]
-        vr = vr[np.isfinite(vr)]
-        sig_tr[k] = max(float(np.std(vr, ddof=0)) if vr.size > 1 else 0.015, 1e-6)
+    exo_clip_val = None if clip_raw is None else float(clip_raw)
+    scaler, sig_tr = fit_reference_exo_scaler(
+        {"calendar": calendar, "endo_panel": endo_p, "exo_panel": exo_raw, "is_tradable_panel": trad_p},
+        fold_id=fold_id, lookback=lookback, horizon=horizon, embargo_bars=embargo, exo_clip=exo_clip_val,
+    )
+    exo_scaled = scaler.transform(exo_raw)
+    shift_news_days = int(dc.get("shift_news_days", 0))
 
     har_mode = cast(Literal["raw_scaled", "stationary_log_ratio"], str(dc.get("har_mode", "stationary_log_ratio")))
     har_p = compute_stationary_har_features_panel(endo_p, trad_p) if har_mode == "stationary_log_ratio" else compute_har_range_vol_panel(endo_p, trad_p, sig_tr)
@@ -328,9 +362,12 @@ def build_stage1_dataloaders(
             zero_drift_denorm=bool(dc.get("zero_drift_denorm", True)), sigma_train_per_ticker=sig_tr, har_features_panel=har_p, har_mode=har_mode,
             bag_embs_panel=bag_embs_p, bag_mask_panel=bag_mask_p, msg_count_panel=msg_cnt_p,
             text_bag_mode="indexed" if text_store is not None else "dense", text_bag_store=text_store,
+            shift_news_days=shift_news_days,
         )
         for s_idx in splits
     ]
+    if text_store is not None and shift_news_days > 0:
+        text_store = datasets[0].text_bag_store
     pin = resolve_device(str(tc.get("device", "auto"))).type == "cuda"
     bs, nw = int(tc.get("batch_size", 16)), int(tc.get("num_workers", 4))
     return (_make_loader(datasets[0], bs, True, nw, pin), _make_loader(datasets[1], bs, False, nw, pin), _make_loader(datasets[2], bs, False, nw, pin), _make_loader(datasets[3], bs, False, nw, pin), text_store, cache_meta)

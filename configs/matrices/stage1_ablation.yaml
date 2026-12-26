@@ -10,50 +10,50 @@ groups:
     seeds: [42, 123, 456, 789, 2024]
     specs:
       - name: patchtst_none
-        overrides: [backbone=patchtst, fusion=none]
+        overrides: [backbone=patchtst, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_timemmd
-        overrides: [backbone=patchtst, fusion=timemmd, aggregator=set_transformer]
+        overrides: [backbone=patchtst, fusion=timemmd, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: patchtst_msgca
-        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer]
+        overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: timemixer_none
-        overrides: [backbone=timemixer, fusion=none]
+        overrides: [backbone=timemixer, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: timemixer_msgca
-        overrides: [backbone=timemixer, fusion=msgca, aggregator=set_transformer]
+        overrides: [backbone=timemixer, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: dlinear_none
-        overrides: [backbone=dlinear, fusion=none]
+        overrides: [backbone=dlinear, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
       - name: dlinear_msgca
-        overrides: [backbone=dlinear, fusion=msgca, aggregator=set_transformer]
+        overrides: [backbone=dlinear, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]
 
   backbone_fusion_grid:
     description: "Full 5 backbones x 3 fusions Stage 1 benchmark grid"
     ticker_set: paper_clean_300
     seeds: [42, 123, 456]
     specs:
-      - {name: dlinear_grid_none, overrides: [backbone=dlinear, fusion=none]}
-      - {name: dlinear_grid_timemmd, overrides: [backbone=dlinear, fusion=timemmd]}
-      - {name: dlinear_grid_msgca, overrides: [backbone=dlinear, fusion=msgca]}
-      - {name: patchtst_grid_none, overrides: [backbone=patchtst, fusion=none]}
-      - {name: patchtst_grid_timemmd, overrides: [backbone=patchtst, fusion=timemmd]}
-      - {name: patchtst_grid_msgca, overrides: [backbone=patchtst, fusion=msgca]}
-      - {name: timemixer_grid_none, overrides: [backbone=timemixer, fusion=none]}
-      - {name: timemixer_grid_timemmd, overrides: [backbone=timemixer, fusion=timemmd]}
-      - {name: timemixer_grid_msgca, overrides: [backbone=timemixer, fusion=msgca]}
-      - {name: itransformer_grid_none, overrides: [backbone=itransformer, fusion=none]}
-      - {name: itransformer_grid_timemmd, overrides: [backbone=itransformer, fusion=timemmd]}
-      - {name: itransformer_grid_msgca, overrides: [backbone=itransformer, fusion=msgca]}
-      - {name: timexer_grid_none, overrides: [backbone=timexer, fusion=none]}
-      - {name: timexer_grid_timemmd, overrides: [backbone=timexer, fusion=timemmd]}
-      - {name: timexer_grid_msgca, overrides: [backbone=timexer, fusion=msgca]}
+      - {name: dlinear_grid_none, overrides: [backbone=dlinear, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: dlinear_grid_timemmd, overrides: [backbone=dlinear, fusion=timemmd, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: dlinear_grid_msgca, overrides: [backbone=dlinear, fusion=msgca, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_grid_none, overrides: [backbone=patchtst, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_grid_timemmd, overrides: [backbone=patchtst, fusion=timemmd, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_grid_msgca, overrides: [backbone=patchtst, fusion=msgca, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timemixer_grid_none, overrides: [backbone=timemixer, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timemixer_grid_timemmd, overrides: [backbone=timemixer, fusion=timemmd, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timemixer_grid_msgca, overrides: [backbone=timemixer, fusion=msgca, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: itransformer_grid_none, overrides: [backbone=itransformer, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: itransformer_grid_timemmd, overrides: [backbone=itransformer, fusion=timemmd, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: itransformer_grid_msgca, overrides: [backbone=itransformer, fusion=msgca, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timexer_grid_none, overrides: [backbone=timexer, fusion=none, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timexer_grid_timemmd, overrides: [backbone=timexer, fusion=timemmd, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: timexer_grid_msgca, overrides: [backbone=timexer, fusion=msgca, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
 
   aggregator_grid:
     description: "Text-bag aggregator & intra-bag syndication dedup factorial on PatchTST+MSGCA"
     ticker_set: paper_clean_300
     seeds: [42, 123, 456]
     specs:
-      - {name: patchtst_msgca_naive_mean, overrides: [backbone=patchtst, fusion=msgca, aggregator=naive_mean]}
-      - {name: patchtst_msgca_gated_mil, overrides: [backbone=patchtst, fusion=msgca, aggregator=gated_mil]}
-      - {name: patchtst_msgca_set_nodedup, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.0]}
-      - {name: patchtst_msgca_set_dedup90, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90]}
+      - {name: patchtst_msgca_naive_mean, overrides: [backbone=patchtst, fusion=msgca, aggregator=naive_mean, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_msgca_gated_mil, overrides: [backbone=patchtst, fusion=msgca, aggregator=gated_mil, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_msgca_set_nodedup, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.0, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
+      - {name: patchtst_msgca_set_dedup90, overrides: [backbone=patchtst, fusion=msgca, aggregator=set_transformer, aggregator.dedup_intra_bag_cos_threshold=0.90, data.patch_stride=12, train.batch_size=16, train.lr=5e-4, train.head_lr_mult=1.0, train.text_lr_mult=1.0, train.text_weight_decay=0.02, train.epochs=25, train.patience=7, train.val_metric=loss_total]}
 
   econometric_baselines:
     description: "Causal fold-isolated econometric & tabular CPU baselines (rolling & frozen protocols)"
