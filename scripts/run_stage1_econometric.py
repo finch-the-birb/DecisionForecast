@@ -67,12 +67,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Root directory for summary.json artifacts (default: artifacts/runs).",
     )
     parser.add_argument(
+        "--panel-cache",
+        type=Path,
+        default=None,
+        help="Optional custom panel cache .npz override (e.g., OOD panels).",
+    )
+    parser.add_argument(
         "--text-bag-cache",
         type=Path,
         default=None,
         help="Optional fold text-bag .npz cache path for lgbm_qr_multimodal.",
     )
-    parser.add_argument("--lookback", type=int, default=96, help="Lookback window length L (default: 96).")
+    parser.add_argument("--lookback", type=int, default=60, help="Lookback window length L (default: 60).")
     parser.add_argument("--horizon", type=int, default=10, help="Forecast horizon H (default: 10).")
     parser.add_argument("--embargo-bars", type=int, default=14, help="Embargo gap in trading bars (default: 14).")
     parser.add_argument("--alpha", type=float, default=0.10, help="Two-sided miscoverage level (default: 0.10).")
@@ -129,6 +135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_eval_windows=int(args.max_eval_windows) if args.max_eval_windows is not None else None,
             fit_mode=cast(EconometricFitMode, args.fit_mode),
             text_bag_cache=args.text_bag_cache,
+            panel_cache=args.panel_cache,
         )
         log.info(
             "Econometric fold complete: model=%s fold=%d cal_wql=%.5f cal_fz0=%.5f cal_coverage=%.4f",
