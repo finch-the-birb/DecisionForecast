@@ -111,6 +111,7 @@ def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
     dc_out = dict(dc)
     dc_out.setdefault("d_endo", int(mc.get("d_endo", 3)))
     dc_out.setdefault("d_exo", int(mc.get("d_exo", 19)))
+    raw_norm_scope = str(mc.get("norm_scope", "target_only")).strip().lower()
     bb_cfg: dict[str, Any] = {
         "name": bb_name,
         "d_model": int(mc.get("d_model", 64)),
@@ -121,7 +122,8 @@ def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
         "patch_len": int(mc.get("patch_len", dc.get("patch_len", 12))),
         "patch_stride": int(mc.get("patch_stride", dc.get("patch_stride", 12))),
         "use_instance_norm": bool(mc.get("use_instance_norm", True)),
-        "norm_scope": str(mc.get("norm_scope", "all")),
+        "norm_scope": raw_norm_scope,
+        "allow_unsafe_norm_scope": raw_norm_scope == "all",
         "channel_readout": str(mc.get("channel_readout", "target_only")),
         "pool_mode": str(mc.get("pool_mode", "mean_last")),
         "post_ln": bool(mc.get("post_ln", False)),
@@ -331,6 +333,10 @@ def run_stage1_ood_inference(
     lookback: int | None = None,
     horizon: int | None = None,
     embargo_bars: int | None = None,
+    preloaded_target_panel: Mapping[str, Any] | None = None,
+    preloaded_ref_panel: Mapping[str, Any] | None = None,
+    preloaded_text_store: IndexedTextBagStore | None = None,
+    preloaded_text_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Run zero-shot Stage 1 CI inference using a frozen Fold-Train RobustExoScaler."""
     if (ref_panel_cache is None) == (scaler_json is None):
@@ -368,7 +374,11 @@ def run_stage1_ood_inference(
         assert ref_panel_cache is not None
         if not ref_panel_cache.is_file():
             raise FileNotFoundError(f"Reference panel cache not found: {ref_panel_cache}")
-        ref_panel = load_stage1_panel_cache(ref_panel_cache)
+        ref_panel = (
+            preloaded_ref_panel
+            if preloaded_ref_panel is not None
+            else load_stage1_panel_cache(ref_panel_cache)
+        )
         scaler, ref_sig_tr = fit_reference_exo_scaler(
             ref_panel, fold_id=fid, lookback=lb, horizon=hz, embargo_bars=emb, exo_clip=exo_clip_val
         )
@@ -379,7 +389,11 @@ def run_stage1_ood_inference(
         save_scaler_json.parent.mkdir(parents=True, exist_ok=True)
         save_scaler_json.write_text(json.dumps(scaler.to_dict(), indent=2) + "\n", encoding="utf-8")
 
-    target_panel = load_stage1_panel_cache(target_panel_cache)
+    target_panel = (
+        preloaded_target_panel
+        if preloaded_target_panel is not None
+        else load_stage1_panel_cache(target_panel_cache)
+    )
     calendar = pd.DatetimeIndex(pd.to_datetime(target_panel["calendar"])).normalize()
     tickers = [str(t) for t in target_panel["tickers"].tolist()]
     endo_p = np.asarray(target_panel["endo_panel"], dtype=np.float32)
@@ -405,26 +419,34 @@ def run_stage1_ood_inference(
     cache_meta: dict[str, Any] = {}
     text_store: IndexedTextBagStore | None = None
     if fusion_name != "none" and not zero_text:
-        if target_text_cache is None:
-            raise ValueError(
-                f"Multimodal checkpoint (fusion={fusion_name!r}) requires --target-text-cache or --zero-text."
+        if preloaded_text_store is not None:
+            text_store = preloaded_text_store
+            cache_meta = (
+                dict(preloaded_text_meta)
+                if preloaded_text_meta is not None
+                else {"raw_dim": int(getattr(text_store, "emb_dim", 768)), "embedding_provider": "finbert"}
             )
-        if not target_text_cache.is_file():
-            raise FileNotFoundError(f"Target text-bag cache not found: {target_text_cache}")
-        txt_cache = load_stage1_text_bag_cache(target_text_cache)
-        raw_embs = np.asarray(txt_cache["bag_embs"], dtype=np.float32)
-        cache_meta["raw_dim"] = int(txt_cache.get("raw_dim", raw_embs.shape[-1]))
-        cache_meta["embedding_provider"] = str(txt_cache.get("embedding_provider", "finbert"))
-        txt_cfg = cfg_section_to_dict(dc.get("text"))
-        st_dtype = cast(Literal["float16", "float32"], str(txt_cfg.get("storage_dtype", "float16")))
-        text_store = IndexedTextBagStore.from_dense_arrays(
-            raw_embs,
-            np.asarray(txt_cache["bag_mask"], dtype=bool),
-            np.asarray(txt_cache["msg_count"], dtype=np.int64),
-            bag_age_hours=txt_cache.get("bag_age_hours"),
-            bag_is_offhours=txt_cache.get("bag_is_offhours"),
-            storage_dtype=st_dtype,
-        )
+        else:
+            if target_text_cache is None:
+                raise ValueError(
+                    f"Multimodal checkpoint (fusion={fusion_name!r}) requires --target-text-cache or --zero-text."
+                )
+            if not target_text_cache.is_file():
+                raise FileNotFoundError(f"Target text-bag cache not found: {target_text_cache}")
+            txt_cache = load_stage1_text_bag_cache(target_text_cache)
+            raw_embs = np.asarray(txt_cache["bag_embs"], dtype=np.float32)
+            cache_meta["raw_dim"] = int(txt_cache.get("raw_dim", raw_embs.shape[-1]))
+            cache_meta["embedding_provider"] = str(txt_cache.get("embedding_provider", "finbert"))
+            txt_cfg = cfg_section_to_dict(dc.get("text"))
+            st_dtype = cast(Literal["float16", "float32"], str(txt_cfg.get("storage_dtype", "float16")))
+            text_store = IndexedTextBagStore.from_dense_arrays(
+                raw_embs,
+                np.asarray(txt_cache["bag_mask"], dtype=bool),
+                np.asarray(txt_cache["msg_count"], dtype=np.int64),
+                bag_age_hours=txt_cache.get("bag_age_hours"),
+                bag_is_offhours=txt_cache.get("bag_is_offhours"),
+                storage_dtype=st_dtype,
+            )
 
     dev = resolve_device(device)
     forecaster = build_stage1_forecaster(cfg, cache_meta=cache_meta or None).to(dev)
