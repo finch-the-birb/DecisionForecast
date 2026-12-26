@@ -124,7 +124,7 @@ def _normalize_legacy_cfg(cfg: DictConfig) -> DictConfig:
         "dropout": float(mc.get("dropout", 0.1)),
         "patch_len": int(mc.get("patch_len", dc.get("patch_len", 12))),
         "patch_stride": int(mc.get("patch_stride", dc.get("patch_stride", 12))),
-        "use_instance_norm": bool(mc.get("use_instance_norm", True)),
+        "use_instance_norm": bool(mc.get("use_instance_norm", bb_name != "timemixer")),
         "norm_scope": raw_norm_scope,
         "allow_unsafe_norm_scope": raw_norm_scope == "all",
         "channel_readout": channel_readout,
