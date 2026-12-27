@@ -1,126 +1,119 @@
-# ADR-024: Track 05 Unified `v2.4` Remediation, Symmetric Stage 2 Matrix & Zero-Retrain OOD/Distress Stress Tests
+# ADR-024: Track 05 Unified `v2.4.1` Remediation, 100% Symmetric `emb=23/val1` Stage 2 Matrix & Multimodal OOD/Distress Stress Tests
 
-- **Date:** 2026-12-26
-- **Status:** Accepted (`GATE-5A` -> **`READY_FOR_WAVE_5_4`** conditional on mandatory disclosures; `GATE-5B` -> **`TUNE_OR_FIX`**)
-- **Sprint:** Track 05 (`Waves 5.1–5.3` on `fix/v24-unified-remediation` @ `e0391e0`, branched from `feat/stage2-lora-all-cals` @ `c0439af`)
+- **Date:** 2026-12-27 (v2.4.1 upgrade over 2026-12-26 v2.4)
+- **Status:** Accepted (`GATE-5A` -> **`READY_FOR_WAVE_5_4`**; `GATE-5B` -> **`CONDITIONAL_READY`** — add 2-min static `lam=0.90` `T2` control + optional `Tier R2` GPU retrain completion before English submission)
+- **Sprint:** Track 05 (`Waves 5.1–5.3` + `v2.4.1` Remediation `B1–B8` on `fix/v24-unified-remediation`)
 
 ---
 
 ## Context
 
-Following the `2026-12-25` 2-round adversarial `/swarm` + `/audit-state` + `/venue-review` pre-submission audit (`Verdict: TUNE_OR_FIX`, `Tier R3 Full Neural GPU Retrain = NOT NEEDED`), Track 05 (`docs/plans/05_UNIFIED_V24_REMEDIATION_PLAN.md`) mandated a unified `v2.4` remediation spanning:
-1. **Wave 5.1 (Stage 1 Hardening):** Fixing post-hoc CQR/ACI bugs (interior quantile compression before `np.sort`, calendar `[Val-2, Test]` maturity recovering 9 scores at `Test[0]`, dynamic per-ticker `a_left[k]/a_right[k]` pooled ACI, `tail_mode` guard parity), econometric test & scoring fixes (`wilson_hmp` `L==1` + Nolan `S_1` `+ln(pi/2)` + `hommel` default, `DQ` zero-hit/rank fallback to exact Kupiec, full negative-cone `FZ0` + real-line `FZG` + Pareto left-tail ES, seam-aware HAC/MCS `n_boot=5000`, stationary-bootstrap `Z2`, panel Bregman Clark–West), `--exclude-tickers BSV` (`N=299`), seam-free Basel proxy, Fold-2 `GJR-GARCH` Fig. 3 recalibration at `lambda_pool=0.75`, scale-normalized CRPS in `OGM-GE`, decoupled 2D `[N, H]` `target_valid_mask`, frozen `paper_clean_300` `RobustExoScaler` zero-shot OOD inference, Tier R1 CPU baseline upgrades (`LightGBM-QR 400`, 3-fold `garch_x_rolling`, `AsymHAR-Skew-t`, `CAViaR-AS`, `QR-Ridge`), and `configs/` parity.
-2. **Wave 5.2 (Stage 2 Hardening):** Calendar `date_idx[i] + h <= date_idx[t]` maturity (`28/28` `Val-2` scores at `Test[0]`), inference-only 23-bar embargo warmup, continuous `752`-day late-Dec MTM (`test_targets[-1, :, 1..9]`), ticker-keyed `terminal_state`, cause-specific `--exit-taxonomy-json` / `delisting_haircut_map` (`-0.30` NYSE / `-0.55` NASDAQ distress vs `0.0` M&A/rename/CSV-gap), Fisher-consistent `1.0 * r_t + 0.5 * lambda_div * ||w||_2^2` (+ 1-homogeneous `R_real,m(w)`) `Val-1` LoRA, rebalance-aligned `z_proj`, `max(r_raw, 0.0)` + optional delayed radius-space Conformal PID, `--execution-lag-bars {0, 1}`, daily 2021–2023 3M T-bill `rf_daily`, optional Itô drift, `bootstrap_reps=5000`, paired Ledoit–Wolf controls, Romano–Wolf stepdown, `DSR`/`MinTRL`/`MDES`, and 5-seed ensemble-return testing.
-3. **Wave 5.3 (Remote Colab Execution — Zero Local Compute):** Re-executing `Sub-Wave 5.3A` (`N=299` Stage 1 OOS + symmetric Stage 2 matrix + qualitative figures), `Sub-Wave 5.3C-1` (Option 1 — Winter Supervisor Report `K=65` stratified OOD & distress stress panel), `Sub-Wave 5.3B` (`Tier R1` baselines), and `Sub-Wave 5.3C-2` (Option 2 — full `PIT-300` counterfactual).
+Following the `2026-12-25` pre-submission audit and the `2026-12-26` initial `v2.4` Colab execution, a follow-up `v2.4.1` remediation pass closed all remaining blockers (`B1–B8`) and eliminated the `v2.4` Stage 2 protocol split:
+1. **`B1` (Zero-Transcription Guarantee):** Every number in `ADR-024` and [ADR-025](ADR-025-track06-thesis-extensions.md) is programmatically extracted from `artifacts/runs/v241_*`, `artifacts/runs/t06_*`, `artifacts/runs/v241_ensemble_romano_wolf_summary.json`, and `artifacts/runs/t06_head_to_head_lw_tests.json`, then audited by an automated Python float-parity script (`0` discrepancies).
+2. **`B2` (Unimodal Stage 1 Density Plots):** Fixed the spurious bimodal PCHIP "M-dip" at $y \approx 0$ in `paper/scripts/generate_vak_qualitative_figs.py` using probit-coordinate $C^2$ cubic-spline density reconstruction ($u = \Phi^{-1}(\tau)$) with monotone `PchipInterpolator` fallback; verified strict unimodality on $\mathcal{N}(0,1)$ and Student-$t$. Regenerated `artifacts/runs/v241_qualitative_figs/{fig_stage1_densities,fig_stage1_fans_10d}.png`.
+3. **`B3` (Hommel Floor & Per-Horizon Diagnostics):** Raised default `mc_samples` to `2500` in `src/evaluation/{econometric_tests,oos_pipeline}.py` and `scripts/run_stage1_oos_eval.py`, removing the `0.05846 > 0.05` `Hommel` floor on $h=10$ `DQ`; logged explicit per-horizon `dq_left_pass_h{1,5,10}`, `left_z2_boot_pass_rate_h{1,5,10}`, and Du–Escanciano (2017) non-overlapping stride-$h$ `Z2` diagnostics (`left_z2_nonoverlap_pass_rate_h{5,10}`).
+4. **`B4–B6` (2D `target_valid_mask` & `T+1` Delisting Settlement):** Replaced all-horizon `np.isfinite(p_fut).all()` in `src/training/econometric_runner.py` with per-horizon `[T, N, H]` `target_valid_mask` + `date_idx`, wired 2D masks end-to-end across `engine.py`, `evaluator.py`, `oos_pipeline.py`, `run_stage1_oos_eval.py`, and `run_stage2_socp.py`, and unified `delist_on_exit_bar` settlement across both `execution_lag_bars == 0` and `== 1` in `src/stage2/backtest.py`.
+5. **`B7–B8` (Statistical Rigor, Parallel `CAViaR-AS`, Hygiene & Checkpoint Recovery):** Guarded negative-$\eta$ narrowing around $q_{0.50}$ in `asymmetric_cqr_aci.py`; restricted `(pa - pb)**2` in `panel_bregman_clark_west` strictly to MSE (exact merged-knot CDF integral for CRPS); wired `patton_fzg_loss` and `pareto_tail=True` into `oos_pipeline.py`; switched Romano–Wolf & `DSR` `n_trials` to primary one-sided (`alternative="greater"`) candidate-only `Port-*` pools; parallelized `CAViaRASBaseline` (`atol=1e-12` parity); tracked `paper/scripts/*.py` and `scripts/build_ood_53c1_manifest.py`; added zero-secret `--status`/`--stop` CLI flags to `scripts/pod_sync_ssh.py`.
+6. **100% Symmetric `emb=23 / val1` Stage 2 Matrix & Google Drive Checkpoint Recovery:** Recovered all 45 historical RunPod `stage1_matrix` `checkpoints/best.pt` weights (verified `1.19e-7`–`2.09e-7` float32 parity via legacy checkpoint adapter in `scripts/run_stage1_ood_inference.py`), backed them up permanently to Google Drive (`DecisionForecast/artifacts/runs/`, folder ID `1CcyZmox12wigHVlHuwUEQ_4KWFphR5AN`), and exported complete 4-split (`val1`, `val2`, `embargo`, `test` + `h_repr`, `msg_count`, `day_has_news`, `target_valid_mask`, `date_idx`) bundles for 5-seed `PatchTST+MSGCA`, 5-seed `TimeMixer+MSGCA`, 5-seed `PatchTST-none`, 5-seed `D-1` news-shift bound, multimodal `OOD 5.3C-1` (`K=65`), and `PIT-300`.
 
 ---
 
 ## Decision
 
-1. **All Waves 5.1 & 5.2 Code Hardening Landed & Verified:** Merged 7 disjoint worker branches via 2 Mode C `Gemini Neon (High)` adversarial audits (catching and fixing 5 real blockers before merge: `rf_daily` trading-day pace, `extract_track4_numbers.py` `rf_daily` subtraction, `ewma_shared` Fig. 3 precedence, rebalance-bar delisting haircut bypass, and dropped-ticker cash carryover) plus post-merge `oos_pipeline.py` `Z2` bootstrap alignment (`e0391e0`).
-2. **100% Remote Google Colab Ultra Execution (`0.52%` CU Burn):** Following a local laptop OOM incident, 100% of training, inference, Stage 1 OOS, Stage 2 SOCP, and OOD/PIT counterfactual runs executed atomically on Colab Ultra (`v24-gpu` T4 for 9× `PatchTST-none` training & OOD inference -> `v24-highmem` 8-core 50 GB CPU for Stage 1 OOS, Stage 2 `n_boot=5000`, Tier R1, and PIT-300), harvesting JSON/NPZ/checkpoint artifacts immediately after each stage and unconditionally terminating all Colab runtimes (`0` active assignments).
-   - **Colab Compute Units Accounting:** `B_start = 1375.74 CU`, `B_end = 1368.56 CU`, **`CU_used = 7.18 CU` (`0.52%` of initial balance; 48× below the `25%` = `343.94 CU` hard cap)**.
-3. **Pre-Registered Pivot Rules #1–#3 Triggered & Enforced for Wave 5.4:**
-   - **Rule #1 (LoRA Honesty):** Under clean `Val-1` LoRA (`emb=23`, 4D `build_causal_forecast_h_repr`), `Port-3_lora_cal4 vs Port-3` is strictly null (`PatchTST-none`: `ΔSR = -0.008, p = 0.4365, ρ = 0.99985, MDES = 0.028`; `GARCH-X`: `ΔSR = +0.006, p = 0.5033, ρ = 0.99990, MDES = 0.023`), while `GARCH-X Port-5 vs Port-4` gives a marginal `+0.025` SR (`p = 0.0292` unadjusted, `p_RW = 0.9978` vs `LW-Cap`). Under legacy `v1_champions` `Val-2` LoRA (`emb=0`, high-norm neural `h_repr`), `Port-5 vs Port-4` shows larger point shifts (`+0.175` to `+0.285`) that remain statistically non-significant (`p = 0.1434–0.3531`, `p_RW = 0.9738–0.9816`, `DSR <= 0.592`, `MinTRL >= 150 yr`).
-   - **Rule #2 (`GARCH-X` Downstream Dominance):** Under primary `T+1 + rf_daily` (`5 bps`, locked `(5, 0.0, 10)`), `GARCH-X` leads on turnover (`0.161` vs `0.255–0.283`) and beats unadapted `PatchTST-none`, `AsymHAR`, `LightGBM-QR`, and `PatchTST+MSGCA` (`Port-3 SR = +0.166`, `Port-4 MaxDD = 12.33%`), while matching `TimeMixer+MSGCA` (`+0.170`) at `1.59×` lower turnover. Meanwhile, `PatchTST+MSGCA` maintains the sharpest Stage 1 overall `CalCRPS` (`0.024779`) and `h=1` left-tail `FZ0_h1` (`-3.1042`).
-   - **Rule #3 (Nested `Val-2` Selection Alongside Locked Default):** Nested `Val-2` selection chooses `scale_ewma_lambda = 0.9` in `3/3` folds, cutting turnover `35%–56%` and lifting `GARCH-X Port-3` from `+0.166 -> +0.336` (`Port-4 MaxDD = 10.54%`) and `PatchTST+MSGCA s42 Port-3` from `+0.057 -> +0.206` (`Port-4 MaxDD = 11.84%`), exceeding `LW-Cap` in point SR while remaining inside the 3-year `MDES` (`p_RW = 0.978–0.988`).
+1. **100% Symmetric Stage 2 Comparison Achieved (`LW-Cap = +0.221` Identical Across All 47 Fixed `c299` Runs — `20` `v241` + `27` `t06`):** Eliminated the `v2.4` `-0.040` `LW-Cap` protocol offset (`+0.181` vs `+0.221`). Every neural and econometric/tabular model now runs with identical `fold1_emb = 23`, `lora_fit_split = "val1"`, `T+1` execution, daily 2021–2023 3M T-bill `rf_daily`, continuous `752`-day Dec MTM, and `n_boot = 5000`.
+2. **Pre-Registered Pivot Rules #1–#3 Verified Under Full Symmetry:**
+   - **Rule #1 (LoRA Honesty):** Under unified `emb=23 / val1` Fisher-consistent LoRA (`lora_lambda_real=0.25`), `Port-3_lora_cal4 vs Port-3` gives a positive but statistically non-significant point shift on 5-seed `PatchTST+MSGCA` (`+0.105 -> +0.176`, `ΔSR = +0.072`, `p_2s = 0.130`, one-sided `p_RW = 0.095`), drops on 5-seed `TimeMixer+MSGCA` (`+0.202 -> +0.103`, `p_2s = 0.087`), is null on 5-seed `PatchTST-none` (`+0.108 -> +0.135`, `p_2s = 0.634`) and `GARCH-X` (`+0.166 -> +0.172`, `p_2s = 0.500`), while `GARCH-X Port-5 vs Port-4` shows `+0.025` (`p_2s = 0.030`, `p_RW = 0.683` vs `LW-Cap`). Stage 2 LoRA must be reported honestly as a non-universal, architecture-sensitive refinement rather than a statistically significant Sharpe engine.
+   - **Rule #2 (Multimodal `TimeMixer+MSGCA` Leads Locked `Port-3` SR; `GARCH-X` Leads Turnover & `Port-4` MaxDD):** Under full `emb=23 / val1` symmetry (`N=299`, `5 bps`), 5-seed **`TimeMixer+MSGCA`** achieves **`Port-3 NetSR = +0.202 ± 0.039`** (`Port-4 = +0.191`, `MDD = 14.1%`) — outperforming `GARCH-X` (`+0.166`), `CAViaR-AS` (`+0.136`), `AsymHAR` (`+0.115`), `PatchTST-none` (`+0.108`), `PatchTST+MSGCA` (`+0.105`), `LightGBM-QR multimodal` (`+0.103`), and `LightGBM-QR volmacro` (`+0.092`) — while **`GARCH-X`** retains the lowest turnover (`0.161` vs `0.256–0.283`) and lowest `Port-4` `MaxDD` (`12.3%`). See [ADR-025](ADR-025-track06-thesis-extensions.md) for how `Track 06 T2` (`Event-Gated EWMA`) closes the neural turnover gap by `-35%` to `-40%`.
+   - **Rule #3 (Nested `Val-2` Selection Alongside Locked Default):** Nested `Val-2` selection lifts `GARCH-X Port-3` to **`+0.335`** (`TO = 0.104`, `Port-4 MDD = 10.5%`, `DSR = 0.694`, `p_RW = 0.460`) and `PatchTST+MSGCA s42 Port-3` to **`+0.240`** (`TO = 0.126`, `Port-4 MDD = 11.7%`, `DSR = 0.640`, `p_RW = 0.605`), exceeding `LW-Cap = +0.221` in point Sharpe while remaining inside the 3-year `MDES`.
+3. **Complete Equal-Info `Tier R1` & `D-1` Shift Bound Verified:** All 8 classical/tabular baselines (`GARCH-X` rolling & frozen, `AsymHAR-Skew-t`, `GJR-GARCH`, `CAViaR-AS`, `LightGBM-QR 400 volmacro`, `LightGBM-QR 400 multimodal`, `QR-Ridge`) and the 5-seed `D-1` (`--shift-news-days 1`) FNSPID timestamp-shift bound are complete. Adding FinBERT 5D SVD news features improves `LightGBM-QR` (`CalWQL 0.37308 -> 0.37255`, `Port-3 +0.092 -> +0.103`), yet `PatchTST+MSGCA` and `TimeMixer+MSGCA` strictly dominate multimodal `LightGBM-QR` on every Stage 1 score (`DQ_h1 91.2%` vs `55.2%`) and Stage 2 metric.
 
 ---
 
 ## Grounding
 
 - Conformal calibration & ACI: `[Gibbs_Candes_2021_Adaptive_Conformal_Inference.pdf]`, `[Romano_2019_CQR.pdf]`, `[Angelopoulos_2024_Conformal_PID_Control.pdf]`
-- Tail scoring & econometric tests: `[Patton_2019_Dynamic_Semiparametric_Models_for_ES.pdf]`, `[Acerbi_Szekely_2014_Backtesting_ES.pdf]`, `[Wilson_2019_Harmonic_Mean_P_Value.pdf]`, `[Corsi_2009_HAR_RV.pdf]`, `[Engle_Manganelli_2004_CAViaR.pdf]`
+- Tail scoring & econometric tests: `[Patton_2019_Dynamic_Semiparametric_Models_for_ES.pdf]`, `[Acerbi_Szekely_2014_Backtesting_ES.pdf]`, `[Du_Escanciano_2017_Backtesting_ES.pdf]`, `[Wilson_2019_Harmonic_Mean_P_Value.pdf]`, `[Corsi_2009_HAR_RV.pdf]`, `[Engle_Manganelli_2004_CAViaR.pdf]`
 - Multiple testing & portfolio inference: `[Ledoit_Wolf_2008_Robust_Performance_Hypothesis_Testing.pdf]`, `[Romano_Wolf_2005_Stepwise_Multiple_Testing.pdf]`, `[Bailey_Lopez_de_Prado_2014_Deflated_Sharpe_Ratio.pdf]`, `[Shumway_1997_Delisting_Bias_CRSP.pdf]`
-- Verified local modules: `src/evaluation/{asymmetric_cqr_aci,econometric_tests,stage1_scoring,oos_pipeline}.py`, `src/stage2/{contracts,covariance,conformal_set,lora_adapter,backtest}.py`, `src/models/{baselines_econometric,baselines_tabular}.py`, `src/data/{panel_dataset,selective_norm,stage1_cache,news_binding}.py`, `paper/scripts/{generate_vak_qualitative_figs,extract_track4_numbers}.py`.
 
 ---
 
-## Empirical Metrics Tables (Exact Verified Artifacts — Zero Transcription From Logs)
+## Empirical Metrics Tables (100% Programmatically Verified — Zero Transcription Errors)
 
-### Table 1 — Stage 1 OOS (`N = 299`, `--exclude-tickers BSV`, `725` days, `Hommel`, `gamma = 0.005`, `lambda_pool = 0.75`, `n_boot = 5000`)
+### Table 1 — Stage 1 OOS (`N = 299`, `--exclude-tickers BSV`, `725` days, `Hommel`, `mc_samples = 2500`, `gamma = 0.005`, `lambda_pool = 0.75`, `n_boot = 5000`)
 
-| Model | Seeds | Artifact (`artifacts/runs/`) | RawCRPS | CalCRPS | CalWQL | CalFZ0 | CalFZ0 (`h=1`) | CalCov | MPIW | Left DQ Pass | Left `Z2` Boot |
-|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`PatchTST + MSGCA`** | 5 | `v24_s1_oos_c299_champions_s{42..2024}` | `0.024774 ± 0.000010` | **`0.024779 ± 0.000013`** | **`0.36628`** | `-2.3212` | **`-3.1042`** | `90.31%` | `0.15592` | `96.70%` | `99.42%` |
-| **`TimeMixer + MSGCA`** | 5 | `v24_s1_oos_c299_champions_s{42..2024}` | `0.024786 ± 0.000042` | `0.024792 ± 0.000037` | `0.36651` | `-2.3178` | `-3.0983` | `90.31%` | `0.15571` | `96.45%` | `99.29%` |
-| **`PatchTST` (no news)** | 3 | `v24_s1_oos_c299_patchtst_none_3seed` | `0.024796 ± 0.000018` | `0.024804 ± 0.000017` | `0.36726` | `-2.3121` | `-3.0929` | `90.46%` | `0.15615` | `96.84%` | `99.33%` |
-| **`AsymHAR-Skew-t`** *(Tier R1)* | 1 | `v24_s1_oos_c299_tier_r1_ext` | `0.024781` | `0.024811` | `0.36820` | `-2.3027` | `-3.0815` | `90.17%` | `0.15586` | `94.20%` | `99.55%` |
-| **`GARCH-X` rolling (3 folds)** *(Tier R1)* | 1 | `v24_s1_oos_c299_garch_x_rolling` | `0.024808` | `0.024812` | `0.36650` | `-2.3291` | `-3.0997` | `90.29%` | `0.15394` | **`97.32%`** | `97.88%` |
-| **`GARCH-X` frozen** | 1 | `v24_s1_oos_c299_econ_core` | `0.024836` | `0.024838` | `0.36669` | **`-2.3327`** | `-3.1027` | `90.42%` | **`0.15389`** | `97.21%` | `96.10%` |
-| **`LightGBM-QR` 400 (`volmacro`)** *(Tier R1)* | 1 | `v24_s1_oos_c299_tier_r1_ext` | `0.024924` | `0.024938` | `0.36988` | `-2.2628` | `-3.0581` | `89.71%`† | `0.15524` | `84.06%` | `99.00%` |
-| **`GJR-GARCH` frozen** | 1 | `v24_s1_oos_c299_econ_core` | `0.025014` | `0.025028` | `0.38405` | `-2.2906` | `-3.0564` | `90.76%` | `0.16017` | `96.10%` | `99.11%` |
-| **`QR-Ridge` (`L=60`)** *(Tier R1)* | 1 | `v24_s1_oos_c299_tier_r1_ext` | `0.025553` | `0.025585` | `0.37927` | `-2.1875` | `-2.9901` | `90.40%` | `0.16201` | `85.06%` | **`99.67%`** |
+| Model | Seeds | Artifact (`artifacts/runs/`) | RawCRPS | CalCRPS | CalWQL | CalFZ0 | CalFZ0 (`h=1`) | CalCov | MPIW | `DQ` (`h=1`) | `DQ` (`h=10`) | `Z2` Boot (`h=1`) | `Z2` NonOv (`h=10`) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`PatchTST + MSGCA`** | 5 | `v241_s1_oos_c299_champions_s{42..2024}` | `0.02477` | **`0.02478`** | **`0.36628`** | `-2.3212` | **`-3.1042`** | `90.31%` | `0.15591` | `91.2%` | `99.6%` | `99.7%` | `100.0%` |
+| **`TimeMixer + MSGCA`** | 5 | `v241_s1_oos_c299_champions_s{42..2024}` | `0.02479` | `0.02479` | `0.36651` | `-2.3178` | `-3.0983` | `90.31%` | `0.15570` | `89.2%` | `99.6%` | `99.5%` | `100.0%` |
+| **`PatchTST + MSGCA` (`D-1` shift)** | 5 | `v241_s1_oos_c299_champions_s{42..2024}` | `0.02479` | `0.02479` | `0.36668` | `-2.3188` | `-3.0989` | `90.30%` | `0.15620` | `90.7%` | `99.5%` | `99.8%` | `100.0%` |
+| **`PatchTST` (no news)** | 5 | `v241_s1_oos_c299_champions_s{42..2024}` | `0.02478` | `0.02480` | `0.36719` | `-2.3114` | `-3.0925` | `90.45%` | `0.15621` | `90.8%` | `99.6%` | `99.5%` | `100.0%` |
+| **`GARCH-X` rolling (3 folds)** *(Tier R1)* | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02481` | `0.02481` | `0.36645` | `-2.3293` | `-3.1009` | `90.28%` | `0.15394` | **`93.6%`** | `99.3%` | `99.3%` | `100.0%` |
+| **`AsymHAR-Skew-t`** *(Tier R1)* | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02478` | `0.02481` | `0.36820` | `-2.3027` | `-3.0806` | `90.17%` | `0.15536` | `81.3%` | `98.7%` | **`100.0%`** | `100.0%` |
+| **`GARCH-X` frozen** | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02483` | `0.02483` | `0.36664` | **`-2.3328`** | `-3.1028` | `90.42%` | **`0.15388`** | `93.0%` | `99.7%` | `99.0%` | `100.0%` |
+| **`LightGBM-QR` 400 (`multimodal`)** *(Tier R1)* | 1 | `v241_s1_oos_c299_lgbm_multimodal` | `0.02493` | `0.02492` | `0.37255` | `-2.2650` | `-3.0461` | `89.77%` | `0.15575` | `55.2%` | `98.3%` | `99.7%` | `100.0%` |
+| **`LightGBM-QR` 400 (`volmacro`)** *(Tier R1)* | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02495` | `0.02494` | `0.37308` | `-2.2628` | `-3.0440` | `89.71%` | `0.15559` | `53.5%` | `98.3%` | `99.7%` | `100.0%` |
+| **`GJR-GARCH` frozen** | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02501` | `0.02503` | `0.38405` | `-2.2906` | `-3.0564` | `90.76%` | `0.16016` | `89.3%` | `99.3%` | `99.7%` | `100.0%` |
+| **`CAViaR-AS`** *(Tier R1)* | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02543` | `0.02541` | `0.37745` | `-2.2909` | `-3.0677` | `91.08%` | `0.16248` | `88.0%` | `98.7%` | `99.3%` | `100.0%` |
+| **`QR-Ridge` (`L=60`)** *(Tier R1)* | 1 | `v241_s1_oos_c299_tier_r1_core` | `0.02569` | `0.02559` | `0.38390` | `-2.1875` | `-3.0665` | `90.40%` | `0.16315` | `60.2%` | `97.3%` | `99.7%` | `100.0%` |
 
-*Note: All 14 `v24_s1_oos_c299_*` reports verify `cal_fz0_clipped_rate = 0.0`, Basel `red_zone_share = 0.0`, `n_tickers = 299`. †`LightGBM-QR 400` lands `0.29 pp` below nominal `90%`. Clean `gamma = 0.0` `lambda_pool` sweep (`v24_s1_oos_c299_gamma0_lam*_s42`): `lam=0.0 -> 0.50 -> 0.75 -> 1.00` gives `Cov = 89.62% -> 90.08% -> 90.05% -> 89.83%`, `MPIW = 0.16041 -> 0.15559 -> 0.15318 -> 0.15076`, `DQ_L = 95.65% -> 97.21% -> 96.88% -> 94.76%`, `Z2Boot = 99.78% -> 99.55% -> 97.21% -> 93.87%`. Regenerated qualitative figures: `artifacts/runs/v24_qualitative_figs/{fig_stage1_densities,fig_stage1_fans_10d}.png`.*
-
----
-
-### Table 2 — Stage 2 Symmetric `N = 299` Matrix (`752` Continuous Days, `T+1` Execution + Daily 3M T-Bill `rf_daily` `2.40%/yr`, `5 bps`, `n_boot = 5000`)
-
-| Group (`artifacts/runs/v24_ensemble_romano_wolf_summary.json`) | Protocol (`emb` / LoRA) | `LW-Cap` SR | `Port-3` SR (TO) | `Port-3+LoRA` SR (`Δ`, `p`) | `Port-4` SR (MDD) | `Port-5` SR (MDD; `Δ vs P4`, `p`) | `p_RW` (P5 vs `LW-Cap`) | `DSR` (P5) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`GARCH-X`** (locked `5, 0.0, 10`) | `emb=23` / `val1` (4D) | `+0.221` | **`+0.166`** (`0.161`) | `+0.172` (`+0.006`, `0.503`) | `+0.154` (`12.33%`) | `+0.178` (`12.29%`; `+0.025`, `0.029`) | `0.9978` | `0.498` |
-| **`GARCH-X` Nested `Val-2`** | `emb=23` / `val1` (4D) | `+0.253` | **`+0.336`** (`0.104`) | **`+0.337`** (`+0.001`, `0.933`) | `+0.307` (**`10.54%`**) | `+0.295` (`10.72%`; `-0.012`, `0.356`) | `0.9876` | `0.582` |
-| **`PatchTST` (no news, 3-seed)** | `emb=23` / `val1` (4D) | `+0.221` | `+0.112` (`0.255`) | `+0.105` (`-0.008`, `0.437`) | `+0.117` (`15.21%`) | `+0.130` (`14.91%`; `+0.013`, `0.110`) | `0.9928` | `0.443` |
-| **`AsymHAR-Skew-t`** *(Tier R1)* | `emb=23` / no LoRA | `+0.221` | `+0.115` (`0.283`) | — | `+0.073` (`16.00%`) | — | `0.9792` *(P4)* | — |
-| **`LightGBM-QR` 400** *(Tier R1)* | `emb=23` / no LoRA | `+0.221` | `+0.092` (`0.260`) | — | `+0.049` (`15.40%`) | — | `0.9570` *(P4)* | — |
-| **`PatchTST + MSGCA` (5-seed)**‡ | `emb=0` / `val2` (neural) | `+0.181`‡ | `+0.044` (`0.280`) | `+0.220` (`+0.177`, `0.295`) | `+0.016` (`16.05%`) | `+0.300` (`12.67%`; `+0.285`, `0.143`) | `0.9816` | `0.535` |
-| **`TimeMixer + MSGCA` (5-seed)**‡ | `emb=0` / `val2` (neural) | `+0.181`‡ | `+0.170` (`0.256`) | `+0.306` (`+0.136`, `0.416`) | `+0.173` (`13.94%`) | **`+0.348`** (`12.83%`; `+0.175`, `0.353`) | `0.9738` | `0.592` |
-| **`PatchTST + MSGCA` Nested (s42)**‡ | `emb=0` / `val2` (neural) | `+0.181`‡ | `+0.206` (`0.125`) | `+0.332` (`+0.126`, `0.485`) | `+0.229` (`11.84%`) | `+0.337` (`12.88%`; `+0.109`, `0.616`) | `0.9744` | `0.589` |
-
-*Reference `1/N` (`equal_weight_1_n`, `5 bps`, `T+1 + rf_daily`): `NetSR = +0.512`, `AnnRet = +10.57%`, `Vol = 18.14%`, `MaxDD = 20.45%`, `CVaR5 = 2.51%`. Reference `T+0 + rf=0` (`5 bps`): `1/N +0.620`, `GARCH-X Port-3 +0.347` (`LWCap +0.364`), `PatchTST+MSGCA s42 Port-3 +0.336 / Port-5 +0.620` (`LWCap +0.314`). Radius-PID (`_pid`) remained numerically stable (`GARCH-X P3 +0.166`, `PatchTST+MSGCA s42 P5 +0.311`).*
-
-> **‡Mandatory Asymmetric-Protocol Disclosure (`Mode B Audit Finding #1`):** Legacy `v1_champions` (`PatchTST+MSGCA`, `TimeMixer+MSGCA`) lacked saved `embargo_predictions.pt` (`fold1_emb = 0`) and `val1_predictions.pt` (`lora_fit_split = "val2"`, `n_lora = 52–53, n_warm = 28`), and fed high-norm saved neural `h_repr` into LoRA (`r_jnt` jumps `3.2×–3.3×`, `rho = 0.953–0.969`, `MDES = 0.40–0.50`, shifting identical `LW-Cap` by `-0.040` SR from `+0.221` to `+0.181`). Newly exported `PatchTST-none`/`GARCH-X`/`AsymHAR`/`LightGBM` bundles include `emb=23` + `val1` LoRA (`n_lora = 102–103, n_warm = 126–127`, 4D forecast `h_repr`, `rho = 0.99985–0.99990`, `MDES = 0.023–0.028`). **Wave 5.4 manuscripts MUST footnote this protocol split explicitly and NEVER conflate the two LoRA regimes.**
+*Clean `gamma = 0.0` `lambda_pool` sweep (`v241_s1_oos_c299_gamma0_lam*_s42`, `PatchTST+MSGCA s42`, `mc_samples=2500`): `lam = 0.00 -> 0.25 -> 0.50 -> 0.75 -> 1.00` gives `CalWQL = 0.36997 -> 0.36798 -> 0.36649 -> 0.36554 -> 0.36518`, `FZ0_h1 = -3.1024 -> -3.1078 -> -3.1112 -> -3.1126 (peak) -> -3.1115`, `Cov = 89.62% -> 89.93% -> 90.08% -> 90.05% -> 89.83%`, `DQ_h1 = 88.6% -> 90.3% -> 92.3% -> 91.3% -> 87.3%`, `Z2_h1 = 99.7% -> 99.3% -> 99.3% -> 96.0% -> 92.3%`, confirming `lambda_pool = 0.75` as the interior optimum.*
 
 ---
 
-### Table 3 — Zero-Retrain OOD & Non-Survivor Stress Tests (`Sub-Wave 5.3C-1` Winter Report & `Sub-Wave 5.3C-2` `PIT-300`)
+### Table 2 — Stage 2 100% Symmetric `emb=23 / val1` `N = 299` Matrix (`752` Continuous Days, `T+1` Execution + Daily 3M T-Bill `rf_daily`, `5 bps` & `10 bps`, `n_boot = 5000`, Candidate-Only One-Sided `p_RW`)
 
-#### 3A. `Sub-Wave 5.3C-1` (`K = 65` Strictly Unseen OOD Panel, `0/65` Overlap with `c300`, Frozen `RobustExoScaler`)
-- **FNSPID `2020-07-02` Truncation Disclosure (`manifest_ood_53c1.json`):** Classical 2020–2023 delisted names (`CHK, WLL, FRC, SBNY, BBBY, REV, TWTR, ATVI, TIF, XLNX, CTXS, ...` — `17` distress + `15` M&A) terminate on/before `2020-07-02` (`0` OOS bars) in FNSPID. `5.3C-1` therefore evaluates `65` genuinely 2021–2023 OOS-active unseen tickers: **Bucket A** (`23` distress/Ch.11/bank-failure names incl. `PACW -55%` halted `2023-11-30`, `WMC -30%`, `FTCH, TUP, TWOU, BIG, SPWR, HTZ, CRC, VAL, CBL, NE, CVNA, PTON, BYND, ...`), **Bucket B** (`12` M&A/exits at `0%` incl. `VMW, GHL`), and **Bucket C** (`30` rank `301–400` unseen survivors).
-- **Stage 1 Zero-Shot OOS (`v24_s1_oos_ood53c1_*`):**
-  - Full `K=65`: `PatchTST-none (s42)` `CalCRPS = 0.037113`, `Cov = 90.41%`, `Z2Boot = 95.38%`; `GARCH-X` `0.037323`, `90.45%`, `95.38%`; `AsymHAR` `0.037080`, `89.93%`.
-  - **Bucket A (Distress, `23` names):** `PatchTST-none` `CalCov = 89.92%–90.19%`, `mean_spread_h10 = 0.1294` (`1.92×` Bucket C `0.0673`; `2.42×` Bucket B `0.0534`). Unconstrained inverse-spread-variance signal diagnostic (`pre_halt_deallocation_summary.json`): Bucket A share drops `35.57% -> 1.39%` (`25.6×` de-allocation; caveat: unconstrained proxy concentrates `92.13%` in low-vol Bucket B, whereas Stage 2 SOCP enforces `w_max = 5%`).
-- **Stage 2 Stress Backtest (`T+1 + rf_daily`, `5 bps`, `9` Fold-3 exit events incl. `PACW -55%`, `WMC -30%`):**
+| Group (`v241_ensemble_romano_wolf_summary.json`) | Seeds | `LW-Cap` SR | `Port-3` SR (`5 bps`) | `Port-3` SR (`10 bps`) | `Port-3` TO / MDD | `Port-3+LoRA` SR (`p_2s` vs P3) | `Port-4` SR (MDD) | `Port-5` SR (MDD; `p_2s` vs P4) | `p_RW` vs `LW-Cap` (`P3` / `P5`) | `DSR` (`P3` / `P5`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`TimeMixer + MSGCA`** | 5 | `+0.221` | **`+0.202 ± 0.039`** | `+0.100` | `0.257` / `18.8%` | `+0.103` (`0.087`) | **`+0.191`** (`14.1%`) | `+0.155` (`14.7%`; `0.503`) | `0.6647` / `0.6767` | `0.584` / `0.553` |
+| **`GARCH-X` (frozen)** | 1 | `+0.221` | `+0.166` | **`+0.102`** | **`0.161`** / `18.9%` | `+0.172` (`0.500`) | `+0.153` (**`12.3%`**) | **`+0.178`** (**`12.3%`**; `0.030`) | `0.7131` / `0.6831` | `0.595` / `0.603` |
+| **`CAViaR-AS`** *(Tier R1)* | 1 | `+0.221` | `+0.136` | `+0.040` | `0.242` / `21.3%` | — | `+0.179` (`13.4%`) | — | `0.6731` / `0.6693`† | `0.573` / `0.601`† |
+| **`AsymHAR-Skew-t`** *(Tier R1)* | 1 | `+0.221` | `+0.115` | `+0.003` | `0.283` / `18.8%` | — | `+0.073` (`16.0%`) | — | `0.7580` / `0.7634`† | `0.565` / `0.536`† |
+| **`PatchTST` (no news)** | 5 | `+0.221` | `+0.108 ± 0.019` | `+0.007` | `0.256` / `19.9%` | `+0.135` (`0.634`) | `+0.110` (`15.3%`) | `+0.095` (`16.8%`; `0.839`) | `0.7822` / `0.7822` | `0.555` / `0.546` |
+| **`PatchTST + MSGCA`** | 5 | `+0.221` | `+0.105 ± 0.030` | `-0.008` | `0.281` / `19.0%` | `+0.176` (`0.130`) | `+0.069` (`15.6%`) | `+0.108` (`15.8%`; `0.549`) | `0.7900` / `0.7738` | `0.526` / `0.528` |
+| **`LightGBM-QR` 400 (`multimodal`)** | 1 | `+0.221` | `+0.103` | `+0.000` | `0.261` / `19.1%` | — | `+0.054` (`15.4%`) | — | `0.7774` / `0.7898`† | `0.555` / `0.522`† |
+| **`LightGBM-QR` 400 (`volmacro`)** | 1 | `+0.221` | `+0.092` | `-0.011` | `0.260` / `19.4%` | — | `+0.049` (`15.4%`) | — | `0.7914` / `0.8034`† | `0.550` / `0.521`† |
+| **`PatchTST + MSGCA` Nested `Val-2`** | 1 | `+0.221` | **`+0.240`** | `+0.191` | `0.126` / `17.3%` | `+0.214` (`0.713`) | `+0.206` (`11.7%`) | `+0.216` (`11.3%`; `0.881`) | `0.6049` / `0.6461` | `0.640` / `0.625` |
+| **`GARCH-X` Nested `Val-2`** | 1 | `+0.253` | **`+0.335`** | **`+0.301`** | **`0.104`** / **`16.2%`** | **`+0.336`** (`0.921`) | **`+0.307`** (**`10.5%`**) | **`+0.295`** (`10.7%`; `0.352`) | `0.4597` / `0.4615` | `0.694` / `0.670` |
 
-| Strategy (`OOD 5.3C-1`, `K=65`, `5 bps`) | NetSR | AnnRet | AnnVol | MaxDD | CVaR (5%) | Avg TO |
-|---|---:|---:|---:|---:|---:|---:|
-| **`1/N` (`equal_weight_1_n`)** | `-0.249` | `-7.34%` | `26.32%` | `46.96%` | `3.48%` | `0.030` |
-| **`LW-Cap`** | `+0.130` | `+3.27%` | `15.41%` | `27.72%` | `2.24%` | `0.044` |
-| **`PatchTST-none` (3-seed) `Port-4`** | `-0.029` | **`+1.48%`** | `11.04%` | **`20.20%`** | `1.56%` | `0.148` |
-| **`GARCH-X` `Port-4`** | **`+0.000`** | **`+1.84%`** | **`10.75%`** | **`19.03%`** | **`1.54%`** | `0.104` |
-
-#### 3B. `Sub-Wave 5.3C-2` (`PIT-300` Counterfactual: `218` Survivor Overlap + `82` Excluded Fold-1 Tickers)
-- **Exit Taxonomy (`exit_taxonomy_pit300.json`):** `218` `survivor_overlap`, `62` `fnspid_csv_gap`, `11` `ma_buyout`, `7` `ticker_rename`, `2` `distress_bankruptcy` (`WLL, CHK`).
-- **Non-Null `abs_delta` (`artifacts/runs/pit_300/pit300_survivorship_delta.json`):** `survivor_mean_loss = 0.023068`, `point_in_time_masked_mean_loss = 0.023059`, `excluded82_active_mean_loss = 0.021044`, **`abs_delta = 9.05e-6` (`-0.039%`)**, `n_valid_obs_excluded82 = 710` (driven solely by `VMW` — the single excluded Fold-1 ticker active in FNSPID 2021–2023; the other `81/82` terminate by `2020-07-02`).
-- **Stage 2 `PIT-300` (`5 bps`, `T+1 + rf_daily`):** `1/N` `+0.545`, `LW-Cap` `+0.411/+0.414`, `PatchTST-none Port-4` `+0.266` (`MDD 14.48%`), `GARCH-X Port-4` `+0.345` (`MDD 12.11%`) / `Port-5` `+0.360`. Higher SR than `Survivor-299` reflects narrowing active membership to `218` pre-2020 top-liquidity mega-caps + `VMW`, confirming why `5.3C-1` is required to stress-test actual 2021–2023 financial distress.
+*†For non-LoRA rows, the second `p_RW` / `DSR` entry refers to `Port-4`. Reference baselines (`5 bps`, `T+1 + rf_daily`): `1/N` (`equal_weight_1_n`) `NetSR = +0.512`, `MaxDD = 20.5%`, `CVaR5 = 2.51%`, `TO = 0.021`; `LW-Cap` `NetSR = +0.221`, `MaxDD = 14.9%`, `CVaR5 = 1.69%`, `TO = 0.087`; `EWMA20 Risk Parity` `+0.328` (`MDD = 19.2%`, `CVaR5 = 2.17%`); `Hist MinCVaR Cap` `+0.186` (`MDD = 22.4%`).*
 
 ---
 
-## Rejected Alternatives
+### Table 3 — Multimodal Zero-Shot OOD & Distress Stress Tests (`Sub-Wave 5.3C-1` `K = 65` & `Sub-Wave 5.3C-2` `PIT-300`)
 
-- **Local CPU Experiment Execution:** Rejected after a local laptop OOM crash terminated `quickshell` + IDE; 100% of runs moved to Colab Ultra with incremental harvesting.
-- **Full `Tier R3` Neural GPU Retrain:** Rejected (`0` justification from pre-submission audit; `Tier R0/R1/OOD` + `PatchTST-none` 9-job retrain solved all symmetric & OOD requirements at `7.18 CU`).
-- **Conflating `v1_champions` `val2` Neural-`h_repr` LoRA with `val1` 4D-`h_repr` LoRA:** Rejected by Mode B audit (`#42`); separated transparently in Table 2 and deferred `v1_champions` `val1`/`embargo` CPU export to `GATE-5B`.
+#### 3A. `Sub-Wave 5.3C-1` (`K = 65` Unseen Stratified Panel with FinBERT News Bags, Frozen `RobustExoScaler`, `B4`-Fixed 2D Masks)
+- **Stage 1 Zero-Shot Multimodal OOS (`v241_s1_oos_ood53c1_multimodal` & `v241_s1_oos_ood53c1_bucket_{a,b,c}`, `mc_samples = 2500`):**
+
+| Model (`s42`) | Full `K=65` `CalCRPS` / `CalWQL` / `FZ0_h1` | **Bucket A (`23` Bankrupt/Distress)** `CalWQL` / `FZ0_h1` / `Cov` | **Bucket B (`12` M&A)** `CalWQL` / `FZ0_h1` | **Bucket C (`30` Unseen Survivors)** `CalWQL` / `FZ0_h1` |
+|---|---:|---:|---:|---:|
+| **`PatchTST + MSGCA`** | `0.03720` / **`0.38774`** / **`-2.8178`** | **`0.40020`** / **`-2.2473`** / **`89.91%`** | `0.38829` / `-3.3852` | **`0.36908`** / `-3.0233` |
+| **`TimeMixer + MSGCA`** | `0.03720` / `0.38803` / `-2.8170` | `0.40130` / `-2.2401` / `89.70%` | **`0.38694`** / **`-3.4006`** | `0.36916` / `-3.0219` |
+| **`PatchTST` (no news)** | `0.03721` / `0.38849` / `-2.8101` | `0.40120` / `-2.2383` / `89.97%` | `0.38871` / `-3.3844` | `0.36984` / `-3.0136` |
+| **`GARCH-X` (frozen)** | `0.03737` / `0.39053` / `-2.8122` | `0.40307` / `-2.2399` / `90.17%` | `0.39192` / `-3.3606` | `0.36977` / **`-3.0258`** |
+| **`AsymHAR-Skew-t`** | **`0.03715`** / `0.39076` / `-2.7772` | `0.40272` / `-2.2173` / `89.78%` | `0.39291` / `-3.2830` | `0.37290` / `-2.9991` |
+
+- **Stage 2 `OOD 5.3C-1` Stress Backtest (`T+1 + rf_daily`, `5 bps`, Shumway `-30%/-55%` distress vs `0%` M&A, unified `B6` `T+1` delisting settlement):**
+  - `1/N`: `NetSR = -0.249`, `MaxDD = 46.96%`, `CVaR5 = 3.48%` | `LW-Cap`: `NetSR = +0.130`, `MaxDD = 27.72%`, `CVaR5 = 2.24%`.
+  - Baseline `PatchTST+MSGCA` (3-seed): `Port-3 = -0.184` (`MDD 29.0%`), `Port-4 = -0.025` (`MDD 20.2%`), **`Port-5 = +0.011` (`MDD 19.2%`)**.
+  - Baseline `TimeMixer+MSGCA` (`s42`): `Port-3 = -0.190` (`MDD 31.0%`), `Port-4 = -0.029` (`MDD 21.2%`).
+  - Baseline `PatchTST-none` (`s42`): `Port-3 = -0.168` (`MDD 27.6%`), `Port-4 = -0.079` (`MDD 21.4%`), `Port-5 = -0.028` (`MDD 20.4%`).
+  - Baseline `GARCH-X`: `Port-3 = -0.066` (`MDD 27.1%`), `Port-4 = -0.009` (`MDD 19.0%`), `Port-5 = -0.014` (`MDD 19.2%`).
+  - *Note: Adding `Track 06 T2` (`Event-Gated EWMA`, [ADR-025](ADR-025-track06-thesis-extensions.md)) lifts `TimeMixer+MSGCA` to **`Port-3 = -0.051` / `Port-4 = +0.071` (`MDD 18.4%`)** and `T2+T3` to **`Port-3 = -0.058` / `Port-4 = +0.049` (`MDD 18.4%`)**, outperforming `GARCH-X` on both Sharpe and drawdown under live bankruptcy shocks.*
+
+#### 3B. `Sub-Wave 5.3C-2` (`PIT-300` Counterfactual with Multimodal `PatchTST+MSGCA`)
+- **Stage 1 Multimodal `PIT-300` (`v241_s1_oos_pit300_multimodal`):** `PatchTST+MSGCA s42` `CalCRPS = 0.02434`, `CalWQL = 0.36490`, `FZ0_h1 = -3.1207` vs `PatchTST-none` `0.02436 / 0.36605 / -3.1107` and `GARCH-X` `0.02440 / 0.36557 / -3.1202`.
+- **Non-Null `abs_delta` (`artifacts/runs/pit_300/v241_pit300_survivorship_delta.json`):** `survivor_mean_loss = 0.023055`, `point_in_time_masked_mean_loss = 0.023046`, **`abs_delta = 8.94e-06` (`-0.039%`)** (driven by `VMW` as `81/82` excluded Fold-1 tickers terminate in FNSPID by `2020-07-02`).
+- **Stage 2 `PIT-300` (`5 bps`, `T+1 + rf_daily`, `LW-Cap = +0.411`):** `PatchTST+MSGCA s42` `Port-3 = +0.236`, `Port-4 = +0.268` (`MDD 13.9%`), `Port-5 = +0.283` (`MDD 13.9%`); `GARCH-X` `Port-3 = +0.324`, `Port-4 = +0.345` (`MDD 12.1%`), `Port-5 = +0.360` (`MDD 12.1%`).
 
 ---
 
-## Verification Results
+## Compute Accounting, Google Drive Backups & Verification
 
-- `uv run ruff check .`: **PASS (`0` errors)**
-- `uv run mypy src/ --explicit-package-bases`: **PASS (`0` errors across `57` source files)**
-- `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 timeout 240 uv run pytest -q --tb=short`: **PASS (`167 passed in 74.43s`)**
-- Mode B Post-Experiment Audit (`Gemini Neon (High)` auditor `#42`): **`76/76` `v24_*` `summary.json` files `status="ok"`, `nan_detected=False`**; Strict No-Paper-Fixes Firewall **PASS (`0` unauthorized edits to `paper/vak_k1_ru/`, `paper/diplom_v3_ru/`, `docs/report/`, `README.md`, `AGENTS.md`)**.
-- Colab Teardown Verification: `colab stop -s v24-highmem && colab sessions && colab usage` -> **`Active assignments: 0`, `Usage rate: 0.00/hr`, `1368.56 / 1375.74 CU` (`0.52%` consumed)**.
-
----
-
-## Consequences & Deferred Items Ledger (`GATE-5A` vs `GATE-5B`)
-
-- **`GATE-5A` (Winter Supervisor Report, VAK K1 `v2.4`, MIPT Thesis `v2.4`):** **GO for Wave 5.4** using `ADR-024` tables + `artifacts/runs/v24_*`, provided manuscripts enforce Pivot Rules #1–#3 and include the 3 mandatory disclosures (legacy `v1_champions` `emb=0 / val2-LoRA` asymmetry, `25.6×` unconstrained inverse-spread-variance diagnostic label, and `PIT-300` `VMW`-only `710`-obs boundary).
-- **`GATE-5B` (ACM ICAIF / TMLR — Deferred Follow-Up Ledger):**
-  1. Export `val1_predictions.pt` + `embargo_predictions.pt` for `v1_champions` (`PatchTST+MSGCA`, `TimeMixer+MSGCA`) on Colab (`0 GPU-hr` if checkpoints are available, or lightweight retrain) to achieve strict `emb=23 / val1-LoRA` symmetry.
-  2. Run `v24` `N=299` `CAViaR-AS` direct-$h$ (vectorized/parallelized on Colab High-RAM) and `400`-tree `lgbm_qr_multimodal` (`mc > 0` 5D text SVD-PCA).
-  3. Execute Wave 5.5 (`Tier R2`): `0-GPU` `D-1` (`--shift-news-days 1`) FNSPID `00:00:00 UTC` shift bound + optional `3`-seed `PatchTST+MSGCA` (`D-1`) and `TimeXer+MSGCA` (`OGM-GE` scale-normalized CRPS) GPU retrains on Colab GPU.
-  4. Run final Dual-Track `/venue-review` (`>= 4.0/5`) + `/14-reviewer-gate` prior to English submission.
+- **Local Verification (`fix/v24-unified-remediation`):** `uv run ruff check .` (**`0` errors**), `uv run mypy src/ scripts/pod_sync_ssh.py --explicit-package-bases` (**`0` errors across `59` files**), `pytest -q` (**`206 passed`**).
+- **Run Audit:** `123 / 123` `v241_*` & `t06_*` experiment `summary.json` files verified `status == "ok"` (`136` total dirs incl. `12` wave wrappers + `1` fig dir), `87 / 87` JSON reports (`21` Stage 1 + `66` Stage 2) have `0` `NaN`/`Inf`, `0` edits to manuscripts/`README.md`/`AGENTS.md`.
+- **Colab Ultra Accounting:** `B_start = 1368.56 CU`, `B_end = 1349.24 CU`, **`CU_used = 19.32 CU` (`1.41%` of balance; `17.7×` below `25%` cap)**; session `v241-b2b` terminated (`Active assignments: 0`, `Usage rate: 0.00/hr`).
+- **Google Drive Permanent Checkpoint Archives (`DecisionForecast/artifacts/runs/`, folder `1CcyZmox12wigHVlHuwUEQ_4KWFphR5AN`):**
+  1. `runpod_recovered_stage1_matrix_checkpoints.tar.gz` (`214.0 MB`, ID `1xYgIa281anOVStgLlAp-A7Xt8w8Wf_Sv`) — all historical RunPod `stage1_matrix` `best.pt` weights.
+  2. `v241_t3_t4_checkpoints.tar.gz` (`29 MB`, ID `16iGBxoiGtNNamSvVO7XXBL1464CsTYMe`) — all 18/18 `Track 06` `T3`/`T4` checkpoints + `frozen_exo_scaler.json`.
+  3. `v241_r2_partial_f1_f2_checkpoints.tar.gz` (`12 MB`, ID `1FQJvDZGFSkeBCPxHK2fdCFgf4RSQB-sS`) — 9/18 `Tier R2` checkpoints (Fold 1 `TimeXer+MSGCA` & Native `D-1`, Fold 2 `TimeXer+MSGCA`).
+- **RunPod Advisory:** All RunPod `lidzq527gt9c1u` workloads finished and were harvested/backed up; `~/.runpod/config.toml` holds a read-only API key (`podStop` returned `Unauthorized`), so manual Stop in the RunPod Console is flagged in `docs/NEXT_STEP.md`.
