@@ -323,8 +323,10 @@ def audit_stitched_oos_model(
     rate_keys = ("left_lr_uc_pass_rate", "right_lr_uc_pass_rate", "left_lr_cc_pass_rate", "right_lr_cc_pass_rate", "left_dq_oos_pass_rate", "right_dq_oos_pass_rate", "left_z2_pass_rate", "left_z2_boot_pass_rate")
     accum: dict[str, list[float]] = {k: [] for k in rate_keys}
     z2_means: list[float] = []
+    z2_boot_medians: list[float] = []
     no_accum: dict[str, list[float]] = {"left_z2_nonoverlap_pass_rate": [], "left_z2_nonoverlap_boot_pass_rate": []}
     z2_no_means: list[float] = []
+    z2_no_med_ps: list[float] = []
 
     for h in anchor_horizons:
         h_int = int(h)
@@ -334,9 +336,11 @@ def audit_stitched_oos_model(
         counts = {k: 0 for k in rate_keys}
         n_eval = 0
         z2_h: list[float] = []
+        z2_boot_p_h: list[float] = []
         no_counts = {"left_z2_nonoverlap_pass_rate": 0, "left_z2_nonoverlap_boot_pass_rate": 0}
         n_eval_no = 0
         z2_no_h: list[float] = []
+        z2_no_med_p_h: list[float] = []
         for k in range(n_tickers):
             mk = vm[:, k] & np.isfinite(targets[:, k, hi]) & np.isfinite(lc[:, k, hi]) & np.isfinite(uc[:, k, hi]) & np.isfinite(esc[:, k, hi])
             if int(np.sum(mk)) < 2:
@@ -354,6 +358,8 @@ def audit_stitched_oos_model(
             z2_l = _et.acerbi_szekely_z2(yk, lk, esk, beta=beta, horizon=h_int, hac_mode=hac_mode, fold_boundaries=mk_bounds, n_boot=mc_samples, seed=ts)
             counts["left_z2_pass_rate"] += int(float(z2_l["p_value"]) >= _PASS_RATE_ALPHA)
             counts["left_z2_boot_pass_rate"] += int(float(z2_l["z2_boot_pvalue"]) >= _PASS_RATE_ALPHA)
+            if math.isfinite(z2_bp := float(z2_l["z2_boot_pvalue"])):
+                z2_boot_p_h.append(z2_bp)
             if math.isfinite(z2_st := float(z2_l["statistic"])):
                 z2_h.append(z2_st)
             if h_int > 1 and int(yk.size) >= h_int + 1:
@@ -364,6 +370,8 @@ def audit_stitched_oos_model(
                 n_eval_no += 1
                 no_counts["left_z2_nonoverlap_pass_rate"] += int(float(z2_no["p_value"]) >= _PASS_RATE_ALPHA)
                 no_counts["left_z2_nonoverlap_boot_pass_rate"] += int(float(z2_no["z2_boot_pvalue"]) >= _PASS_RATE_ALPHA)
+                if math.isfinite(z2_no_mp := float(z2_no["median_boot_pvalue"])):
+                    z2_no_med_p_h.append(z2_no_mp)
                 if math.isfinite(z2_no_st := float(z2_no["statistic"])):
                     z2_no_h.append(z2_no_st)
 
@@ -376,6 +384,10 @@ def audit_stitched_oos_model(
         out[f"left_z2_mean_h{h_int}"] = z2_m
         if z2_h:
             z2_means.append(z2_m)
+        z2_bp_med = float(np.median(z2_boot_p_h)) if z2_boot_p_h else 0.0
+        out[f"left_z2_boot_median_p_h{h_int}"] = z2_bp_med
+        if z2_boot_p_h:
+            z2_boot_medians.append(z2_bp_med)
         if h_int > 1:
             for rk, cnt_no in no_counts.items():
                 rate_no = (cnt_no / float(n_eval_no)) if n_eval_no > 0 else 0.0
@@ -385,16 +397,23 @@ def audit_stitched_oos_model(
             out[f"left_z2_nonoverlap_mean_h{h_int}"] = z2_no_m
             if z2_no_h:
                 z2_no_means.append(z2_no_m)
+            z2_no_mp_med = float(np.median(z2_no_med_p_h)) if z2_no_med_p_h else 0.0
+            out[f"left_z2_nonoverlap_median_p_h{h_int}"] = z2_no_mp_med
+            if z2_no_med_p_h:
+                z2_no_med_ps.append(z2_no_mp_med)
 
     for rk, vals in accum.items():
         if vals:
             out[rk] = float(np.mean(vals))
     out["left_z2_mean"] = float(np.mean(z2_means)) if z2_means else 0.0
+    out["left_z2_boot_median_p"] = float(np.mean(z2_boot_medians)) if z2_boot_medians else 0.0
     for rk, vals in no_accum.items():
         if vals:
             out[rk] = float(np.mean(vals))
     if z2_no_means:
         out["left_z2_nonoverlap_mean"] = float(np.mean(z2_no_means))
+    if z2_no_med_ps:
+        out["left_z2_nonoverlap_median_p"] = float(np.mean(z2_no_med_ps))
     return out
 
 

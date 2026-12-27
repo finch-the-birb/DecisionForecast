@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -508,12 +509,14 @@ def acerbi_szekely_z2_nonoverlapping(
     seed: int = 42, combination_mode: CombinationMode = "hommel",
     fold_boundaries: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Du & Escanciano (2017) non-overlapping stride-``h`` Acerbi-Szekely ``Z2`` ES backtest.
+    """Stride-``h`` non-overlapping subsampling of Acerbi & Székely (2014) ``Z2`` ES backtest.
 
-    Partitions ``(y, var_q, es_pos)`` into ``h`` disjoint stride-``h`` subseries so
-    multi-step forecast errors are non-overlapping, runs ``acerbi_szekely_z2`` per offset
-    with ``lags=0`` and ``block_len=1`` (by default), and combines offset p-values via
-    ``combination_mode`` (also reporting median p-values and mean ``Z2``).
+    Partitions ``(y, var_q, es_pos)`` into ``h`` disjoint stride-``h`` phase-offset
+    subseries so multi-step forecast errors are non-overlapping, runs ``acerbi_szekely_z2``
+    per offset with ``lags=0`` and ``block_len=1`` (by default), and combines offset
+    p-values across phase offsets via Hommel (1983), Simes (1986), or Wilson (2019) HMP
+    (controlled by ``combination_mode``; also reporting ``median_p_value``,
+    ``median_boot_pvalue``, and mean ``Z2``).
     """
     b = _validate_beta(beta)
     h_int = int(horizon)
@@ -699,6 +702,7 @@ def panel_bregman_clark_west(
     horizon: int = 1, valid_mask: np.ndarray | None = None,
     hac_mode: HACMode = "auto_nw94", lags: int | None = None,
     fold_boundaries: Sequence[int] | None = None,
+    allow_nested_population_null: bool = False,
 ) -> dict[str, float]:
     """One-sided nested proper-score / Bregman Clark-West (2007) predictive ability test.
 
@@ -710,6 +714,14 @@ def panel_bregman_clark_west(
       - ``loss_type="crps"`` requires ``quantiles`` and ``pred_a`` / ``pred_b`` shaped
         ``[*loss.shape, Q]``, computing the exact integrated Bregman divergence
         ``int (F_a(z) - F_b(z))^2 dz`` on sorted merged quantile knots.
+
+    .. warning::
+       For ``loss_type="crps"``, the ``+D_CRPS(F_a || F_b)`` adjustment is theoretically
+       valid ONLY under expanding-window, correctly specified nested population nulls
+       (``F_b = F_t^*``, Clark & West 2007) and biases finite/rolling-window misspecified
+       comparisons (Giacomini & White 2006; Patton 2020). Unless
+       ``allow_nested_population_null=True`` is explicitly passed, calling this function
+       with ``loss_type="crps"`` emits a ``UserWarning``.
     """
     if loss_type not in VALID_BREGMAN_LOSS_TYPES:
         raise ValueError(f"Unsupported loss_type {loss_type!r}; expected one of {VALID_BREGMAN_LOSS_TYPES}")
@@ -740,6 +752,17 @@ def panel_bregman_clark_west(
             adj_arr = _crps_quantile_bregman_divergence(pa, pb, quantiles)
     else:
         adj_arr = np.zeros_like(a_arr, dtype=np.float64)
+
+    if loss_type == "crps" and not allow_nested_population_null:
+        warnings.warn(
+            "panel_bregman_clark_west(loss_type='crps'): the +D_CRPS(F_a || F_b) adjustment "
+            "is theoretically valid ONLY under expanding-window, correctly specified nested "
+            "population nulls (F_b = F_t^*; Clark & West 2007) and biases finite/rolling-window "
+            "misspecified comparisons (Giacomini & White 2006; Patton 2020). "
+            "Pass allow_nested_population_null=True to acknowledge this assumption.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     d_cw, remapped_bounds = _cross_sectional_diff_with_keep(b_arr + adj_arr, a_arr, valid_mask, fold_boundaries)
     d_raw, _ = _cross_sectional_diff_with_keep(b_arr, a_arr, valid_mask, None)

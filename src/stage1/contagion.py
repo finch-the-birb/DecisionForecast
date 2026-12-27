@@ -29,8 +29,10 @@ def compute_cross_sectional_context(
     """Compute strictly causal permutation-invariant cross-sectional statistics ``[B, 5]``.
 
     Stats computed across active tradable tickers at origin bar ``t = L - 1`` (never peeking
-    past ``L - 1``):
-      0. Cross-sectional median return.
+    past ``L - 1``). ``x_endo[:, :, :, endo_ret_idx]`` returns are expected to be
+    standardized return shocks (RevIN-normalized / standardized scale rather than raw
+    unscaled returns):
+      0. Cross-sectional median standardized return shock.
       1. Cross-sectional IQR (``q75 - q25``).
       2. 5%-left-tail market crash quantile (``q05``).
       3. Fraction of active tickers with ``r_{L-1} <= -2 * sigma_window``.
@@ -181,8 +183,10 @@ class CrossAssetContagionBlock(nn.Module):
         safe_mask = mask.clone()
         safe_mask[:, 0] = safe_mask[:, 0] | (~row_has_valid)
 
-        # Zero out invalid ticker states so NaN/extreme values can never leak through attention.
-        h_clean = torch.where(mask.unsqueeze(-1), h_repr, torch.zeros_like(h_repr))
+        # Sanitize non-finite values before torch.where so 0 * NaN never poisons backward gradients
+        # for direct callers outside SynchronizedPanelDataset.
+        h_safe = torch.nan_to_num(h_repr, nan=0.0, posinf=0.0, neginf=0.0)
+        h_clean = torch.where(mask.unsqueeze(-1), h_safe, torch.zeros_like(h_safe))
         inducing = self.inducing_points.to(device=h_repr.device, dtype=h_repr.dtype).expand(bsz, -1, -1)
         h_ind = self.mab_ind(inducing, h_clean, key_padding_mask=~safe_mask)
         isab_out = self.mab_out(h_clean, h_ind)
@@ -195,7 +199,7 @@ class CrossAssetContagionBlock(nn.Module):
         active_out = (mask & row_has_valid.unsqueeze(1)).unsqueeze(-1).to(dtype=h_repr.dtype)
         delta = (isab_out + cs_ctx) * active_out
         gate = torch.tanh(self.alpha_cs).to(device=h_repr.device, dtype=h_repr.dtype)
-        return h_repr + gate * delta
+        return h_safe + gate * delta
 
 
 __all__ = ["CS_CONTEXT_DIM", "CrossAssetContagionBlock", "compute_cross_sectional_context"]

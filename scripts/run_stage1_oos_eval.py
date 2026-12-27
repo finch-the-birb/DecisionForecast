@@ -574,6 +574,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tail-mode", choices=_TAIL_SHIFT_MODES, default="flat", help="Tail quantile shift rule (flat, proportional, endpoint_only, left_tail_smooth).")
     parser.add_argument("--hac-mode", choices=VALID_HAC_MODES, default="auto_nw94", help="HAC lag rule for DM/GW/Z2 (default: auto_nw94).")
     parser.add_argument("--no-hln-adjust", action="store_true", help="Disable Harvey-Leybourne-Newbold finite-sample DM scaling.")
+    parser.add_argument(
+        "--pareto-tail",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Pareto left-tail secondary ES/FZ0 diagnostics flag (default: --pareto-tail).",
+    )
     parser.add_argument("--data-root", type=Path, default=None, help="Optional FNSPID data root for anchor_gjr_sigma or ewma_shared reconstruction.")
     parser.add_argument("--panel-cache-dir", type=Path, default=None, help="Optional directory override for panel cache .npz files (e.g. OOD caches).")
     parser.add_argument("--panel-cache-pattern", default=None, help="Optional format template for panel cache .npz paths ({ticker_set}, {fold_id}).")
@@ -755,6 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hac_mode=args.hac_mode, hln_adjust=not bool(args.no_hln_adjust), aci_gamma_grid=aci_grid_out,
             combination_mode=args.combination_mode, gamma=float(args.gamma), window_size=int(args.window_size),
             calibration_mode=str(args.calibration_mode), excluded_tickers=excluded_tickers,
+            pareto_tail=bool(args.pareto_tail),
         )
         ref_metrics = report["models"][reference_model]
         log.info(
