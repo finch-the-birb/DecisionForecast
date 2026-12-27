@@ -281,7 +281,7 @@ def apply_event_gated_ewma_scale(
     lambda_max: float = 0.90,
     lambda_min: float = 0.15,
     kappa: float = 3.0,
-    delta0: float = 0.15,
+    delta0: float = 0.25,
     news_boost: float = 0.50,
     msg_count: np.ndarray | torch.Tensor | None = None,
     valid_mask: np.ndarray | None = None,
@@ -289,9 +289,10 @@ def apply_event_gated_ewma_scale(
 ) -> np.ndarray:
     """Apply strictly causal event/jump-gated adaptive EWMA filtering to conditional scales ``[T, N]``.
 
-    Track 06 Extension T2:
-        z_jump = max(0, (sigma_raw[t,k] - sigma_filt[t-1,k]) / max(sigma_filt[t-1,k], floor) - delta0)
-                 + news_boost * 1[msg_count[t,k] > 0] * 1[sigma_raw[t,k] > sigma_filt[t-1,k]]
+    Track 06 Extension T2 (v2.4.2 unbiased log-symmetric gate):
+        abs_log_jump = |log(max(sigma_raw[t,k], floor) / max(sigma_filt[t-1,k], floor))|
+        z_jump = max(0, abs_log_jump - delta0)
+                 + news_boost * 1[msg_count[t,k] > 0] * 1[abs_log_jump > delta0]
         lambda[t,k] = max(lambda_min, lambda_max * exp(-kappa * z_jump))
         sigma_filt[t,k] = lambda[t,k] * sigma_filt[t-1,k] + (1 - lambda[t,k]) * sigma_raw[t,k]
     """
@@ -358,12 +359,12 @@ def apply_event_gated_ewma_scale(
                 initialized[first_t] = True
             if np.any(upd_t):
                 prev_u = state[upd_t]
-                raw_u = s_t[upd_t]
+                raw_u = np.maximum(s_t[upd_t], floor)
                 denom_u = np.maximum(prev_u, floor)
-                rel_jump = (raw_u - prev_u) / denom_u
-                z_jump = np.maximum(0.0, rel_jump - delta0_f)
+                abs_log_jump = np.abs(np.log(raw_u / denom_u))
+                z_jump = np.maximum(0.0, abs_log_jump - delta0_f)
                 if has_news is not None and boost_f > 0.0:
-                    news_u = has_news[t, upd_t] & (raw_u > prev_u)
+                    news_u = has_news[t, upd_t] & (abs_log_jump > delta0_f)
                     z_jump = z_jump + boost_f * news_u.astype(np.float64)
                 lam_u = np.maximum(lam_min, lam_max * np.exp(-kappa_f * z_jump))
                 state[upd_t] = lam_u * prev_u + (1.0 - lam_u) * raw_u
@@ -394,7 +395,7 @@ def extract_stage1_funnel_inputs(
     jump_gate_lambda_max: float = 0.90,
     jump_gate_lambda_min: float = 0.15,
     jump_gate_kappa: float = 3.0,
-    jump_gate_delta0: float = 0.15,
+    jump_gate_delta0: float = 0.25,
     jump_gate_news_boost: float = 0.50,
     msg_count: np.ndarray | torch.Tensor | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

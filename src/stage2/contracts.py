@@ -121,7 +121,7 @@ class Stage2Config:
     jump_gate_lambda_max: float = 0.90
     jump_gate_lambda_min: float = 0.15
     jump_gate_kappa: float = 3.0
-    jump_gate_delta0: float = 0.15
+    jump_gate_delta0: float = 0.25
     jump_gate_news_boost: float = 0.50
     mu_shrink_c: float = 0.25
     n_factors: int = 10

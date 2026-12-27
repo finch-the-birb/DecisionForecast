@@ -510,30 +510,35 @@ def test_t2_event_gated_ewma_causality_quiet_and_jump() -> None:
     out_fut = apply_event_gated_ewma_scale(sig_fut, msg_count=mc_fut)
     np.testing.assert_array_equal(out_orig[:11], out_fut[:11])
 
-    # Quiet regime (moves <= delta0=0.15, no news) matches constant EWMA(lambda_max=0.90) bit-exact!
+    # Quiet regime (|log(raw/prev)| <= delta0=0.25, no news) matches constant EWMA(lambda_max=0.90) bit-exact!
     sig_quiet = np.full((15, 2), 0.020, dtype=np.float64)
-    sig_quiet[5:, 0] = 0.022  # +10% < 15% deadband
-    sig_quiet[8:, 1] = 0.017  # -15% downward move
-    g_quiet = apply_event_gated_ewma_scale(sig_quiet, lambda_max=0.90, lambda_min=0.15, kappa=3.0, delta0=0.15, news_boost=0.50)
+    sig_quiet[5:, 0] = 0.022  # |log(1.10)| ~= 0.095 < 0.25 deadband
+    sig_quiet[8:, 1] = 0.017  # |log(0.85)| ~= 0.163 < 0.25 deadband
+    g_quiet = apply_event_gated_ewma_scale(sig_quiet, lambda_max=0.90, lambda_min=0.15, kappa=3.0, delta0=0.25, news_boost=0.50)
     e_quiet = apply_causal_ewma_scale(sig_quiet, ewma_lambda=0.90)
     np.testing.assert_allclose(g_quiet, e_quiet, rtol=0.0, atol=1e-15)
 
     # Jump day: 3x volatility spike resets memory immediately vs sluggish constant EWMA(0.90)
     sig_jump = np.full((12, 1), 0.02, dtype=np.float64)
     sig_jump[6, 0] = 0.06
-    g_jump = apply_event_gated_ewma_scale(sig_jump, lambda_max=0.90, lambda_min=0.15, kappa=3.0, delta0=0.15, news_boost=0.0)
+    g_jump = apply_event_gated_ewma_scale(sig_jump, lambda_max=0.90, lambda_min=0.15, kappa=3.0, delta0=0.25, news_boost=0.0)
     e_jump = apply_causal_ewma_scale(sig_jump, ewma_lambda=0.90)
-    # lambda_t = max(0.15, 0.90 * exp(-3 * (2.0 - 0.15))) = 0.15
+    # lambda_t = max(0.15, 0.90 * exp(-3 * (log(3) - 0.25))) = 0.15
     assert g_jump[6, 0] == pytest.approx(0.15 * 0.02 + 0.85 * 0.06, abs=1e-12)
     assert g_jump[6, 0] > e_jump[6, 0] + 0.025
 
-    # News boost accelerates modest UPWARD move, does NOT trigger on DOWNWARD move
-    sig_nb = np.array([[0.02, 0.02], [0.022, 0.018]], dtype=np.float64)
+    # Log-symmetric news boost: suppressed inside deadband, accelerates both upward & downward moves outside deadband
+    sig_nb_in = np.array([[0.02, 0.02], [0.022, 0.018]], dtype=np.float64)
     mc_nb = np.array([[0, 0], [3, 3]], dtype=np.float64)
-    out_with_news = apply_event_gated_ewma_scale(sig_nb, msg_count=mc_nb, news_boost=0.50)
-    out_no_news = apply_event_gated_ewma_scale(sig_nb, msg_count=None, news_boost=0.50)
-    assert out_with_news[1, 0] > out_no_news[1, 0]  # upward move boosted
-    assert out_with_news[1, 1] == pytest.approx(out_no_news[1, 1], abs=1e-15)  # downward move unboosted
+    out_in_news = apply_event_gated_ewma_scale(sig_nb_in, msg_count=mc_nb, news_boost=0.50)
+    out_in_no_news = apply_event_gated_ewma_scale(sig_nb_in, msg_count=None, news_boost=0.50)
+    np.testing.assert_allclose(out_in_news, out_in_no_news, rtol=0.0, atol=1e-15)
+
+    sig_nb_out = np.array([[0.02, 0.02], [0.02 * math.exp(0.30), 0.02 * math.exp(-0.30)]], dtype=np.float64)
+    out_with_news = apply_event_gated_ewma_scale(sig_nb_out, msg_count=mc_nb, news_boost=0.50)
+    out_no_news = apply_event_gated_ewma_scale(sig_nb_out, msg_count=None, news_boost=0.50)
+    assert out_with_news[1, 0] > out_no_news[1, 0]  # upward move beyond deadband boosted
+    assert out_with_news[1, 1] < out_no_news[1, 1]  # downward move beyond deadband boosted symmetrically
 
 
 def test_t1_t2_cli_smoke_and_default_backwards_compat(tmp_path: Path) -> None:

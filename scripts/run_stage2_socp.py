@@ -131,13 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--jump-gate-delta0",
         type=float,
         default=None,
-        help="Relative jump deadband delta0 >= 0 for event_gated_ewma (default: 0.15).",
+        help="Log-symmetric jump deadband delta0 >= 0 for event_gated_ewma (default: 0.25).",
     )
     parser.add_argument(
         "--jump-gate-news-boost",
         type=float,
         default=None,
-        help="Additive news jump boost >= 0 when msg_count > 0 and sigma rises (default: 0.50).",
+        help="Additive news jump boost >= 0 when msg_count > 0 and |log(sigma_raw/sigma_prev)| > delta0 (default: 0.50).",
     )
     parser.add_argument(
         "--mu-shrink-c",
