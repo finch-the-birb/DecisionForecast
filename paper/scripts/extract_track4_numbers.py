@@ -36,6 +36,7 @@ SQRT_252: float = math.sqrt(TRADING_DAYS_PER_YEAR)
 DEFAULT_N_BOOT: int = 5000
 DEFAULT_BLOCK_LEN: int = 10
 DEFAULT_BOOT_SEED: int = 42
+DEFAULT_DSR_N_TRIALS_REF: int = 14
 _BOOT_CHUNK_SIZE: int = 500
 
 BENCHMARK_KEY_SUFFIX: dict[str, str] = {
@@ -822,11 +823,72 @@ def romano_wolf_stepdown(
     return out
 
 
+def compute_effective_n_trials(
+    return_series: Sequence[np.ndarray] | Mapping[Any, np.ndarray],
+) -> float:
+    """Compute correlation-adjusted effective number of independent trials ``N_eff`` (Bailey & López de Prado 2014, Appendix A.3).
+
+    Uses the participation ratio of the candidate excess-return correlation matrix ``C``:
+        ``N_eff = tr(C)^2 / tr(C^2) = (sum_i lambda_i)^2 / sum_i lambda_i^2``
+    with non-negative clipped eigenvalues ``lambda_i >= 0``, clamped to ``[1.0, N_valid]``.
+    Returns ``1.0`` for degenerate, single-strategy, or constant-return inputs.
+    """
+    raw_list = list(return_series.values()) if isinstance(return_series, Mapping) else list(return_series)
+    valid_vecs: list[np.ndarray] = []
+    for arr in raw_list:
+        v = np.asarray(arr, dtype=np.float64)
+        if v.ndim != 1 or v.size < 4:
+            continue
+        fin = np.isfinite(v)
+        if int(np.sum(fin)) < 4:
+            continue
+        sd = float(np.std(v[fin], ddof=1))
+        if not math.isfinite(sd) or sd <= 1e-12:
+            continue
+        valid_vecs.append(v)
+
+    if len(valid_vecs) <= 1:
+        return 1.0
+
+    min_len = min(int(v.size) for v in valid_vecs)
+    if min_len < 4:
+        return 1.0
+    mat = np.column_stack([v[-min_len:] for v in valid_vecs])
+    row_mask = np.all(np.isfinite(mat), axis=1)
+    if int(np.sum(row_mask)) < 4:
+        return 1.0
+    mat = mat[row_mask]
+
+    stds = np.std(mat, axis=0, ddof=1)
+    keep = np.isfinite(stds) & (stds > 1e-12)
+    mat = mat[:, keep]
+    n_kept = int(mat.shape[1])
+    if n_kept <= 1:
+        return 1.0
+
+    corr = np.asarray(np.corrcoef(mat, rowvar=False), dtype=np.float64)
+    if corr.shape != (n_kept, n_kept) or not np.all(np.isfinite(corr)):
+        return 1.0
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+
+    eigvals = np.maximum(np.asarray(np.linalg.eigvalsh(corr), dtype=np.float64), 0.0)
+    tr_c = float(np.sum(eigvals))
+    tr_c2 = float(np.sum(eigvals * eigvals))
+    if not (math.isfinite(tr_c) and math.isfinite(tr_c2)) or tr_c2 <= 1e-15:
+        return 1.0
+
+    n_eff = (tr_c * tr_c) / tr_c2
+    if not math.isfinite(n_eff):
+        return 1.0
+    return float(min(max(n_eff, 1.0), float(n_kept)))
+
+
 def compute_dsr_and_mintrl(
     returns: np.ndarray,
     *,
     sr_benchmark_daily: float = 0.0,
-    n_trials: int = 1,
+    n_trials: float = 1,
     sr_trials_std_daily: float | None = None,
     confidence: float = 0.95,
     annualization: float = TRADING_DAYS_PER_YEAR,
@@ -843,8 +905,9 @@ def compute_dsr_and_mintrl(
         raise ValueError(f"returns must be a 1D array, got shape {r_raw.shape}")
     if not (0.0 < confidence < 1.0):
         raise ValueError(f"confidence must lie in (0, 1), got {confidence}")
-    if int(n_trials) < 1:
-        raise ValueError(f"n_trials must be >= 1, got {n_trials}")
+    n_trials_f = float(n_trials)
+    if not math.isfinite(n_trials_f) or n_trials_f < 1.0:
+        raise ValueError(f"n_trials must be finite and >= 1, got {n_trials}")
 
     r = r_raw[np.isfinite(r_raw)]
     t_len = int(r.size)
@@ -862,7 +925,7 @@ def compute_dsr_and_mintrl(
             "sr0_annual": float(sr_benchmark_daily) * sqrt_ann,
             "skewness": 0.0,
             "kurtosis_pearson": 3.0,
-            "n_trials": float(int(n_trials)),
+            "n_trials": n_trials_f,
             "n_obs": float(t_len),
         }
 
@@ -879,7 +942,7 @@ def compute_dsr_and_mintrl(
             "sr0_annual": float(sr_benchmark_daily) * sqrt_ann,
             "skewness": 0.0,
             "kurtosis_pearson": 3.0,
-            "n_trials": float(int(n_trials)),
+            "n_trials": n_trials_f,
             "n_obs": float(t_len),
         }
 
@@ -889,12 +952,14 @@ def compute_dsr_and_mintrl(
     skew = skew_raw if math.isfinite(skew_raw) else 0.0
     kurt = kurt_raw if (math.isfinite(kurt_raw) and kurt_raw >= 1.0) else 3.0
 
-    if int(n_trials) >= 2 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0:
-        n_f = float(int(n_trials))
+    if n_trials_f > 1.0 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0 and math.isfinite(sr_trials_std_daily):
         emc = float(np.euler_gamma)
-        z1 = float(stats.norm.ppf(1.0 - 1.0 / n_f))
-        z2 = float(stats.norm.ppf(1.0 - 1.0 / (n_f * math.e)))
-        sr0_daily = float(sr_trials_std_daily) * ((1.0 - emc) * z1 + emc * z2)
+        z1 = float(stats.norm.ppf(1.0 - 1.0 / n_trials_f))
+        z2 = float(stats.norm.ppf(1.0 - 1.0 / (n_trials_f * math.e)))
+        ev_mult = (1.0 - emc) * z1 + emc * z2
+        if n_trials_f < 2.0:
+            ev_mult = max(0.0, ev_mult)
+        sr0_daily = float(sr_trials_std_daily) * ev_mult
     else:
         sr0_daily = float(sr_benchmark_daily)
 
@@ -925,7 +990,7 @@ def compute_dsr_and_mintrl(
         "sr0_annual": sr0_daily * sqrt_ann,
         "skewness": skew,
         "kurtosis_pearson": kurt,
-        "n_trials": float(int(n_trials)),
+        "n_trials": n_trials_f,
         "n_obs": float(t_len),
     }
 
@@ -1003,6 +1068,9 @@ def agg_stage2_group(
     n_boot: int = DEFAULT_N_BOOT,
     block_len: int = DEFAULT_BLOCK_LEN,
     seed: int = DEFAULT_BOOT_SEED,
+    dsr_n_trials: int | None = None,
+    dsr_n_trials_ref: int = DEFAULT_DSR_N_TRIALS_REF,
+    sr_trials_std_ref_daily: float | None = None,
     return_ensemble_series: Literal[False] = False,
 ) -> dict[str, Any]: ...
 
@@ -1014,6 +1082,9 @@ def agg_stage2_group(
     n_boot: int = DEFAULT_N_BOOT,
     block_len: int = DEFAULT_BLOCK_LEN,
     seed: int = DEFAULT_BOOT_SEED,
+    dsr_n_trials: int | None = None,
+    dsr_n_trials_ref: int = DEFAULT_DSR_N_TRIALS_REF,
+    sr_trials_std_ref_daily: float | None = None,
     return_ensemble_series: Literal[True],
 ) -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]: ...
 
@@ -1024,6 +1095,9 @@ def agg_stage2_group(
     n_boot: int = DEFAULT_N_BOOT,
     block_len: int = DEFAULT_BLOCK_LEN,
     seed: int = DEFAULT_BOOT_SEED,
+    dsr_n_trials: int | None = None,
+    dsr_n_trials_ref: int = DEFAULT_DSR_N_TRIALS_REF,
+    sr_trials_std_ref_daily: float | None = None,
     return_ensemble_series: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
     reports = [load_json(p) for p in paths]
@@ -1158,11 +1232,24 @@ def agg_stage2_group(
                 for r in trial_excess.values()
                 if r.size >= 4 and float(np.std(r, ddof=1)) > 1e-12
             ]
-            n_trials = max(len(family_srs_daily), 1)
+            n_trials_intra = max(len(family_srs_daily), 1)
+            n_trials = max(1, int(dsr_n_trials)) if dsr_n_trials is not None else n_trials_intra
+            n_trials_matched = max(max(1, int(dsr_n_trials_ref)), n_trials_intra)
             n_trials_full = max(len(cost_excess), 1)
             sr_trials_std_daily = (
                 float(np.std(family_srs_daily, ddof=1)) if len(family_srs_daily) >= 2 else None
             )
+            sr_std_for_ref = (
+                float(sr_trials_std_ref_daily)
+                if (sr_trials_std_ref_daily is not None and math.isfinite(sr_trials_std_ref_daily))
+                else sr_trials_std_daily
+            )
+            sr_std_ref_source = (
+                "explicit_ref"
+                if (sr_trials_std_ref_daily is not None and math.isfinite(sr_trials_std_ref_daily))
+                else "intra_run"
+            )
+            n_eff_trials = min(max(compute_effective_n_trials(trial_excess), 1.0), float(n_trials_intra))
 
             cost_test_summary: dict[str, Any] = {
                 "method": "ensemble_return_bootstrap",
@@ -1172,9 +1259,13 @@ def agg_stage2_group(
                 "block_len": int(block_len),
                 "n_seeds": len(reports),
                 "n_trials": n_trials,
+                "n_trials_intra_run": n_trials_intra,
+                "n_trials_matched_n14": n_trials_matched,
+                "n_eff_trials": float(n_eff_trials),
                 "n_trials_full": n_trials_full,
                 "n_trials_scope": n_trials_scope,
                 "sr_trials_std_daily": sr_trials_std_daily,
+                "dsr_matched_n14_sr_std_source": sr_std_ref_source,
                 "rf_subtracted": rf_subtracted,
                 "rf_annual_mean": rf_annual_mean,
                 "dsr_mintrl": {},
@@ -1188,10 +1279,33 @@ def agg_stage2_group(
                     n_trials=n_trials,
                     sr_trials_std_daily=sr_trials_std_daily,
                 )
+                dm_intra = compute_dsr_and_mintrl(
+                    exc_ret,
+                    n_trials=n_trials_intra,
+                    sr_trials_std_daily=sr_trials_std_daily,
+                )
+                dm_matched = compute_dsr_and_mintrl(
+                    exc_ret,
+                    n_trials=n_trials_matched,
+                    sr_trials_std_daily=sr_std_for_ref,
+                )
+                dm_neff = compute_dsr_and_mintrl(
+                    exc_ret,
+                    n_trials=n_eff_trials,
+                    sr_trials_std_daily=sr_trials_std_daily,
+                )
                 dm_json: dict[str, Any] = {k: _json_safe_float(v) for k, v in dm.items()}
+                dm_json["dsr_intra_run_n_trials"] = _json_safe_float(dm_intra["dsr"])
+                dm_json["dsr_matched_n14"] = _json_safe_float(dm_matched["dsr"])
+                dm_json["dsr_n_eff"] = _json_safe_float(dm_neff["dsr"])
+                dm_json["n_eff_trials"] = float(n_eff_trials)
                 cost_test_summary["dsr_mintrl"][sname] = dm_json
                 if sname in port_out and cost_key in port_out[sname]:
                     port_out[sname][cost_key]["ensemble_dsr"] = dm_json["dsr"]
+                    port_out[sname][cost_key]["dsr_intra_run_n_trials"] = dm_json["dsr_intra_run_n_trials"]
+                    port_out[sname][cost_key]["dsr_matched_n14"] = dm_json["dsr_matched_n14"]
+                    port_out[sname][cost_key]["dsr_n_eff"] = dm_json["dsr_n_eff"]
+                    port_out[sname][cost_key]["n_eff_trials"] = float(n_eff_trials)
                     port_out[sname][cost_key]["ensemble_psr_zero"] = dm_json["psr_zero"]
                     port_out[sname][cost_key]["ensemble_mintrl_days"] = dm_json["mintrl_days"]
                     port_out[sname][cost_key]["ensemble_mintrl_years"] = dm_json["mintrl_years"]

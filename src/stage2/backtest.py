@@ -387,11 +387,75 @@ def extract_trailing_daily_simple_returns(
     return np.ascontiguousarray(out, dtype=np.float64)
 
 
+DEFAULT_DSR_N_TRIALS_REF: int = 14
+
+
+def compute_effective_n_trials(
+    return_series: Sequence[np.ndarray] | Mapping[Any, np.ndarray],
+) -> float:
+    """Compute correlation-adjusted effective number of independent trials ``N_eff`` (Bailey & Lopez de Prado 2014, Appendix A.3).
+
+    Uses the participation ratio of the candidate excess-return correlation matrix ``C``:
+        ``N_eff = tr(C)^2 / tr(C^2) = (sum_i lambda_i)^2 / sum_i lambda_i^2``
+    with non-negative clipped eigenvalues ``lambda_i >= 0``, clamped to ``[1.0, N_valid]``.
+    Returns ``1.0`` for degenerate, single-strategy, or constant-return inputs.
+    """
+    raw_list = list(return_series.values()) if isinstance(return_series, Mapping) else list(return_series)
+    valid_vecs: list[np.ndarray] = []
+    for arr in raw_list:
+        v = np.asarray(arr, dtype=np.float64)
+        if v.ndim != 1 or v.size < 4:
+            continue
+        fin = np.isfinite(v)
+        if int(np.sum(fin)) < 4:
+            continue
+        sd = float(np.std(v[fin], ddof=1))
+        if not math.isfinite(sd) or sd <= 1e-12:
+            continue
+        valid_vecs.append(v)
+
+    if len(valid_vecs) <= 1:
+        return 1.0
+
+    min_len = min(int(v.size) for v in valid_vecs)
+    if min_len < 4:
+        return 1.0
+    mat = np.column_stack([v[-min_len:] for v in valid_vecs])
+    row_mask = np.all(np.isfinite(mat), axis=1)
+    if int(np.sum(row_mask)) < 4:
+        return 1.0
+    mat = mat[row_mask]
+
+    stds = np.std(mat, axis=0, ddof=1)
+    keep = np.isfinite(stds) & (stds > 1e-12)
+    mat = mat[:, keep]
+    n_kept = int(mat.shape[1])
+    if n_kept <= 1:
+        return 1.0
+
+    corr = np.asarray(np.corrcoef(mat, rowvar=False), dtype=np.float64)
+    if corr.shape != (n_kept, n_kept) or not np.all(np.isfinite(corr)):
+        return 1.0
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+
+    eigvals = np.maximum(np.asarray(np.linalg.eigvalsh(corr), dtype=np.float64), 0.0)
+    tr_c = float(np.sum(eigvals))
+    tr_c2 = float(np.sum(eigvals * eigvals))
+    if not (math.isfinite(tr_c) and math.isfinite(tr_c2)) or tr_c2 <= 1e-15:
+        return 1.0
+
+    n_eff = (tr_c * tr_c) / tr_c2
+    if not math.isfinite(n_eff):
+        return 1.0
+    return float(min(max(n_eff, 1.0), float(n_kept)))
+
+
 def compute_dsr_and_mintrl(
     returns: np.ndarray,
     *,
     sr_benchmark_daily: float = 0.0,
-    n_trials: int = 1,
+    n_trials: float = 1,
     sr_trials_std_daily: float | None = None,
     rf_daily: np.ndarray | float = 0.0,
     confidence: float = 0.95,
@@ -429,11 +493,15 @@ def compute_dsr_and_mintrl(
     # Sharpe estimation variance scaling factor (Lo 2002 / Bailey & Lopez de Prado 2014 Eq. 8).
     var_factor = max(1.0 - skew_val * sr_hat + 0.25 * (kurt_val - 1.0) * (sr_hat * sr_hat), 1e-8)
 
-    m_trials = max(1, int(n_trials))
-    if m_trials > 1 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0 and math.isfinite(sr_trials_std_daily):
-        z1 = float(stats.norm.ppf(1.0 - 1.0 / float(m_trials)))
-        z2 = float(stats.norm.ppf(1.0 - 1.0 / (float(m_trials) * math.e)))
-        sr_star = float(sr_trials_std_daily) * ((1.0 - _EULER_GAMMA) * z1 + _EULER_GAMMA * z2)
+    m_raw = float(n_trials)
+    m_trials = max(1.0, m_raw) if math.isfinite(m_raw) else 1.0
+    if m_trials > 1.0 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0 and math.isfinite(sr_trials_std_daily):
+        z1 = float(stats.norm.ppf(1.0 - 1.0 / m_trials))
+        z2 = float(stats.norm.ppf(1.0 - 1.0 / (m_trials * math.e)))
+        ev_mult = (1.0 - _EULER_GAMMA) * z1 + _EULER_GAMMA * z2
+        if m_trials < 2.0:
+            ev_mult = max(0.0, ev_mult)
+        sr_star = float(sr_trials_std_daily) * ev_mult
     else:
         sr_star = float(sr_benchmark_daily)
 
@@ -2820,6 +2888,9 @@ def _apply_multiplicity_metrics(
     bootstrap_block_len: int,
     bootstrap_reps: int,
     seed: int,
+    dsr_n_trials: int | None = None,
+    dsr_n_trials_ref: int = DEFAULT_DSR_N_TRIALS_REF,
+    sr_trials_std_ref_daily: float | None = None,
 ) -> dict[str, Any]:
     """Attach paired LW p-values, Romano-Wolf stepdown FWER p-values, and DSR/MinTRL per cost level."""
     by_cost: dict[float, list[int]] = {}
@@ -2844,19 +2915,35 @@ def _apply_multiplicity_metrics(
         cand_idxs = [i for i in idxs if _is_candidate_strategy(str(summaries[i]["strategy_name"]))]
         trial_idxs = cand_idxs if cand_idxs else idxs
         n_trials_scope = "port_candidates_only" if cand_idxs else "all_strategies"
-        n_trials = max(1, len(trial_idxs))
+        n_trials_intra = max(1, len(trial_idxs))
+        n_trials = max(1, int(dsr_n_trials)) if dsr_n_trials is not None else n_trials_intra
+        n_trials_matched = max(max(1, int(dsr_n_trials_ref)), n_trials_intra)
         n_trials_full = max(1, len(idxs))
         sr_daily_list: list[float] = []
+        trial_series_list: list[np.ndarray] = []
         for i in trial_idxs:
             s_name = str(summaries[i]["strategy_name"])
             ex_vec = excess_by_key[(s_name, c_bps)]
+            trial_series_list.append(ex_vec)
             if ex_vec.size >= 2:
                 sd = float(np.std(ex_vec, ddof=1))
                 if math.isfinite(sd) and sd > 1e-12:
                     sr_daily_list.append(float(np.mean(ex_vec)) / sd)
         sr_std_daily = float(np.std(sr_daily_list, ddof=1)) if len(sr_daily_list) >= 2 else None
+        sr_std_for_ref = (
+            float(sr_trials_std_ref_daily)
+            if (sr_trials_std_ref_daily is not None and math.isfinite(sr_trials_std_ref_daily))
+            else sr_std_daily
+        )
+        sr_std_ref_source = (
+            "explicit_ref"
+            if (sr_trials_std_ref_daily is not None and math.isfinite(sr_trials_std_ref_daily))
+            else "intra_run"
+        )
+        n_eff_trials = min(max(compute_effective_n_trials(trial_series_list), 1.0), float(n_trials_intra))
 
-        # DSR & MinTRL per strategy using candidate-only Port-* trial count & cross-trial Sharpe std.
+        # DSR & MinTRL per strategy: keep legacy `dsr` intact while emitting harmonized DSR fields.
+        dsr_harmonized_map: dict[str, dict[str, float | None]] = {}
         for i in idxs:
             s_name = str(summaries[i]["strategy_name"])
             ex_vec = excess_by_key[(s_name, c_bps)]
@@ -2866,10 +2953,43 @@ def _apply_multiplicity_metrics(
                 sr_trials_std_daily=sr_std_daily,
                 rf_daily=0.0,
             )
-            summaries[i]["dsr"] = None if dsr_val is None else float(dsr_val)
+            dsr_intra_val, _ = compute_dsr_and_mintrl(
+                ex_vec,
+                n_trials=n_trials_intra,
+                sr_trials_std_daily=sr_std_daily,
+                rf_daily=0.0,
+            )
+            dsr_matched_val, _ = compute_dsr_and_mintrl(
+                ex_vec,
+                n_trials=n_trials_matched,
+                sr_trials_std_daily=sr_std_for_ref,
+                rf_daily=0.0,
+            )
+            dsr_neff_val, _ = compute_dsr_and_mintrl(
+                ex_vec,
+                n_trials=n_eff_trials,
+                sr_trials_std_daily=sr_std_daily,
+                rf_daily=0.0,
+            )
+            dsr_f = None if dsr_val is None else float(dsr_val)
+            dsr_intra_f = None if dsr_intra_val is None else float(dsr_intra_val)
+            dsr_matched_f = None if dsr_matched_val is None else float(dsr_matched_val)
+            dsr_neff_f = None if dsr_neff_val is None else float(dsr_neff_val)
+            summaries[i]["dsr"] = dsr_f
+            summaries[i]["dsr_intra_run_n_trials"] = dsr_intra_f
+            summaries[i]["dsr_matched_n14"] = dsr_matched_f
+            summaries[i]["dsr_n_eff"] = dsr_neff_f
+            summaries[i]["n_eff_trials"] = float(n_eff_trials)
             summaries[i]["mintrl"] = None if mintrl_val is None else float(mintrl_val)
             summaries[i]["paired_lw_pvalues"] = {}
             summaries[i]["rw_stepdown_pvalues"] = {}
+            dsr_harmonized_map[s_name] = {
+                "dsr": dsr_f,
+                "dsr_intra_run_n_trials": dsr_intra_f,
+                "dsr_matched_n14": dsr_matched_f,
+                "dsr_n_eff": dsr_neff_f,
+                "n_eff_trials": float(n_eff_trials),
+            }
 
         # Paired studentized circular block-bootstrap LW tests.
         paired_out: dict[str, dict[str, float]] = {}
@@ -2971,11 +3091,16 @@ def _apply_multiplicity_metrics(
 
         mt_report[f"{c_bps:g}bps"] = {
             "n_trials": int(n_trials),
+            "n_trials_intra_run": int(n_trials_intra),
+            "n_trials_matched_n14": int(n_trials_matched),
+            "n_eff_trials": float(n_eff_trials),
             "n_trials_full": int(n_trials_full),
             "n_trials_scope": n_trials_scope,
             "primary_rw_alternative": "greater",
             "primary_rw_family": n_trials_scope,
             "sr_trials_std_daily": None if sr_std_daily is None else float(sr_std_daily),
+            "dsr_matched_n14_sr_std_source": sr_std_ref_source,
+            "dsr_harmonized": dsr_harmonized_map,
             "n_days": int(rf_daily_vec.size),
             "paired_lw": paired_out,
             "paired_rw_stepdown": paired_rw_one_sided,
@@ -4767,6 +4892,7 @@ compute_causal_ewma20_vol = _compute_causal_ewma20_vol
 compute_causal_gjr_garch_vol = _compute_causal_gjr_garch_vol
 
 __all__ = [
+    "DEFAULT_DSR_N_TRIALS_REF",
     "_compute_causal_ewma20_vol",
     "_compute_causal_gjr_garch_vol",
     "apply_terminal_delisting_haircuts",
@@ -4775,6 +4901,7 @@ __all__ = [
     "compute_causal_ewma20_vol",
     "compute_causal_gjr_garch_vol",
     "compute_dsr_and_mintrl",
+    "compute_effective_n_trials",
     "extract_daily_simple_returns",
     "extract_trailing_daily_simple_returns",
     "get_default_tbill_rf_daily",
