@@ -1018,8 +1018,10 @@ def _write_json_atomic(target: Path, payload: Mapping[str, Any]) -> Path:
 def _select_nested_val2_config(
     fold_inputs: Mapping[str, Any],
     base_cfg: Stage2Config,
+    *,
+    val2_rf_daily: np.ndarray | None = None,
 ) -> tuple[Stage2Config, dict[str, Any]]:
-    """Select ``(rebalance_every, scale_ewma_lambda, n_factors)`` strictly on an inner Val-2 split."""
+    """Select ``(rebalance_every, scale_ewma_lambda, n_factors)`` strictly on an inner Val-2 split at 5 bps."""
     v2_out: Stage1Output = fold_inputs["val2_out"]
     v2_y: np.ndarray = fold_inputs["val2_targets"]
     t_v2 = int(v2_out.q_hat.shape[0])
@@ -1027,12 +1029,25 @@ def _select_nested_val2_config(
     if t_v2 - split < 10:
         return base_cfg, {"selected": None, "reason": "val2_too_short", "grid": []}
 
+    t_inner_ev = t_v2 - split
+    inner_rf: np.ndarray | None = None
+    if val2_rf_daily is not None:
+        rf_arr = np.asarray(val2_rf_daily, dtype=np.float64)
+        if rf_arr.ndim == 1 and rf_arr.size > split:
+            rf_slice = rf_arr[split:]
+            if rf_slice.size >= t_inner_ev:
+                inner_rf = np.ascontiguousarray(rf_slice[:t_inner_ev], dtype=np.float64)
+            else:
+                pad = np.full(t_inner_ev - rf_slice.size, float(rf_slice[-1]), dtype=np.float64)
+                inner_rf = np.ascontiguousarray(np.concatenate([rf_slice, pad], axis=0), dtype=np.float64)
+
     v2_vm = v2_out.valid_mask if v2_out.valid_mask is not None else torch.ones((t_v2, int(v2_out.q_hat.shape[1])), dtype=torch.bool)
     inner_tr = Stage1Output(q_hat=v2_out.q_hat[:split], sigma_h=v2_out.sigma_h[:split], valid_mask=v2_vm[:split])
     inner_ev = Stage1Output(q_hat=v2_out.q_hat[split:], sigma_h=v2_out.sigma_h[split:], valid_mask=v2_vm[split:])
     sp = fold_inputs.get("val2_sigma_panel")
     mv = fold_inputs.get("val2_msg_vol")
 
+    target_cost_bps = 5.0
     best_sr = -float("inf")
     best_cfg = base_cfg
     best_tuple: dict[str, Any] | None = None
@@ -1062,13 +1077,28 @@ def _select_nested_val2_config(
                     test_sigma_panel=sp[split:] if sp is not None else None,
                     val2_msg_vol=mv[:split] if mv is not None else None,
                     test_msg_vol=mv[split:] if mv is not None else None,
+                    rf_daily=inner_rf,
                     cal_levels=("Cal-4",),
                     port_levels=("Port-3",),
                     include_baselines=False,
                 )
-                p3 = next((p for p in sub_res["portfolios"] if p["strategy_name"] == "Port-3"), None)
+                p3 = next(
+                    (
+                        p
+                        for p in sub_res["portfolios"]
+                        if p["strategy_name"] == "Port-3"
+                        and abs(float(p.get("cost_bps", -1.0)) - target_cost_bps) < 1e-6
+                    ),
+                    None,
+                )
                 sr_val = float(p3["net_sharpe"]) if p3 is not None else -float("inf")
-                rec = {"rebalance_every": h_reb, "scale_ewma_lambda": ewma_lam, "n_factors": n_fac, "val2_port3_sharpe": sr_val}
+                rec = {
+                    "rebalance_every": h_reb,
+                    "scale_ewma_lambda": ewma_lam,
+                    "n_factors": n_fac,
+                    "val2_port3_5bps_sharpe": sr_val,
+                    "val2_port3_sharpe": sr_val,
+                }
                 grid_records.append(rec)
                 if math.isfinite(sr_val) and sr_val > best_sr:
                     best_sr = sr_val
@@ -1275,7 +1305,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fold_cfg = cfg
                 fold_key = f"fold_{idx}_{Path(fold_dir).name}"
                 if nested_select_flag:
-                    fold_cfg, sel_info = _select_nested_val2_config(fold_inputs, cfg)
+                    v2_out_f: Stage1Output = fold_inputs["val2_out"]
+                    t_v2_f = int(v2_out_f.q_hat.shape[0])
+                    v2_dates_f = fold_inputs.get("val2_dates")
+                    val2_rf_fold: np.ndarray | None = None
+                    if rf_csv_path is not None:
+                        if v2_dates_f is not None:
+                            val2_rf_fold = load_rf_daily_csv(
+                                rf_csv_path,
+                                dates=v2_dates_f,
+                                n_days=t_v2_f,
+                            )
+                        else:
+                            val2_rf_fold = load_rf_daily_csv(
+                                rf_csv_path,
+                                n_days=t_v2_f,
+                                offset=max(0, csv_day_offset - t_v2_f),
+                            )
+                    elif use_default_tbill:
+                        val2_rf_fold = get_default_tbill_rf_daily(
+                            t_v2_f,
+                            start_year=max(2018, min(2023, 2020 + idx - 1)),
+                            dates=v2_dates_f,
+                        )
+                    fold_cfg, sel_info = _select_nested_val2_config(
+                        fold_inputs,
+                        cfg,
+                        val2_rf_daily=val2_rf_fold,
+                    )
                     nested_val2_selections[fold_key] = sel_info
 
                 t_te_f = int(fold_inputs["test_out"].q_hat.shape[0])

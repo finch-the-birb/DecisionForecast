@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Literal, overload
 
 import numpy as np
-from scipy import stats
+from scipy import special, stats
 
 SEEDS_5 = [42, 123, 456, 789, 2024]
 SEEDS_3 = [42, 123, 456]
@@ -823,16 +823,134 @@ def romano_wolf_stepdown(
     return out
 
 
-def compute_effective_n_trials(
-    return_series: Sequence[np.ndarray] | Mapping[Any, np.ndarray],
-) -> float:
-    """Compute correlation-adjusted effective number of independent trials ``N_eff`` (Bailey & López de Prado 2014, Appendix A.3).
+_LEGG_NODES_256, _LEGG_WEIGHTS_256 = np.polynomial.legendre.leggauss(256)
+_LOG_SQRT_2PI: float = 0.5 * math.log(2.0 * math.pi)
+_STD_NORMAL_Z_GRID: np.ndarray = 12.0 * _LEGG_NODES_256
+_STD_NORMAL_W_GRID: np.ndarray = 12.0 * _LEGG_WEIGHTS_256
+_STD_NORMAL_LOG_PHI: np.ndarray = -_LOG_SQRT_2PI - 0.5 * (_STD_NORMAL_Z_GRID * _STD_NORMAL_Z_GRID)
+_STD_NORMAL_LOG_CDF: np.ndarray = np.asarray(special.log_ndtr(_STD_NORMAL_Z_GRID), dtype=np.float64)
 
-    Uses the participation ratio of the candidate excess-return correlation matrix ``C``:
-        ``N_eff = tr(C)^2 / tr(C^2) = (sum_i lambda_i)^2 / sum_i lambda_i^2``
-    with non-negative clipped eigenvalues ``lambda_i >= 0``, clamped to ``[1.0, N_valid]``.
-    Returns ``1.0`` for degenerate, single-strategy, or constant-return inputs.
+
+def _exact_iid_normal_max_int(m: int) -> float:
+    """Exact ``E[max_{1<=i<=m} Z_i]`` for i.i.d. ``Z_i ~ N(0, 1)`` via 256-pt Gauss-Legendre quadrature."""
+    if m <= 1:
+        return 0.0
+    if m <= 500:
+        z_grid = _STD_NORMAL_Z_GRID
+        w_grid = _STD_NORMAL_W_GRID
+        log_phi = _STD_NORMAL_LOG_PHI
+        log_cdf = _STD_NORMAL_LOG_CDF
+    else:
+        z_mode = float(stats.norm.ppf(1.0 - 1.0 / float(m)))
+        lo = max(-12.0, z_mode - 8.0)
+        hi = z_mode + 8.0
+        half_span = 0.5 * (hi - lo)
+        mid = 0.5 * (hi + lo)
+        z_grid = mid + half_span * _LEGG_NODES_256
+        w_grid = half_span * _LEGG_WEIGHTS_256
+        log_phi = -_LOG_SQRT_2PI - 0.5 * (z_grid * z_grid)
+        log_cdf = np.asarray(special.log_ndtr(z_grid), dtype=np.float64)
+    log_density = math.log(float(m)) + log_phi + float(m - 1) * log_cdf
+    val = float(np.sum(w_grid * z_grid * np.exp(np.clip(log_density, -745.0, 700.0))))
+    return max(0.0, val) if math.isfinite(val) else 0.0
+
+
+def exact_iid_normal_max(m_trials: float) -> float:
+    """Exact expected maximum of ``m_trials`` i.i.d. standard normals (continuous for ``m_trials >= 1``).
+
+    Computes ``E[max_{1<=i<=m} Z_i] = m * int z * phi(z) * Phi(z)^{m-1} dz`` via 256-point
+    Gauss-Legendre quadrature in log-CDF space for integers ``m >= 2``, with linear interpolation
+    between ``floor(m_trials)`` and ``ceil(m_trials)`` for non-integer effective trial counts.
+    Strictly positive and strictly increasing for all ``m_trials > 1.0`` (``0.0`` at ``m_trials <= 1.0``).
     """
+    m_f = float(m_trials)
+    if not math.isfinite(m_f) or m_f <= 1.0:
+        return 0.0
+    m_lo = math.floor(m_f)
+    frac = m_f - float(m_lo)
+    if frac <= 1e-12:
+        return _exact_iid_normal_max_int(m_lo)
+    v_lo = _exact_iid_normal_max_int(m_lo)
+    v_hi = _exact_iid_normal_max_int(m_lo + 1)
+    return float(v_lo + frac * (v_hi - v_lo))
+
+
+def exact_corr_normal_max(
+    corr: np.ndarray,
+    *,
+    n_mc: int = 100_000,
+    seed: int = 42,
+) -> float:
+    """Antithetic Monte Carlo expectation ``E[max_{1<=i<=M} G_i]`` for ``G ~ N(0, corr)``."""
+    c_raw = np.asarray(corr, dtype=np.float64)
+    if c_raw.ndim != 2 or c_raw.shape[0] != c_raw.shape[1]:
+        raise ValueError(f"corr must be a square 2D matrix, got shape {c_raw.shape}")
+    m_dim = int(c_raw.shape[0])
+    if m_dim <= 1:
+        return 0.0
+    if not np.all(np.isfinite(c_raw)):
+        raise ValueError("corr matrix must contain only finite entries")
+    c_sym = 0.5 * (c_raw + c_raw.T)
+    np.fill_diagonal(c_sym, 1.0)
+    vals, vecs = np.linalg.eigh(c_sym)
+    vals = np.maximum(np.asarray(vals, dtype=np.float64), 0.0)
+    chol_like = vecs * np.sqrt(vals)[None, :]
+
+    half = max(1, int(n_mc) // 2)
+    rng = np.random.default_rng(int(seed))
+    if half * m_dim <= 2_000_000:
+        z = rng.standard_normal((half, m_dim))
+        g_pos = z @ chol_like.T
+        g_neg = -g_pos
+        est = 0.5 * (float(g_pos.max(axis=1).mean()) + float(g_neg.max(axis=1).mean()))
+        return float(max(0.0, est))
+
+    chunk = max(1, 500_000 // m_dim)
+    total = 0.0
+    done = 0
+    while done < half:
+        cur = min(chunk, half - done)
+        z = rng.standard_normal((cur, m_dim))
+        g_pos = z @ chol_like.T
+        total += float(g_pos.max(axis=1).sum() + (-g_pos).max(axis=1).sum())
+        done += cur
+    return float(max(0.0, total / (2.0 * float(half))))
+
+
+def compute_correlated_null_dsr(
+    sharpe_daily: float,
+    *,
+    n_obs: int,
+    skew: float,
+    kurt_pearson: float,
+    corr_matrix: np.ndarray,
+    n_mc: int = 100_000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute DSR under the exact correlated-Gaussian null ``SR_hat ~ N(0, C / (T - 1))``.
+
+    Returns ``(dsr_corr, sr_star_daily)`` using ``sr_star_daily = E[max_i G_i] / sqrt(T - 1)``
+    with the Lo (2002) / Bailey & López de Prado (2014) non-normal PSR variance scaling.
+    """
+    t_eff = max(int(n_obs) - 1, 1)
+    sqrt_tm1 = math.sqrt(float(t_eff))
+    e_max = exact_corr_normal_max(corr_matrix, n_mc=n_mc, seed=seed)
+    sr_star_daily = e_max / sqrt_tm1
+    sr_hat = float(sharpe_daily)
+    if not math.isfinite(sr_hat) or int(n_obs) < 2:
+        return 0.5, float(sr_star_daily)
+    skew_v = float(skew) if math.isfinite(float(skew)) else 0.0
+    kurt_v = float(kurt_pearson) if (math.isfinite(float(kurt_pearson)) and float(kurt_pearson) >= 1.0) else 3.0
+    var_factor = max(1.0 - skew_v * sr_hat + 0.25 * (kurt_v - 1.0) * (sr_hat * sr_hat), 1e-8)
+    z_dsr = (sr_hat - sr_star_daily) * sqrt_tm1 / math.sqrt(var_factor)
+    dsr_corr = float(stats.norm.cdf(z_dsr))
+    return (dsr_corr if math.isfinite(dsr_corr) else 0.5), float(sr_star_daily)
+
+
+def _compute_trial_correlation_matrix(
+    return_series: Sequence[np.ndarray] | Mapping[Any, np.ndarray],
+) -> np.ndarray | None:
+    """Return the cleaned, symmetrized, unit-diagonal sample correlation matrix for valid trial series."""
     raw_list = list(return_series.values()) if isinstance(return_series, Mapping) else list(return_series)
     valid_vecs: list[np.ndarray] = []
     for arr in raw_list:
@@ -848,15 +966,15 @@ def compute_effective_n_trials(
         valid_vecs.append(v)
 
     if len(valid_vecs) <= 1:
-        return 1.0
+        return None
 
     min_len = min(int(v.size) for v in valid_vecs)
     if min_len < 4:
-        return 1.0
+        return None
     mat = np.column_stack([v[-min_len:] for v in valid_vecs])
     row_mask = np.all(np.isfinite(mat), axis=1)
     if int(np.sum(row_mask)) < 4:
-        return 1.0
+        return None
     mat = mat[row_mask]
 
     stds = np.std(mat, axis=0, ddof=1)
@@ -864,13 +982,30 @@ def compute_effective_n_trials(
     mat = mat[:, keep]
     n_kept = int(mat.shape[1])
     if n_kept <= 1:
-        return 1.0
+        return None
 
     corr = np.asarray(np.corrcoef(mat, rowvar=False), dtype=np.float64)
     if corr.shape != (n_kept, n_kept) or not np.all(np.isfinite(corr)):
-        return 1.0
+        return None
     corr = 0.5 * (corr + corr.T)
     np.fill_diagonal(corr, 1.0)
+    return corr
+
+
+def compute_effective_n_trials(
+    return_series: Sequence[np.ndarray] | Mapping[Any, np.ndarray],
+) -> float:
+    """Compute correlation-adjusted effective number of independent trials ``N_eff`` (spectral participation ratio; Meucci 2009 / Random Matrix Theory, not Bailey & López de Prado 2014 Appendix A.3).
+
+    Uses the participation ratio of the candidate excess-return correlation matrix ``C``:
+        ``N_eff = tr(C)^2 / tr(C^2) = (sum_i lambda_i)^2 / sum_i lambda_i^2``
+    with non-negative clipped eigenvalues ``lambda_i >= 0``, clamped to ``[1.0, N_valid]``.
+    Returns ``1.0`` for degenerate, single-strategy, or constant-return inputs.
+    """
+    corr = _compute_trial_correlation_matrix(return_series)
+    if corr is None:
+        return 1.0
+    n_kept = int(corr.shape[0])
 
     eigvals = np.maximum(np.asarray(np.linalg.eigvalsh(corr), dtype=np.float64), 0.0)
     tr_c = float(np.sum(eigvals))
@@ -953,12 +1088,7 @@ def compute_dsr_and_mintrl(
     kurt = kurt_raw if (math.isfinite(kurt_raw) and kurt_raw >= 1.0) else 3.0
 
     if n_trials_f > 1.0 and sr_trials_std_daily is not None and sr_trials_std_daily > 0.0 and math.isfinite(sr_trials_std_daily):
-        emc = float(np.euler_gamma)
-        z1 = float(stats.norm.ppf(1.0 - 1.0 / n_trials_f))
-        z2 = float(stats.norm.ppf(1.0 - 1.0 / (n_trials_f * math.e)))
-        ev_mult = (1.0 - emc) * z1 + emc * z2
-        if n_trials_f < 2.0:
-            ev_mult = max(0.0, ev_mult)
+        ev_mult = exact_iid_normal_max(n_trials_f)
         sr0_daily = float(sr_trials_std_daily) * ev_mult
     else:
         sr0_daily = float(sr_benchmark_daily)
@@ -1249,7 +1379,9 @@ def agg_stage2_group(
                 if (sr_trials_std_ref_daily is not None and math.isfinite(sr_trials_std_ref_daily))
                 else "intra_run"
             )
+            corr_intra = _compute_trial_correlation_matrix(trial_excess)
             n_eff_trials = min(max(compute_effective_n_trials(trial_excess), 1.0), float(n_trials_intra))
+            e_max_corr_intra = exact_corr_normal_max(corr_intra, n_mc=100_000, seed=42) if corr_intra is not None else 0.0
 
             cost_test_summary: dict[str, Any] = {
                 "method": "ensemble_return_bootstrap",
@@ -1294,10 +1426,22 @@ def agg_stage2_group(
                     n_trials=n_eff_trials,
                     sr_trials_std_daily=sr_trials_std_daily,
                 )
+                dm_corr_val: float | None = None
+                t_obs_c = int(dm["n_obs"])
+                if t_obs_c >= 4:
+                    sr_h = float(dm["sr_daily"])
+                    sk_v = float(dm["skewness"])
+                    ku_v = float(dm["kurtosis_pearson"])
+                    vf = max(1.0 - sk_v * sr_h + 0.25 * (ku_v - 1.0) * (sr_h * sr_h), 1e-8)
+                    sqrt_tm1 = math.sqrt(float(t_obs_c - 1))
+                    sr0_c = e_max_corr_intra / sqrt_tm1
+                    val_c = float(stats.norm.cdf((sr_h - sr0_c) * sqrt_tm1 / math.sqrt(vf)))
+                    dm_corr_val = val_c if math.isfinite(val_c) else None
                 dm_json: dict[str, Any] = {k: _json_safe_float(v) for k, v in dm.items()}
                 dm_json["dsr_intra_run_n_trials"] = _json_safe_float(dm_intra["dsr"])
                 dm_json["dsr_matched_n14"] = _json_safe_float(dm_matched["dsr"])
                 dm_json["dsr_n_eff"] = _json_safe_float(dm_neff["dsr"])
+                dm_json["dsr_corr_intra"] = _json_safe_float(dm_corr_val)
                 dm_json["n_eff_trials"] = float(n_eff_trials)
                 cost_test_summary["dsr_mintrl"][sname] = dm_json
                 if sname in port_out and cost_key in port_out[sname]:
@@ -1305,6 +1449,7 @@ def agg_stage2_group(
                     port_out[sname][cost_key]["dsr_intra_run_n_trials"] = dm_json["dsr_intra_run_n_trials"]
                     port_out[sname][cost_key]["dsr_matched_n14"] = dm_json["dsr_matched_n14"]
                     port_out[sname][cost_key]["dsr_n_eff"] = dm_json["dsr_n_eff"]
+                    port_out[sname][cost_key]["dsr_corr_intra"] = dm_json["dsr_corr_intra"]
                     port_out[sname][cost_key]["n_eff_trials"] = float(n_eff_trials)
                     port_out[sname][cost_key]["ensemble_psr_zero"] = dm_json["psr_zero"]
                     port_out[sname][cost_key]["ensemble_mintrl_days"] = dm_json["mintrl_days"]

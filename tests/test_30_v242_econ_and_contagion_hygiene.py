@@ -192,7 +192,7 @@ def test_contagion_block_masked_nan_produces_finite_outputs_and_gradients(alpha_
 def test_run_stage1_oos_eval_pareto_tail_cli_wiring(tmp_path: Path) -> None:
     parser = oos_cli.build_parser()
     base = ["--run-id", "r1", "--model-spec", "m=d1,d2"]
-    assert parser.parse_args(base).pareto_tail is True
+    assert parser.parse_args(base).pareto_tail is False
     assert parser.parse_args([*base, "--pareto-tail"]).pareto_tail is True
     assert parser.parse_args([*base, "--no-pareto-tail"]).pareto_tail is False
 

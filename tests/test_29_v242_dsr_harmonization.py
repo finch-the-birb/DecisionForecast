@@ -144,10 +144,12 @@ def test_compute_dsr_continuous_n_trials_parity_and_low_neff_guard() -> None:
         # Multi-trial penalty must never lower the Sharpe hurdle below zero.
         assert dm_t4["sr0_daily"] >= 0.0
 
-    # At n_trials = 1.05, hurdle is clamped at 0 -> matches n_trials = 1.0 exactly
+    # Exact order-statistic E[max(Z_1,...,Z_m)] is strictly positive and strictly increasing for all m > 1.
     dsr_1, _ = compute_dsr_and_mintrl(ret, n_trials=1.0, sr_trials_std_daily=sr_std)
     dsr_105, _ = compute_dsr_and_mintrl(ret, n_trials=1.05, sr_trials_std_daily=sr_std)
-    assert dsr_1 == pytest.approx(dsr_105, abs=1e-12)
+    dsr_2, _ = compute_dsr_and_mintrl(ret, n_trials=2.0, sr_trials_std_daily=sr_std)
+    assert dsr_1 is not None and dsr_105 is not None and dsr_2 is not None
+    assert dsr_1 > dsr_105 > dsr_2
 
 
 def test_dsr_matched_n14_invariance_5_vs_14_portfolios_backtest_and_extractor(tmp_path: Path) -> None:

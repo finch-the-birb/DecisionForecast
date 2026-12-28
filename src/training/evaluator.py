@@ -349,18 +349,30 @@ def evaluate_and_export_fold(
         combined.update({str(k): float(v) for k, v in extra_metrics.items()})
     combined["n_active_tickers"] = float(int((test_t["valid_mask"].sum(dim=0) >= 2).sum().item()))
 
+    effective_amp_bf16 = bool(resolve_amp_bf16(device, amp_bf16))
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     clean_combined, has_non_finite = sanitize_flat_metrics(combined)
     metrics_payload: dict[str, Any] = {
         "backbone": str(cfg_section_to_dict(cfg.get("backbone")).get("name", "unknown")),
         "fusion": str(cfg_section_to_dict(cfg.get("fusion")).get("name", "none")),
         "horizon": int(cfg_section_to_dict(cfg.get("data")).get("horizon", 10)),
-        "seed": int(train_cfg.get("seed", 42)), **clean_combined,
+        "seed": int(train_cfg.get("seed", 42)),
+        "effective_amp_bf16": effective_amp_bf16,
+        "gpu_name": gpu_name,
+        **clean_combined,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if OmegaConf.is_config(cfg):
         OmegaConf.save(cfg, out_dir / "config_resolved.yaml")
 
-    summary_path = write_run_summary(resolved_run_id, combined, status="ok", nan_detected=has_non_finite, runs_dir=resolved_runs_dir)
+    summary_path = write_run_summary(
+        resolved_run_id,
+        combined,
+        status="ok",
+        nan_detected=has_non_finite,
+        runs_dir=resolved_runs_dir,
+        extra_fields={"effective_amp_bf16": effective_amp_bf16, "gpu_name": gpu_name},
+    )
     direct_summary = out_dir / "summary.json"
     if summary_path.resolve() != direct_summary.resolve():
         shutil.copyfile(summary_path, direct_summary)

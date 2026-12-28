@@ -17,6 +17,7 @@ from src.training.engine import (
     fit_stage1_forecaster,
     run_synthetic_dry_run,
 )
+from src.utils.seed import set_seed
 
 log = logging.getLogger(__name__)
 _CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
@@ -29,6 +30,7 @@ def execute_from_config(cfg: DictConfig) -> dict[str, float]:
         log.info("Running Stage 1 synthetic 1-batch dry-run: %s", cfg.experiment.name)
         return run_synthetic_dry_run(cfg)
     log.info("Running Stage 1 walk-forward fold training: %s", cfg.experiment.name)
+    set_seed(int(cfg.train.get("seed", 42)))
     train_l, val1_l, val2_l, test_l, text_store, cache_meta = build_stage1_dataloaders(cfg)
     forecaster = build_stage1_forecaster(cfg, cache_meta=cache_meta)
     return fit_stage1_forecaster(cfg, forecaster, train_l, val1_l, val2_l, test_l, text_bag_store=text_store)

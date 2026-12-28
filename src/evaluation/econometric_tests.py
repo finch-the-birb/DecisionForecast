@@ -592,29 +592,72 @@ def _crps_quantile_bregman_divergence(
         raise ValueError(f"pred_a/pred_b shape {pa.shape} incompatible with quantiles len={taus.size}")
 
     q_len = int(taus.size)
-    if q_len == 1:
-        w = np.array([1.0], dtype=np.float64)
-    else:
-        w = np.empty(q_len, dtype=np.float64)
-        w[0] = 0.5 * (taus[0] + taus[1])
-        if q_len > 2:
-            w[1:-1] = 0.5 * (taus[2:] - taus[:-2])
-        w[-1] = 1.0 - 0.5 * (taus[-2] + taus[-1])
-
     finite_mask = np.all(np.isfinite(pa), axis=-1) & np.all(np.isfinite(pb), axis=-1)
-    pa_safe = np.sort(np.where(finite_mask[..., None], pa, 0.0), axis=-1)
-    pb_safe = np.sort(np.where(finite_mask[..., None], pb, 0.0), axis=-1)
-    knots = np.concatenate((pa_safe, pb_safe), axis=-1)
-    order = np.argsort(knots, axis=-1, kind="mergesort")
-    z_sorted = np.take_along_axis(knots, order, axis=-1)
-    dz = np.diff(z_sorted, axis=-1)
+    pa_safe = np.maximum.accumulate(np.sort(np.where(finite_mask[..., None], pa, 0.0), axis=-1), axis=-1)
+    pb_safe = np.maximum.accumulate(np.sort(np.where(finite_mask[..., None], pb, 0.0), axis=-1), axis=-1)
 
-    w_a = np.broadcast_to(w, pa_safe.shape)
-    w_b = np.broadcast_to(-w, pb_safe.shape)
-    d_jumps = np.concatenate((w_a, w_b), axis=-1)
-    j_sorted = np.take_along_axis(d_jumps, order, axis=-1)
-    cdf_diff = np.cumsum(j_sorted, axis=-1)[..., :-1]
-    integral = np.sum(dz * (cdf_diff ** 2), axis=-1)
+    orig_shape = pa_safe.shape[:-1]
+    pa_flat = pa_safe.reshape(-1, q_len)
+    pb_flat = pb_safe.reshape(-1, q_len)
+    n_rows = int(pa_flat.shape[0])
+    out_flat = np.empty(n_rows, dtype=np.float64)
+
+    # Exact analytical integration of int (F_a(x) - F_b(x))^2 dx where F_a, F_b are continuous
+    # piecewise-linear CDFs interpolating (q_j, tau_j), clamped to 0 for x < q_0 and 1 for x >= q_{Q-1}.
+    chunk_rows = 4096
+    is_a_template = np.concatenate((np.ones(q_len, dtype=np.int64), np.zeros(q_len, dtype=np.int64)))
+    is_b_template = 1 - is_a_template
+    def _eval_pwl(
+        q_arr: np.ndarray,
+        j_idx: np.ndarray,
+        xl: np.ndarray,
+        xr: np.ndarray,
+        pm: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if q_len == 1:
+            f_val = np.where(j_idx == 0, 0.0, 1.0)
+            return f_val, f_val
+        lo = np.clip(j_idx - 1, 0, q_len - 1)
+        hi = np.clip(j_idx, 0, q_len - 1)
+        q_lo = np.take_along_axis(q_arr, lo, axis=-1)
+        q_hi = np.take_along_axis(q_arr, hi, axis=-1)
+        t_lo = taus[lo]
+        t_hi = taus[hi]
+        interior = (j_idx > 0) & (j_idx < q_len) & pm
+        span = np.where(interior & (q_hi > q_lo), q_hi - q_lo, 1.0)
+        slope = np.where(interior & (q_hi > q_lo), (t_hi - t_lo) / span, 0.0)
+        f_l = np.where(j_idx == 0, 0.0, np.where(j_idx == q_len, 1.0, t_lo + slope * (xl - q_lo)))
+        f_r = np.where(j_idx == 0, 0.0, np.where(j_idx == q_len, 1.0, t_lo + slope * (xr - q_lo)))
+        return f_l, f_r
+
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        qa = pa_flat[start:end]
+        qb = pb_flat[start:end]
+        knots = np.concatenate((qa, qb), axis=-1)
+        order = np.argsort(knots, axis=-1, kind="mergesort")
+        x_sorted = np.take_along_axis(knots, order, axis=-1)
+        x_left = x_sorted[:, :-1]
+        x_right = x_sorted[:, 1:]
+        dx = x_right - x_left
+        pos_mask = dx > 0.0
+
+        # For any interval with dx > 0, all knots == x_left lie at <= k and all knots == x_right lie at >= k+1.
+        is_a_sorted = is_a_template[order]
+        is_b_sorted = is_b_template[order]
+        ja = np.cumsum(is_a_sorted, axis=-1)[:, :-1]
+        jb = np.cumsum(is_b_sorted, axis=-1)[:, :-1]
+
+        fa_l, fa_r = _eval_pwl(qa, ja, x_left, x_right, pos_mask)
+        fb_l, fb_r = _eval_pwl(qb, jb, x_left, x_right, pos_mask)
+        d0 = fa_l - fb_l
+        d1 = fa_r - fb_r
+        out_flat[start:end] = np.sum(
+            np.where(pos_mask, (dx / 3.0) * (d0 * d0 + d0 * d1 + d1 * d1), 0.0),
+            axis=-1,
+        )
+
+    integral = out_flat.reshape(orig_shape)
     return np.asarray(np.where(finite_mask, np.maximum(integral, 0.0), np.nan), dtype=np.float64)
 
 

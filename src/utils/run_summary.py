@@ -80,6 +80,7 @@ def classify_exception_status(exc: BaseException) -> str:
 def write_run_summary(
     run_id: str, metrics: Mapping[str, Any], *, status: str = "ok", nan_detected: bool = False,
     git_sha: str | None = None, runs_dir: Path | str = Path("artifacts/runs"),
+    extra_fields: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically write ``runs_dir / run_id / 'summary.json'``."""
     if not isinstance(run_id, str):
@@ -91,7 +92,16 @@ def write_run_summary(
         raise ValueError(f"Invalid status {status!r}; expected one of {sorted(VALID_STATUSES)}")
     resolved_sha = git_sha.strip() if (isinstance(git_sha, str) and git_sha.strip()) else resolve_git_sha()
     clean_metrics, has_nf = sanitize_flat_metrics(metrics)
-    payload = {"run_id": clean_id, "git_sha": resolved_sha, "status": status, "nan_detected": bool(nan_detected or has_nf), "metrics": clean_metrics}
+    payload: dict[str, Any] = {
+        "run_id": clean_id,
+        "git_sha": resolved_sha,
+        "status": status,
+        "nan_detected": bool(nan_detected or has_nf),
+        "metrics": clean_metrics,
+    }
+    if extra_fields:
+        for k, v in extra_fields.items():
+            payload[str(k)] = v
     serialized = json.dumps(payload, indent=2, allow_nan=False) + "\n"
 
     run_dir = Path(runs_dir) / clean_id

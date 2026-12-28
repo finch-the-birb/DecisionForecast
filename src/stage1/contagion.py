@@ -183,10 +183,12 @@ class CrossAssetContagionBlock(nn.Module):
         safe_mask = mask.clone()
         safe_mask[:, 0] = safe_mask[:, 0] | (~row_has_valid)
 
-        # Sanitize non-finite values before torch.where so 0 * NaN never poisons backward gradients
-        # for direct callers outside SynchronizedPanelDataset.
-        h_safe = torch.nan_to_num(h_repr, nan=0.0, posinf=0.0, neginf=0.0)
-        h_clean = torch.where(mask.unsqueeze(-1), h_safe, torch.zeros_like(h_safe))
+        # Scope non-finite sanitization strictly to inactive (~mask) ticker positions so
+        # active-ticker NaN/Inf values propagate loudly while inactive padding never triggers
+        # 0 * NaN gradient leakage in backward for direct callers outside SynchronizedPanelDataset.
+        mask_exp = mask.unsqueeze(-1)
+        h_safe = torch.where(mask_exp, h_repr, torch.nan_to_num(h_repr, nan=0.0, posinf=0.0, neginf=0.0))
+        h_clean = torch.where(mask_exp, h_safe, torch.zeros_like(h_safe))
         inducing = self.inducing_points.to(device=h_repr.device, dtype=h_repr.dtype).expand(bsz, -1, -1)
         h_ind = self.mab_ind(inducing, h_clean, key_padding_mask=~safe_mask)
         isab_out = self.mab_out(h_clean, h_ind)

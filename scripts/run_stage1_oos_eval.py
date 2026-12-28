@@ -577,8 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pareto-tail",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable Pareto left-tail secondary ES/FZ0 diagnostics flag (default: --pareto-tail).",
+        default=False,
+        help=(
+            "Diagnostic metadata toggle setting pareto_tail_enabled (default: --no-pareto-tail). "
+            "Note: oos_pipeline always emits both flat-tail (cal_fz0*) and Pareto-tail (cal_fz0_pareto*) diagnostics."
+        ),
     )
     parser.add_argument("--data-root", type=Path, default=None, help="Optional FNSPID data root for anchor_gjr_sigma or ewma_shared reconstruction.")
     parser.add_argument("--panel-cache-dir", type=Path, default=None, help="Optional directory override for panel cache .npz files (e.g. OOD caches).")

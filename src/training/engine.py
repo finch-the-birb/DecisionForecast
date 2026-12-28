@@ -127,8 +127,12 @@ def train_one_epoch(
         bp = out.diagnostics.get("branch_preds")
         if aux_fn is not None and isinstance(bp, Mapping):
             news_valid = cast(torch.Tensor, bp["win_has_news"]).to(device=device, dtype=torch.bool) & valid_mask
-            if bool(news_valid.any()):
-                loss_aux, _ = aux_fn(cast(torch.Tensor, bp["q_hat_txt_live"]).float(), y_f32, valid_mask=news_valid, scale_sigma=sig_f32)
+            news_h_mask = news_valid.unsqueeze(-1) & target_valid_mask
+            if bool(news_h_mask.any()):
+                q_aux = cast(torch.Tensor, bp["q_hat_txt_live"]).float()[news_h_mask].unsqueeze(1)
+                y_aux = y_f32[news_h_mask].unsqueeze(1)
+                sig_aux = sig_f32[news_h_mask].unsqueeze(1)
+                loss_aux, _ = aux_fn(q_aux, y_aux, valid_mask=None, scale_sigma=sig_aux)
                 step_aux = float(loss_aux.detach().item())
                 total_loss = total_loss + float(lambda_text_aux) * loss_aux
 
@@ -139,7 +143,8 @@ def train_one_epoch(
         if float(ogm_alpha) > 0.0:
             ogm = apply_excess_loss_ogm_ge(
                 out, y_f32, pgroups, ogm_alpha=float(ogm_alpha), k_min=float(ogm_k_min),
-                ge_std=float(ogm_ge_std), valid_mask=valid_mask, quantiles=quantiles,
+                ge_std=float(ogm_ge_std), valid_mask=valid_mask,
+                target_valid_mask=target_valid_mask, quantiles=quantiles,
                 scale_sigma=sig_f32,
             )
             if ogm.get("active", 0.0) > 0.0:

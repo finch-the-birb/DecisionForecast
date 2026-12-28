@@ -427,7 +427,9 @@ def apply_excess_loss_ogm_ge(
     param_groups: Mapping[str, Sequence[nn.Parameter]], *,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ogm_alpha: float = 0.5, k_min: float = 0.5, ge_std: float = 0.0, eps: float = 1e-4,
-    valid_mask: torch.Tensor | None = None, quantiles: Sequence[float] = STAGE1_QUANTILES,
+    valid_mask: torch.Tensor | None = None,
+    target_valid_mask: torch.Tensor | None = None,
+    quantiles: Sequence[float] = STAGE1_QUANTILES,
     generator: torch.Generator | None = None,
     scale_sigma: torch.Tensor | None = None,
 ) -> dict[str, float]:
@@ -451,28 +453,61 @@ def apply_excess_loss_ogm_ge(
     if not bool(active_mask.any()):
         return {"k_ts": 1.0, "k_text": 1.0, "rho_ts_excess": 1.0, "active": 0.0}
 
+    use_elem_mask = False
+    active_h_mask: torch.Tensor | None = None
+    if target_valid_mask is not None:
+        if target_valid_mask.shape != y_target.shape:
+            raise ValueError("target_valid_mask shape mismatch against y_target")
+        active_h_mask = active_mask.unsqueeze(-1) & target_valid_mask.to(device=y_target.device, dtype=torch.bool)
+        if not bool(active_h_mask.any()):
+            return {"k_ts": 1.0, "k_text": 1.0, "rho_ts_excess": 1.0, "active": 0.0}
+        use_elem_mask = not bool((active_h_mask == active_mask.unsqueeze(-1).expand_as(y_target)).all())
+
     resolved_sigma: torch.Tensor | None = scale_sigma
     if resolved_sigma is None and isinstance(diagnostics_or_output, Stage1Output):
         resolved_sigma = diagnostics_or_output.sigma_h.detach()
     with torch.no_grad():
-        y_act = y_target[active_mask].float()
-        if loss_fn is not None:
-            eval_fn = loss_fn
-            loss_ts = float(eval_fn(q_ts.detach()[active_mask].float(), y_act).item())
-            loss_txt = float(eval_fn(q_txt.detach()[active_mask].float(), y_act).item())
-            loss_null = float(eval_fn(q_null.detach()[active_mask].float(), y_act).item())
+        if use_elem_mask and active_h_mask is not None:
+            y_sel = y_target[active_h_mask].float()
+            q_ts_sel = q_ts.detach()[active_h_mask].float()
+            q_txt_sel = q_txt.detach()[active_h_mask].float()
+            q_null_sel = q_null.detach()[active_h_mask].float()
+            if loss_fn is not None:
+                eval_fn = loss_fn
+                loss_ts = float(eval_fn(q_ts_sel, y_sel).item())
+                loss_txt = float(eval_fn(q_txt_sel, y_sel).item())
+                loss_null = float(eval_fn(q_null_sel, y_sel).item())
+            else:
+                crps_fn = ScaleNormalizedTrapezoidalCRPSLoss(
+                    quantiles=quantiles, delta=1e-3, lambda_cross=0.0, tail_weight=0.0, sigma_floor=1e-4, use_huber=False,
+                ).to(device=y_sel.device)
+                sig_sel = (
+                    resolved_sigma.detach().to(device=y_target.device, dtype=torch.float32)[active_h_mask].unsqueeze(1)
+                    if resolved_sigma is not None and resolved_sigma.shape == y_target.shape
+                    else None
+                )
+                loss_ts = float(crps_fn(q_ts_sel.unsqueeze(1), y_sel.unsqueeze(1), scale_sigma=sig_sel)[0].item())
+                loss_txt = float(crps_fn(q_txt_sel.unsqueeze(1), y_sel.unsqueeze(1), scale_sigma=sig_sel)[0].item())
+                loss_null = float(crps_fn(q_null_sel.unsqueeze(1), y_sel.unsqueeze(1), scale_sigma=sig_sel)[0].item())
         else:
-            crps_fn = ScaleNormalizedTrapezoidalCRPSLoss(
-                quantiles=quantiles, delta=1e-3, lambda_cross=0.0, tail_weight=0.0, sigma_floor=1e-4, use_huber=False,
-            ).to(device=y_act.device)
-            sig_act = (
-                resolved_sigma.detach().to(device=y_target.device, dtype=torch.float32)[active_mask]
-                if resolved_sigma is not None and resolved_sigma.shape == y_target.shape
-                else None
-            )
-            loss_ts = float(crps_fn(q_ts.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
-            loss_txt = float(crps_fn(q_txt.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
-            loss_null = float(crps_fn(q_null.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
+            y_act = y_target[active_mask].float()
+            if loss_fn is not None:
+                eval_fn = loss_fn
+                loss_ts = float(eval_fn(q_ts.detach()[active_mask].float(), y_act).item())
+                loss_txt = float(eval_fn(q_txt.detach()[active_mask].float(), y_act).item())
+                loss_null = float(eval_fn(q_null.detach()[active_mask].float(), y_act).item())
+            else:
+                crps_fn = ScaleNormalizedTrapezoidalCRPSLoss(
+                    quantiles=quantiles, delta=1e-3, lambda_cross=0.0, tail_weight=0.0, sigma_floor=1e-4, use_huber=False,
+                ).to(device=y_act.device)
+                sig_act = (
+                    resolved_sigma.detach().to(device=y_target.device, dtype=torch.float32)[active_mask]
+                    if resolved_sigma is not None and resolved_sigma.shape == y_target.shape
+                    else None
+                )
+                loss_ts = float(crps_fn(q_ts.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
+                loss_txt = float(crps_fn(q_txt.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
+                loss_null = float(crps_fn(q_null.detach()[active_mask].float(), y_act, scale_sigma=sig_act)[0].item())
 
     rho_ts = compute_ogm_excess_ratio(loss_txt, loss_ts, loss_null, eps=eps)
     k_ts, k_text = compute_ogm_modulation_factor(rho_ts, ogm_alpha, k_min=k_min), compute_ogm_modulation_factor(1.0 / max(rho_ts, 1e-12), ogm_alpha, k_min=k_min)
