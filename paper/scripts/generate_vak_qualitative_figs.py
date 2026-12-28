@@ -26,6 +26,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.lines import Line2D
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.stats import norm  # type: ignore[import-untyped]
 
@@ -392,7 +393,7 @@ def plot_fans_10d(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str 
         if t_lbl == "TSLA" and "2022-05-19" in list(dates):
             shock_day = list(dates).index("2022-05-19")
 
-        for r_idx, (day_i, reg_lbl) in enumerate(((calm_day, "спокойный режим"), (shock_day, "стресс / новости"))):
+        for r_idx, (day_i, reg_lbl) in enumerate(((calm_day, "спокойный режим"), (shock_day, "всплеск волатильности"))):
             ax = axes[r_idx, c]
             tag = tags[r_idx * 3 + c]
             y_real = pct(targets[day_i, c, :])
@@ -443,13 +444,13 @@ def plot_fans_10d(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str 
             n_news = int(news_count[day_i, c])
             ax.set_title(
                 f"({tag}) {t_lbl} — {reg_lbl}\n"
-                f"Дата: {dates[day_i]} (σ = {sig_pct:.1f}%, новостей: {n_news})",
+                rf"Дата: {dates[day_i]} ($\sigma = {sig_pct:.1f}$%, новостей: {n_news})",
                 fontsize=10.2,
             )
             ax.set_xticks([0, 2, 4, 6, 8, 10])
             ax.set_xlim(0, 10)
             if r_idx == 1:
-                ax.set_xlabel("Горизонт прогноза h, торговые дни")
+                ax.set_xlabel(r"Горизонт прогноза $h$, торговые дни")
             if c == 0:
                 ax.set_ylabel("Накопленная лог-доходность, %")
             if r_idx == 0:
@@ -457,6 +458,25 @@ def plot_fans_10d(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str 
                 span = max(1e-3, y_hi - y_lo)
                 ax.set_ylim(y_lo, y_hi + 0.30 * span)
                 ax.legend(loc="upper left", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.94)
+            elif c == 1:
+                y_lo, y_hi = ax.get_ylim()
+                span = max(1e-3, y_hi - y_lo)
+                ax.set_ylim(y_lo, y_hi + 0.24 * span)
+                ax.legend(loc="upper left", fontsize=7.4, frameon=True, facecolor="white", framealpha=0.94)
+                q95_end = float(q95[-1])
+                ax.annotate(
+                    rf"$q_{{0.95}}(h = 10) = {q95_end:+.1f}$%",
+                    xy=(10.0, q95_end),
+                    xytext=(6.65, q95_end + 0.09 * span),
+                    fontsize=7.7,
+                    fontweight="bold",
+                    color="#007A59",
+                    ha="center",
+                    va="bottom",
+                    bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "edgecolor": "#009E73", "lw": 0.8, "alpha": 0.94},
+                    arrowprops={"arrowstyle": "->", "color": "#009E73", "lw": 0.9},
+                    zorder=6,
+                )
 
     lam = float(data.get("pool_shrink_lambda", 0.75))
     gam = float(data.get("gamma", 0.0))
@@ -504,7 +524,7 @@ def plot_densities(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str
         if t_lbl == "TSLA" and "2022-05-19" in list(dates):
             shock_day = list(dates).index("2022-05-19")
 
-        for c_idx, (day_i, reg_lbl) in enumerate(((calm_day, "спокойный день"), (shock_day, "всплеск волатильности / новости"))):
+        for c_idx, (day_i, reg_lbl) in enumerate(((calm_day, "спокойный день"), (shock_day, "всплеск волатильности"))):
             ax = axes[r_idx, c_idx]
             tag = tags[c_idx]
             y_true_pct = 100.0 * float(targets[day_i, c_t, h_idx])
@@ -534,7 +554,7 @@ def plot_densities(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str
                             ax.fill_between(
                                 y_pct[mask_tail], 0.0, pdf_pct[mask_tail],
                                 color=col, alpha=0.16,
-                                label="Левый хвост 5% (⋮ VaR, -. ES)",
+                                label="Левый хвост 5% (PatchTST)",
                             )
                         ax.axvline(var_05, color=col, ls=":", lw=1.5, alpha=0.92)
                         ax.axvline(es_05, color=col, ls="-.", lw=1.25, alpha=0.82)
@@ -558,16 +578,22 @@ def plot_densities(data: dict[str, Any], *, out_dir: Path = OUT_DIR, suffix: str
             n_news = int(news_count[day_i, c_t])
             ax.set_title(
                 f"({tag}) {t_lbl}, {h_lbl} — {reg_lbl}\n"
-                f"Дата: {dates[day_i]} (σ = {sig_pct:.1f}%, новостей: {n_news})",
+                rf"Дата: {dates[day_i]} ($\sigma = {sig_pct:.1f}$%, новостей: {n_news})",
                 fontsize=10.3,
             )
             ax.set_xlabel("Однодневная лог-доходность, %" if h_idx == 0 else "Накопленная лог-доходность за 10 дн., %")
             if c_idx == 0:
                 ax.set_ylabel("Плотность вероятности f(y)")
-            ax.legend(loc="upper right", fontsize=8.0, frameon=True, facecolor="white", framealpha=0.94)
+            handles, labels = ax.get_legend_handles_labels()
+            handles.extend([
+                Line2D([0], [0], color="#334155", ls=":", lw=1.5, label="5% VaR (пунктир)"),
+                Line2D([0], [0], color="#334155", ls="-.", lw=1.35, label="5% ES (штрихпунктир)"),
+            ])
+            labels.extend(["5% VaR (пунктир)", "5% ES (штрихпунктир)"])
+            ax.legend(handles=handles, labels=labels, loc="upper right", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.94)
 
     fig.suptitle(
-        "Восстановленные плотности распределения (некалибр. квантили) и откалиброванные 5% VaR / ES (тестовый 2022 г.)",
+        "Восстановленные плотности распределения (некалиброванные квантили) и 5% VaR / ES (тестовый 2022 г.)",
         fontsize=11.6,
         fontweight="bold",
         y=1.02,

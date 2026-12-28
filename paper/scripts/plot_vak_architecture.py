@@ -150,43 +150,43 @@ def main() -> None:
     ax.text(
         0.030,
         0.920,
-        r"ЭТАП 1. Вероятностное прогнозирование рыночного риска ($N = 299$ акций США, окно $L = 60$, горизонт $H = 10$)",
+        r"ЭТАП 1. Вероятностное прогнозирование рыночного риска ($N = 299$ акций, ADR и REIT США, окно $L = 60$, горизонт $H = 10$)",
         ha="left",
         va="center",
-        fontsize=10.2,
+        fontsize=10.0,
         fontweight="bold",
         color="#0369A1",
         zorder=2,
     )
 
-    # Branch 1A (top row): 1D log-return -> Selective RevIN -> 1D Encoder
+    # Branch 1A (top row): Log-return series -> Selective RevIN -> Time-series encoder
     draw_box(
         ax, 0.032, 0.778, 0.195, 0.112,
-        "1D лог-доходность",
-        r"Ряд $r_{s,k}$ за $L = 60$ дней" + "\n(без смешивания каналов)",
+        "Ряд лог-доходностей",
+        r"$r_{s,k}$ за окно $L = 60$ дней" + "\n(без смешивания каналов)",
         fc="#EFF6FF", ec="#2563EB",
     )
     draw_box(
         ax, 0.258, 0.778, 0.200, 0.112,
         "Селективная нормализация",
-        r"Центрирование + шкала $\sigma_{t,k}$" + "\n(обнуление сдвига на выходе)",
+        r"Центрирование + масштаб $\sigma_{t,k}$" + "\n(обнуление сдвига на выходе)",
         fc="#DBEAFE", ec="#1D4ED8",
     )
     draw_box(
         ax, 0.488, 0.778, 0.190, 0.112,
-        "1D-энкодер ряда",
-        "PatchTST / TimeMixer / TimeXer\n(независимо по акциям)",
+        "Энкодер временного ряда",
+        "PatchTST / TimeMixer / TimeXer\n(независимо по активам)",
         fc="#FEF3C7", ec="#D97706",
-        sub_fs=7.6,
+        title_fs=8.9, sub_fs=7.6,
     )
 
     # Branch 1B (middle row): News -> FinBERT -> Dedup + Set/MIL (placed in middle so it feeds MSGCA cleanly without crossing HAR!)
     draw_box(
         ax, 0.032, 0.630, 0.195, 0.112,
         "Новости FNSPID",
-        "Дневные метки 00:00 UTC\n(фильтр Жаккара 0.85; тест D−1)",
+        "Дневные метки 00:00 UTC\n(фильтр Жаккара 0.85; сдвиг D−1)",
         fc="#ECFDF5", ec="#059669",
-        sub_fs=7.4,
+        sub_fs=7.3,
     )
     draw_box(
         ax, 0.258, 0.630, 0.175, 0.112,
@@ -211,35 +211,36 @@ def main() -> None:
     draw_box(
         ax, 0.352, 0.482, 0.326, 0.112,
         "Асимметричный HAR-модуль масштаба",
-        r"Каузальный множитель $g_{t,h,k} > 0$" + "\n(сохраняет абсолютный уровень стресса)",
+        r"Каузальный множитель $g_{t,h,k} > 0$" + "\n(сохраняет абсолютный уровень риска)",
         fc="#FFEDD5", ec="#C2410C",
     )
 
-    # Right column inside Band 1: MSGCA / T3 -> Raw quantiles (split cleanly: Stage 1 eval vs raw handoff to Stage 2!)
+    # Right column inside Band 1: MSGCA -> Raw quantiles (split cleanly: Stage 1 eval vs raw handoff to Stage 2!)
     draw_box(
         ax, 0.718, 0.700, 0.246, 0.178,
-        "Слияние MSGCA / T3",
-        r"Вентиль $\alpha_0 = 0.05$ + OGM-GE; T3: новизна;" + "\n"
+        "Слияние MSGCA",
+        r"Вентиль $\alpha_0 = 0.05$ + OGM-GE;" + "\n"
+        + "фильтр новизны сообщений;\n"
         + "монотонный блок 15 квантилей\n"
-        + r"(Стьюдент $\nu_h \in [5, 12]$, $\alpha_{\mathrm{res}} = 0.25$)",
+        + r"(распределение Стьюдента $\nu_h \in [5, 12]$)",
         fc="#FEF9C3", ec="#B45309",
-        sub_fs=7.6,
+        sub_fs=7.3,
     )
     draw_box(
         ax, 0.718, 0.482, 0.116, 0.168,
-        "Денорм.\n(сырые кв.)",
+        "Денорма-\nлизация",
         r"$q_{0.05}, q_{0.50}, q_{0.95}$" + "\n"
-        + r"(без повторной" + "\n" + r"калибровки)",
+        + "(некалибр.\nквантили)",
         fc="#DBEAFE", ec="#1D4ED8",
         title_fs=8.4, sub_fs=7.3,
     )
     draw_box(
         ax, 0.848, 0.482, 0.116, 0.168,
         "Оценка\n1-го этапа",
-        r"$\sigma$-CQR ($\lambda=0.75$)" + "\n"
-        + r"Hommel, $Z_2$" + "\n" + r"(только отчёт)",
+        r"$\sigma$-CQR ($\lambda = 0.75$)" + "\n"
+        + "поправка Хоммеля,\n" + r"тест $Z_2$ (отчёт)",
         fc="#FEE2E2", ec="#DC2626",
-        title_fs=8.4, sub_fs=7.3,
+        title_fs=8.4, sub_fs=7.0,
     )
 
     # Arrows inside Band 1 (ZERO crossings!)
@@ -266,10 +267,10 @@ def main() -> None:
     ax.text(
         0.455,
         0.422,
-        r"Сырые квантили ($q_{0.05}, q_{0.50}, q_{0.95}$) и шкалы риска ($N = 299$, однократная калибровка на этапе 2)",
+        r"Некалиброванные квантили ($q_{0.05}, q_{0.50}, q_{0.95}$) и оценки масштаба риска ($N = 299$, однократная калибровка на этапе 2)",
         ha="center",
         va="center",
-        fontsize=8.3,
+        fontsize=8.0,
         fontweight="bold",
         color="#0F172A",
         bbox={"boxstyle": "round,pad=0.28", "facecolor": "#F1F5F9", "edgecolor": "#475569", "lw": 1.0},
@@ -294,10 +295,10 @@ def main() -> None:
     ax.text(
         0.155,
         0.358,
-        r"ЭТАП 2. Робастная конформная оптимизация портфеля ($N = 299$ чистых акций США, комиссии 5–10 б.п.)",
+        r"ЭТАП 2. Робастная конформная оптимизация портфеля ($N = 299$ акций, ADR и REIT США, комиссии 5–10 б.п.)",
         ha="left",
         va="center",
-        fontsize=10.2,
+        fontsize=10.0,
         fontweight="bold",
         color="#047857",
         zorder=2,
@@ -306,9 +307,9 @@ def main() -> None:
     draw_box(
         ax, 0.032, 0.198, 0.165, 0.132,
         "Сглаживание EWMA",
-        r"Каузальный фильтр" + "\n" + r"Static EWMA ($\lambda = 0.90$)" + "\n(оборот ↓ на 43–56%)",
+        r"Каузальный фильтр ($\lambda = 0.90$)" + "\n(снижение оборачиваемости\nна 43–56%)",
         fc="#E0F2FE", ec="#0284C7",
-        sub_fs=7.7,
+        sub_fs=7.1,
     )
     draw_box(
         ax, 0.222, 0.198, 0.175, 0.132,
@@ -319,8 +320,9 @@ def main() -> None:
     draw_box(
         ax, 0.422, 0.198, 0.175, 0.132,
         "Конформный эллипсоид",
-        "Запаздывающий ACI,\nCVaR-CQR / Exo-ACI\n(покрытие 92.1–96.7%)",
+        r"ACI с учётом лага $h = 10$," + "\nCVaR-CQR / Exo-ACI\n(покрытие 92.1–96.7%)",
         fc="#FEF3C7", ec="#D97706",
+        title_fs=8.9, sub_fs=7.5,
     )
     draw_box(
         ax, 0.622, 0.198, 0.170, 0.132,
@@ -339,7 +341,7 @@ def main() -> None:
         ax, 0.245, 0.044, 0.545, 0.112,
         "Валидационная адаптация LoRA (Val-1, стратегия Port-5)",
         r"Неявное дифференцирование KKT Вудбери при фиксированном радиусе ($\partial r_{\mathrm{fixed}} / \partial \Delta W \equiv 0$);" + "\n"
-        + r"37/37 активных факторных шагов ($K = 10$), $\lambda_{\mathrm{real}} = 0.25$ (неуниверсальное уточнение)",
+        + r"факторный ранг $K = 10$, $\lambda_{\mathrm{real}} = 0.25$ (эффект зависит от базовой модели)",
         fc="#FDF2F8", ec="#BE185D", title_col="#831843", sub_col="#4C0519",
         sub_fs=7.6,
     )
