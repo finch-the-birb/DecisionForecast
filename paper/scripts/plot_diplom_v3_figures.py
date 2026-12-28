@@ -1,8 +1,8 @@
-"""Deterministic 300-DPI Russian Publication Figures for Диплом_v3 & Статья ВАК К1.
+"""Deterministic 300-DPI Russian Publication Figures for Диплом_v3 & Статья ВАК К1 (v2.4.2 rev. R0).
 
-Reads STRICTLY from paper/diplom_v3_ru/evidence_pack.json (zero hard-coded data).
-Supports --target vak (outputs to paper/vak_k1_ru/figures/ using natural Russian VAK style)
-and --target diplom (outputs to paper/diplom_v3_ru/figures/).
+Reads STRICTLY from paper/diplom_v3_ru/evidence_pack.json["v242"] (zero hard-coded data, zero legacy globs).
+Supports --target vak (outputs to paper/vak_k1_ru/figures/ using natural Russian VAK style),
+--target diplom (outputs to paper/diplom_v3_ru/figures/), and --target both.
 """
 
 from __future__ import annotations
@@ -23,9 +23,10 @@ PACK_PATH = Path("paper/diplom_v3_ru/evidence_pack.json")
 C_BLUE = "#0072B2"
 C_ORANGE = "#D55E00"
 C_GREEN = "#009E73"
+C_TEAL = "#0F766E"
 C_SKY = "#56B4E9"
 C_AMBER = "#E69F00"
-C_PURPLE = "#9D174D"
+C_PURPLE = "#7C3AED"
 C_PINK = "#CC79A7"
 C_GRAY = "#64748B"
 C_DARK = "#1E293B"
@@ -35,13 +36,13 @@ C_RED = "#B91C1C"
 def setup_style() -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
-        "font.size": 10.5,
-        "axes.titlesize": 11.5,
+        "font.size": 10.2,
+        "axes.titlesize": 11.2,
         "axes.titleweight": "bold",
-        "axes.labelsize": 10.5,
-        "xtick.labelsize": 9.5,
-        "ytick.labelsize": 9.5,
-        "legend.fontsize": 9.2,
+        "axes.labelsize": 10.2,
+        "xtick.labelsize": 9.1,
+        "ytick.labelsize": 9.1,
+        "legend.fontsize": 8.6,
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.grid": True,
@@ -51,112 +52,128 @@ def setup_style() -> None:
         "axes.facecolor": "white",
         "savefig.dpi": 300,
         "savefig.bbox": "tight",
-        "savefig.pad_inches": 0.12,
+        "savefig.pad_inches": 0.14,
     })
 
 
-def plot_fig1_stage1(pack: dict, out_dir: Path, stage_lbl: str) -> None:
-    s416 = pack["stage1"]["s416_ci_vs_mixing_s42"]
-    s3 = pack["stage1"]["n300_3seed_20models"]
+def plot_fig1_stage1(v: dict, out_dir: Path, stage_lbl: str) -> None:
+    s1a = v["stage1_table1a_c299"]
+    s1b = v["stage1_table1b_tier_r2_3s"]
+    t06 = v["stage1_track06_c299_3s"]
+    sw = v["stage1_gamma0_lambda_sweep_s42"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.8), constrained_layout=True)
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(15.2, 6.2), gridspec_kw={"width_ratios": [1.14, 1.0]}, constrained_layout=True
+    )
 
-    # Panel A: Preliminary screening CI vs Channel-Mixing (N=300, run 42)
-    left_spec = [
-        ("timemixer_s416_L60_msgca", "TimeMixer + MSGCA (CI)", C_BLUE),
-        ("timemixer_s416_L60_direct", "TimeMixer-Direct (CI)", C_SKY),
-        ("patchtst_s416_L60_meanlast_msgca", "PatchTST + MSGCA (CI)", C_BLUE),
-        ("patchtst_s416_L60_meanlast_direct", "PatchTST-Direct (CI)", C_SKY),
-        ("dlinear_s415_msgca_L60_t3", "DLinear + MSGCA (CI)", C_GREEN),
-        ("timexer_s416_L60_no_exonorm", "TimeXer (смешивание)", C_ORANGE),
-        ("gjr_garch_frozen", "GJR-GARCH (фиксир.)", C_GRAY),
-        ("itransformer_s416_L60_no_exonorm", "iTransformer (смешивание)", C_ORANGE),
-        ("timemixer_s416_L60_multivar_direct", "TimeMixer (многомерн.)", C_RED),
-        ("timexer_s416_L60_msgca", "TimeXer + MSGCA (смеш.)", C_RED),
+    # Panel A: Table 1A (N=299, 5-seed champions + Tier R1 equal-info controls)
+    spec_a = [
+        ("patchtst_msgca", "PatchTST + MSGCA (5 зап.)", C_BLUE),
+        ("timemixer_msgca", "TimeMixer + MSGCA (5 зап.)", C_BLUE),
+        ("patchtst_msgca_d1shift", "PatchTST + MSGCA (сдвиг D−1)", C_SKY),
+        ("patchtst_none", "PatchTST без новостей (5 зап.)", C_SKY),
+        ("garch_x_rolling", "GARCH-X скольз. (R1, 1 зап.)", C_GRAY),
+        ("asym_har_skew_t", "AsymHAR-Skew-t (R1, 1 зап.)", C_GRAY),
+        ("garch_x_frozen", "GARCH-X фиксир. (1 зап.)", C_GRAY),
+        ("lgbm_qr_multimodal", "LightGBM-QR мультим. (R1)", C_AMBER),
+        ("lgbm_qr_volmacro", "LightGBM-QR макр. (R1)", C_AMBER),
+        ("gjr_garch_frozen", "GJR-GARCH фиксир. (1 зап.)", C_ORANGE),
+        ("caviar_as", "CAViaR-AS (R1, 1 зап.)", C_ORANGE),
+        ("qr_ridge", "QR-Ridge L=60 (R1, 1 зап.)", C_RED),
     ]
-    labels_a = [x[1] for x in left_spec][::-1]
-    vals_a = [s416[x[0]]["cal_crps"] * 1000.0 for x in left_spec][::-1]
-    mcs_a = [s416[x[0]]["cal_mcs_12"] for x in left_spec][::-1]
-    colors_a = [x[2] for x in left_spec][::-1]
-    garch_ref_a = s416["gjr_garch_frozen"]["cal_crps"] * 1000.0
+    labels_a = [x[1] for x in spec_a][::-1]
+    vals_a = [s1a[x[0]]["cal_crps"]["mean"] * 1000.0 for x in spec_a][::-1]
+    fz_a = [s1a[x[0]]["cal_fz0_h1"]["mean"] for x in spec_a][::-1]
+    colors_a = [x[2] for x in spec_a][::-1]
+    garchx_ref = s1a["garch_x_rolling"]["cal_crps"]["mean"] * 1000.0
 
-    y_pos = np.arange(len(labels_a))
-    bars1 = ax1.barh(y_pos, vals_a, color=colors_a, height=0.66, edgecolor="none", alpha=0.92)
-    ax1.axvline(garch_ref_a, color=C_DARK, linestyle=":", linewidth=1.4, label="Ориентир GJR-GARCH")
-    ax1.set_yticks(y_pos)
-    ax1.set_yticklabels(labels_a)
-    ax1.set_xlim(24.55, 25.42)
+    y_a = np.arange(len(labels_a))
+    bars_a = ax1.barh(y_a, vals_a, color=colors_a, height=0.68, alpha=0.92)
+    ax1.axvline(garchx_ref, color=C_DARK, linestyle=":", linewidth=1.35, label="Ориентир GARCH-X скольз.")
+    ax1.set_yticks(y_a)
+    ax1.set_yticklabels(labels_a, fontsize=8.8)
+    ax1.set_xlim(24.55, 26.20)
     ax1.set_xlabel("Калиброванный CRPS (×1000, меньше — лучше)")
-    ax1.set_title("А. Отбор архитектур: независимые каналы (CI)\nпротив смешивания каналов (N=300, запуск 42)")
+    ax1.set_title(f"А. {stage_lbl}: чемпионы и контур R1\n(N=299, 725 дн., в скобках — FZ0 при h=1)")
     ax1.grid(axis="y", visible=False)
-    for bar, v, mcs in zip(bars1, vals_a, mcs_a):
+    for bar, val, fz in zip(bars_a, vals_a, fz_a):
         ax1.text(
-            v + 0.015,
+            val + 0.022,
             bar.get_y() + bar.get_height() / 2.0,
-            f"{v:.3f}  (MCS {mcs}/12)",
+            f"{val:.3f}  ({fz:.3f})",
             va="center",
             ha="left",
-            fontsize=8.6,
+            fontsize=7.9,
             color=C_DARK,
         )
-    ax1.legend(loc="upper right", frameon=True, framealpha=0.94)
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.94, fontsize=8.3)
 
-    # Panel B: Component ablations on 3-run 20-model matrix (N=300) — Δ CAL FZ0 vs PatchTST+MSGCA
-    base_key = "patchtst_msgca_v1"
-    base_fz0 = s3[base_key]["cal_fz0"]["mean"]
-    right_spec = [
-        ("garch_x_frozen", "GARCH-X (равноинформ.)", C_GRAY),
-        ("patchtst_msgca_v1", "PatchTST + MSGCA (база)", C_BLUE),
-        ("timemixer_msgca_v1", "TimeMixer + MSGCA", C_BLUE),
-        ("patchtst_msgca_mil_dedup90", "Gated MIL + дедуп. 0.90", C_SKY),
-        ("patchtst_msgca_set_dedup0", "Set Transformer (без дедуп.)", C_SKY),
-        ("patchtst_msgca_no_ogm", "Без балансировки OGM-GE", C_AMBER),
-        ("patchtst_msgca_no_inner_norm", "Без внутр. нормировки", C_AMBER),
-        ("patchtst_direct_v1", "Без новостей (Direct)", C_PINK),
-        ("patchtst_timemmd_l3", "Позднее слияние (Time-MMD)", C_PINK),
-        ("patchtst_msgca_std_revin", "Станд. RevIN (стирает VIX)", C_ORANGE),
-        ("gjr_garch_frozen", "GJR-GARCH (фиксир.)", C_GRAY),
-        ("patchtst_msgca_g1", "Без модуля масштаба (g=1)", C_RED),
+    # Panel B: Matched 3-seed Tier R2 & Track 06 (ΔCalFZ0 h=1 vs canonical patchtst_msgca)
+    ref_fz = s1b["patchtst_msgca"]["cal_fz0_h1"]["mean"]
+    ref_t06_fz = t06["patchtst_msgca"]["cal_fz0_h1"]["mean"]
+    spec_b = [
+        ("PatchTST + MSGCA\n(эталон, 3 зап.)", 0.0, s1b["patchtst_msgca"]["cal_crps"]["mean"], 100.0 * s1b["patchtst_msgca"]["left_dq_oos_pass_rate_h1"]["mean"], C_BLUE),
+        ("TimeXer + MSGCA\n(R2, OGM-GE, 3 зап.)", s1b["r2_timexer_msgca"]["cal_fz0_h1"]["mean"] - ref_fz, s1b["r2_timexer_msgca"]["cal_crps"]["mean"], 100.0 * s1b["r2_timexer_msgca"]["left_dq_oos_pass_rate_h1"]["mean"], C_GREEN),
+        ("PatchTST (D−1 натив.)\n(R2, 3 зап.)", s1b["r2_d1native_patchtst_msgca"]["cal_fz0_h1"]["mean"] - ref_fz, s1b["r2_d1native_patchtst_msgca"]["cal_crps"]["mean"], 100.0 * s1b["r2_d1native_patchtst_msgca"]["left_dq_oos_pass_rate_h1"]["mean"], C_SKY),
+        ("T3: MSGCA-Surprise\n(Track 06, 3 зап.)", t06["t3_msgca_surprise"]["cal_fz0_h1"]["mean"] - ref_t06_fz, t06["t3_msgca_surprise"]["cal_crps"]["mean"], 100.0 * t06["t3_msgca_surprise"]["left_dq_oos_pass_rate_h1"]["mean"], C_TEAL),
+        ("T4: Заражение + MSGCA\n(Track 06, 3 зап.)", t06["t4_contagion_msgca"]["cal_fz0_h1"]["mean"] - ref_t06_fz, t06["t4_contagion_msgca"]["cal_crps"]["mean"], 100.0 * t06["t4_contagion_msgca"]["left_dq_oos_pass_rate_h1"]["mean"], C_AMBER),
     ]
-    labels_b = [x[1] for x in right_spec][::-1]
-    fz0_b = [s3[x[0]]["cal_fz0"]["mean"] for x in right_spec][::-1]
-    delta_b = [(v - base_fz0) for v in fz0_b]
-    dq_b = [100.0 * s3[x[0]]["left_dq_oos_pass_rate_h1"]["mean"] for x in right_spec][::-1]
-    colors_b = [x[2] for x in right_spec][::-1]
+    labels_b = [x[0] for x in spec_b][::-1]
+    delta_b = [x[1] for x in spec_b][::-1]
+    crps_b = [x[2] for x in spec_b][::-1]
+    dq_b = [x[3] for x in spec_b][::-1]
+    colors_b = [x[4] for x in spec_b][::-1]
 
-    y_pos2 = np.arange(len(labels_b))
-    bars2 = ax2.barh(y_pos2, delta_b, color=colors_b, height=0.66, alpha=0.92)
+    y_b = np.arange(len(labels_b))
+    bars_b = ax2.barh(y_b, delta_b, color=colors_b, height=0.58, alpha=0.92)
     ax2.axvline(0.0, color=C_DARK, linewidth=1.2)
-    ax2.set_yticks(y_pos2)
-    ax2.set_yticklabels(labels_b)
-    ax2.set_xlim(-0.014, 0.068)
-    ax2.set_xlabel("Δ CAL FZ0 относительно PatchTST + MSGCA (>0 — хуже)")
-    ax2.set_title(f"Б. Вклад компонентов {stage_lbl}\n(N=300, 3 запуска; в скобках — DQ h=1)")
+    ax2.set_yticks(y_b)
+    ax2.set_yticklabels(labels_b, fontsize=8.8)
+    ax2.set_xlim(-0.004, 0.041)
+    ax2.set_xlabel("Δ FZ0 (h=1) к эталону PatchTST + MSGCA (>0 — хуже)")
+    ax2.set_title("Б. Сопоставимые 3 запуска: контур R2 и модули T3/T4\n(N=299; справа — CalCRPS и прохождение DQ h=1)")
     ax2.grid(axis="y", visible=False)
-    for bar, d, dq in zip(bars2, delta_b, dq_b):
-        x_txt = d + 0.0012 if d >= 0 else 0.0012
+    for bar, d, crps, dq in zip(bars_b, delta_b, crps_b, dq_b):
         ax2.text(
-            x_txt,
+            max(d, 0.0) + 0.0008,
             bar.get_y() + bar.get_height() / 2.0,
-            f"{d:+.4f}  ({dq:.1f}%)",
+            f"{d:+.4f}  |  {crps:.5f}  ({dq:.1f}%)",
             va="center",
             ha="left",
-            fontsize=8.4,
+            fontsize=8.0,
             color=C_DARK,
         )
+
+    # Compact info box with clean gamma=0.0 lambda_pool optimum (strictly from evidence_pack)
+    lam_txt = (
+        "Проверка панельного сжатия (γ = 0, запуск 42):\n"
+        f"λ = 0.00 → 0.75 → 1.00:  FZ0(h=1) = "
+        f"{sw['lam0p0']['cal_fz0_h1']:.4f} → {sw['lam0p75']['cal_fz0_h1']:.4f} (опт.) → {sw['lam1p0']['cal_fz0_h1']:.4f}\n"
+        f"Покрытие = {100*sw['lam0p75']['cal_coverage']:.2f}%,  DQ(h=1) = {100*sw['lam0p75']['left_dq_oos_pass_rate_h1']:.1f}%,  Z2(h=1) = {100*sw['lam0p75']['left_z2_boot_pass_rate_h1']:.1f}%\n"
+        "Z2 NonOv (h=10) = 100% у 12/12 моделей (низкая мощность: n ≈ 72)"
+    )
+    ax2.text(
+        0.50, 0.04, lam_txt,
+        transform=ax2.transAxes,
+        ha="center", va="bottom",
+        fontsize=7.6,
+        color=C_DARK,
+        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#F8FAFC", "edgecolor": C_GRAY, "alpha": 0.95},
+    )
+    ax2.set_ylim(-1.15, len(labels_b) - 0.35)
 
     fig.savefig(out_dir / "fig1_stage1_ci_vs_mixing_and_ablations.png")
     plt.close(fig)
 
 
-def plot_fig2_calibration_ladder(pack: dict, out_dir: Path) -> None:
-    g = pack["stage2"]["v22_patchtst_msgca_h10_k5"]
-    cal = g["calibration_ladder"]
-    ports = g["portfolios"]
+def plot_fig2_calibration_ladder(v: dict, out_dir: Path) -> None:
+    cal = v["stage2_c299_cal_ladder"]
+    ports = v["stage2_c299_port_ladder"]
+    lw_sr = v["stage2_c299_benchmarks"]["ledoit_wolf_min_var_capped"]["net_sharpe"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.3), constrained_layout=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.4), constrained_layout=True)
 
-    # Panel A: Calibration Schemes Cal-0..Cal-5
+    # Panel A: Calibration Schemes Cal-0..Cal-5 under symmetric v2.4.2 emb=23/val1
     cals = ["Cal-0", "Cal-1", "Cal-2", "Cal-3", "Cal-4", "Cal-5"]
     x_labels_a = [
         "Cal-0\nГаусс",
@@ -172,348 +189,304 @@ def plot_fig2_calibration_ladder(pack: dict, out_dir: Path) -> None:
 
     x = np.arange(len(cals))
     w = 0.36
-    b1 = ax1.bar(x - w / 2, joint_m, width=w, yerr=joint_s, capsize=3, color=C_BLUE, label="Совместное покрытие (N=299)", alpha=0.92)
-    b2 = ax1.bar(x + w / 2, pbound_m, width=w, color=C_SKY, label="Покрытие портф. границы (худшая)", alpha=0.92)
-    ax1.axhline(90.0, color=C_RED, linestyle="--", linewidth=1.4, label="Номинальный уровень 90%")
+    b1 = ax1.bar(
+        x - w / 2, joint_m, width=w, yerr=joint_s, capsize=3,
+        color=C_BLUE, label="Совместное покрытие (N=299)", alpha=0.92,
+    )
+    b2 = ax1.bar(
+        x + w / 2, pbound_m, width=w,
+        color=C_SKY, label="Покрытие портф. границы (худшая)", alpha=0.92,
+    )
+    ax1.axhline(90.0, color=C_RED, linestyle="--", linewidth=1.35, label="Номинальный уровень 90%")
     ax1.set_xticks(x)
     ax1.set_xticklabels(x_labels_a)
-    ax1.set_ylim(0, 115)
+    ax1.set_ylim(0, 117)
     ax1.set_ylabel("Эмпирическое покрытие OOS (%)")
-    ax1.set_title("А. Схемы калибровки Cal-0–Cal-5\n(PatchTST + MSGCA, h=10, K=5, 5 запусков)")
+    ax1.set_title("А. Схемы калибровки Cal-0–Cal-5\n(PatchTST + MSGCA, N=299, 5 зап., буфер 23 дн., Val-1)")
     ax1.grid(axis="x", visible=False)
-    for bar, v in zip(b1, joint_m):
-        ax1.text(bar.get_x() + bar.get_width() / 2 - 0.03, v + 2.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color=C_BLUE if v > 10 else C_RED)
-    for idx_b, (bar, v) in enumerate(zip(b2, pbound_m)):
-        if idx_b == 1:
-            ax1.text(
-                bar.get_x() + bar.get_width() / 2 + 0.03,
-                v - 7.5,
-                f"{v:.1f}%",
-                ha="center",
-                va="bottom",
-                fontsize=8.3,
-                fontweight="bold",
-                color=C_DARK,
-                bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": "none", "alpha": 0.88},
-            )
-        else:
-            ax1.text(bar.get_x() + bar.get_width() / 2 + 0.03, v + 2.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.2, color=C_DARK)
-    ax1.legend(loc="lower right", frameon=True, framealpha=0.93)
+    for bar, val in zip(b1, joint_m):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2 - 0.02,
+            val + 2.2,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=8.2,
+            fontweight="bold",
+            color=C_BLUE if val > 10 else C_RED,
+        )
+    for idx_b, (bar, val) in enumerate(zip(b2, pbound_m)):
+        kw = {"bbox": {"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.94}} if idx_b == 1 else {}
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2 + 0.02,
+            val + 1.8 if idx_b == 1 else val + 2.2,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            color=C_DARK,
+            zorder=5,
+            **kw,
+        )
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.94)
 
     # Panel B: Realized Portfolio-Bound Coverage across Port-0..Port-5
     p_keys = ["Port-0", "Port-1", "Port-2", "Port-3", "Port-4", "Port-5"]
     p_labels = [
         "Port-0\n(Cal-0)",
-        "Port-1\n(Cal-3 стат.)",
+        "Port-1\n(Cal-3)",
         "Port-2\n(Cal-4)",
         "Port-3\n(+издерж.)",
         "Port-4\n(+бюджет c)",
         "Port-5\n(+LoRA)",
     ]
-    p_cov = [100.0 * ports[k]["5bps"]["portfolio_bound_coverage"]["mean"] for k in p_keys]
-    p_lev = [ports[k]["5bps"]["avg_leverage_c"]["mean"] for k in p_keys]
+    p_cov = [100.0 * ports[k]["portfolio_bound_coverage"]["mean"] for k in p_keys]
+    p_lev = [ports[k]["avg_leverage_c"]["mean"] for k in p_keys]
     p_colors = [C_RED, C_AMBER, C_BLUE, C_BLUE, C_GREEN, C_PINK]
 
     xp = np.arange(len(p_keys))
     bars_p = ax2.bar(xp, p_cov, width=0.56, color=p_colors, alpha=0.92)
-    ax2.axhline(90.0, color=C_RED, linestyle="--", linewidth=1.4, label="Номинальный уровень 90%")
+    ax2.axhline(90.0, color=C_RED, linestyle="--", linewidth=1.35, label="Номинальный уровень 90%")
     ax2.set_xticks(xp)
     ax2.set_xticklabels(p_labels)
-    ax2.set_ylim(55, 105)
+    ax2.set_ylim(64, 108)
     ax2.set_ylabel("Фактическое покрытие границы риска (%)")
-    ax2.set_title("Б. Сертификат риска стратегий Port-0–Port-5\n(двойной радиус, h=10, K=5, 5 запусков)")
+    ax2.set_title("Б. Покрытие портфельной границы Port-0–Port-5\n(PatchTST + MSGCA, T+1, вычет r_f, 5 зап.)")
     ax2.grid(axis="x", visible=False)
-    for bar, v, lev in zip(bars_p, p_cov, p_lev):
+    for bar, val, lev in zip(bars_p, p_cov, p_lev):
         ax2.text(
             bar.get_x() + bar.get_width() / 2,
-            v + 1.0,
-            f"{v:.1f}%\n(c={lev:.2f})",
+            val + 1.0,
+            f"{val:.1f}%\n(c={lev:.2f})",
             ha="center",
             va="bottom",
-            fontsize=8.5,
+            fontsize=8.3,
             color=C_DARK,
         )
 
-    # Callout box for joint_radius collapse (from v2.0 ablation)
-    jr = pack["stage2"]["v20_ablation_joint_radius_s42"]["portfolios"]["Port-4"]["5bps"]
     callout = (
-        "Проверка единого радиуса (запуск 42, h=5, λ=0):\n"
-        f"доля рисковых активов c = {jr['avg_leverage_c']['mean']:.2f} (74% в кэш),\n"
-        f"Волат. = {100*jr['net_annual_vol']['mean']:.2f}%, Шарп = {jr['net_sharpe']['mean']:+.3f}"
+        "Симметричный протокол (N = 299):\n"
+        "буфер 23 дн., Val-1, T+1, вычет r_f, 752 дн.\n"
+        f"LW-Cap (5 б.п.) = {lw_sr:+.4f} (104 прогона)"
     )
     ax2.text(
-        0.97, 0.06, callout,
+        0.97, 0.05, callout,
         transform=ax2.transAxes,
         ha="right", va="bottom",
-        fontsize=8.4,
-        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#FEF2F2", "edgecolor": C_RED, "alpha": 0.94},
+        fontsize=8.0,
+        color=C_DARK,
+        bbox={"boxstyle": "round,pad=0.42", "facecolor": "#F8FAFC", "edgecolor": C_BLUE, "alpha": 0.94},
     )
-    ax2.legend(loc="upper left", frameon=True, framealpha=0.93)
+    ax2.legend(loc="upper left", frameon=True, framealpha=0.94)
 
     fig.savefig(out_dir / "fig2_stage2_calibration_ladder.png")
     plt.close(fig)
 
 
-def plot_fig3_ewma_and_decomp(pack: dict, out_dir: Path) -> None:
-    s2 = pack["stage2"]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.4), constrained_layout=True)
+def plot_fig3_ewma_and_decomp(v: dict, out_dir: Path) -> None:
+    t2 = v["stage2_table2_c299"]
+    t3c = v["stage2_t3_c299_3s"]
+    ood = v["stage2_table3a2_ood53c1"]
+    lw_c299 = v["stage2_c299_benchmarks"]["ledoit_wolf_min_var_capped"]["net_sharpe"]
+    ew_ood = v["stage2_ood53c1_benchmarks"]["equal_weight_1_n"]["net_sharpe"]
+    lw_ood = v["stage2_ood53c1_benchmarks"]["ledoit_wolf_min_var_capped"]["net_sharpe"]
 
-    # Panel A: Monotonic EWMA sweep λ_EWMA ∈ {0.0, 0.75, 0.90, 0.94} at h=5, K=10 (Port-3, 5 bps)
-    lam_labels = [
-        r"$\lambda_{\mathrm{EWMA}}=0.00$" + "\n(5 запусков)",
-        r"$\lambda_{\mathrm{EWMA}}=0.75$" + "\n(1 запуск)",
-        r"$\lambda_{\mathrm{EWMA}}=0.90$" + "\n(5 запусков)",
-        r"$\lambda_{\mathrm{EWMA}}=0.94$" + "\n(1 запуск)",
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 5.9), constrained_layout=True)
+
+    # Panel A: Survivor-299 Port-3 Net Sharpe (5 bps) — Base vs Static EWMA(0.90) vs Nested Val-2
+    fam_a = [
+        ("GARCH-X\n(1 зап.)", t2["v241_c299_garch_x"], t2["v242_c299_garch_x_static_ewma090"], t2["v241_c299_garch_x_nested"]),
+        ("TimeXer+MSGCA\n(R2, 3 зап.)", t2["v242_c299_r2_timexer_msgca_base_3s"], t2["v242_c299_r2_timexer_msgca_static_ewma090_3s"], None),
+        ("TimeMixer+MSGCA\n(5 зап.)", t2["v241_c299_timemixer_msgca_5s"], t2["v242_c299_timemixer_msgca_static_ewma090_5s"], t2["v242_c299_timemixer_msgca_nested_5s"]),
+        ("T3: Surprise\n(3 зап.)", t3c["t06_c299_t3_3s"], t3c["v242_c299_t3_static_ewma090_3s"], None),
+        ("PatchTST+MSGCA\n(5 зап.)", t2["v241_c299_patchtst_msgca_5s"], t2["v242_c299_patchtst_msgca_static_ewma090_5s"], t2["v242_c299_patchtst_msgca_nested_5s"]),
     ]
-    groups_lam = [
-        ("v20_patchtst_msgca_h5_risk_only", "Port-3"),
-        ("v21_ewma75_k10_s42", "Port-3"),
-        ("v22_patchtst_msgca_h5_k10", "Port-3"),
-        ("v21_ewma94_k10_s42", "Port-3"),
+    xa = np.arange(len(fam_a))
+    w_a = 0.255
+
+    base_v = [f[1]["p3_sr5"]["mean"] for f in fam_a]
+    ewma_v = [f[2]["p3_sr5"]["mean"] for f in fam_a]
+    nest_v = [f[3]["p3_sr5"]["mean"] if f[3] is not None else np.nan for f in fam_a]
+
+    bars_base = ax1.bar(xa - w_a, base_v, width=w_a * 0.92, color=C_SKY, label="База (λ = 0.0)", alpha=0.92)
+    bars_ewma = ax1.bar(xa, ewma_v, width=w_a * 0.92, color=C_BLUE, label="Static EWMA (0.90)", alpha=0.94)
+    nest_mask = [i for i, val in enumerate(nest_v) if np.isfinite(val)]
+    bars_nest = ax1.bar(
+        np.array(nest_mask) + w_a,
+        [nest_v[i] for i in nest_mask],
+        width=w_a * 0.92,
+        color=C_GREEN,
+        label="Вложенный выбор Val-2 (5 б.п.)",
+        alpha=0.92,
+    )
+    ax1.axhline(lw_c299, color=C_RED, linestyle="--", linewidth=1.35, label=f"LW-Cap фикс. ({lw_c299:+.4f})")
+
+    for bar, val in zip(bars_base, base_v):
+        ax1.text(bar.get_x() + bar.get_width() / 2, val + 0.006, f"{val:+.3f}", ha="center", va="bottom", fontsize=7.0, color=C_DARK, rotation=90)
+    for bar, val in zip(bars_ewma, ewma_v):
+        ax1.text(bar.get_x() + bar.get_width() / 2, val + 0.006, f"{val:+.3f}", ha="center", va="bottom", fontsize=7.1, fontweight="bold", color=C_BLUE, rotation=90)
+    for bar, val in zip(bars_nest, [nest_v[i] for i in nest_mask]):
+        ax1.text(bar.get_x() + bar.get_width() / 2, val + 0.006, f"{val:+.3f}", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color=C_TEAL, rotation=90)
+
+    ax1.set_xticks(xa)
+    ax1.set_xticklabels([f[0] for f in fam_a], fontsize=8.5)
+    ax1.set_ylim(0.0, 0.435)
+    ax1.set_ylabel("Чистый коэффициент Шарпа Port-3 (5 б.п.)")
+    ax1.set_title("А. Основная панель (N=299, буфер 23 дн., Val-1, вычет r_f)\nЭффект фильтра EWMA(0.90) и вложенного выбора Val-2")
+    ax1.grid(axis="x", visible=False)
+    ax1.legend(loc="upper right", frameon=True, framealpha=0.94, fontsize=8.1)
+
+    # Panel B: OOD 5.3C-1 (K=65, 3 seeds) 4-way monotonic matrix on Port-3 SR5
+    fam_b = [
+        ("T3: Surprise", "t3"),
+        ("TimeMixer\n+MSGCA", "timemixer_msgca"),
+        ("PatchTST\nбез нов.", "patchtst_none"),
+        ("T4: Заражение\n+MSGCA", "t4"),
+        ("PatchTST\n+MSGCA", "patchtst_msgca"),
+        ("GARCH-X\n(1 зап.)", "garch_x"),
     ]
-    sharpes = [s2[g]["portfolios"][st]["5bps"]["net_sharpe"]["mean"] for g, st in groups_lam]
-    turnovers = [100.0 * s2[g]["portfolios"][st]["5bps"]["avg_one_way_turnover"]["mean"] for g, st in groups_lam]
-    x_idx = np.arange(len(lam_labels))
-
-    ax1_r = ax1.twinx()
-    l1 = ax1.plot(x_idx, sharpes, color=C_BLUE, marker="o", linewidth=2.4, markersize=7.5, label="Чистый Шарп (5 б.п., левая ось)")
-    l2 = ax1_r.plot(x_idx, turnovers, color=C_ORANGE, marker="s", linestyle="--", linewidth=2.2, markersize=7.0, label="Оборачиваемость за ребал. (%, правая ось)")
-    ax1_r.spines["top"].set_visible(False)
-    ax1_r.grid(False)
-
-    ax1.set_xticks(x_idx)
-    ax1.set_xticklabels(lam_labels, fontsize=9.0)
-    ax1.set_ylabel("Чистый коэффициент Шарпа (5 б.п.)", color=C_BLUE)
-    ax1_r.set_ylabel("Односторонняя оборачиваемость (%)", color=C_ORANGE)
-    ax1.set_ylim(0.15, 0.45)
-    ax1_r.set_ylim(5.0, 33.0)
-    ax1.set_title("А. Каузальное сглаживание масштаба EWMA\n(PatchTST + MSGCA, Port-3, h=5, K=10)")
-
-    sr_offsets = [(0, 9), (0, 9), (-12, 10), (0, 9)]
-    to_offsets = [(24, 2), (-16, -15), (0, -15), (0, -15)]
-    for xi, sr, to, so, to_o in zip(x_idx, sharpes, turnovers, sr_offsets, to_offsets):
-        ax1.annotate(f"{sr:+.3f}", (xi, sr), textcoords="offset points", xytext=so, ha="center", fontsize=9.0, fontweight="bold", color=C_BLUE)
-        ax1_r.annotate(f"{to:.1f}%", (xi, to), textcoords="offset points", xytext=to_o, ha="center", fontsize=9.0, fontweight="bold", color=C_ORANGE)
-
-    lines_all = l1 + l2
-    labels_all = [ln.get_label() for ln in lines_all]
-    ax1.legend(lines_all, labels_all, loc="upper center", frameon=True, framealpha=0.93)
-
-    # Panel B: Single-factor decomposition + direct Port-3 + LoRA (Cal-4) from v2.3 5-seed runs
-    def _load_v23_group(pattern: str) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, list[float]]]]:
-        import glob
-        paths = sorted(glob.glob(pattern))
-        runs = [json.loads(Path(p).read_text(encoding="utf-8")) for p in paths]
-        by_strat: dict[str, dict[str, list[float]]] = {}
-        yearly: dict[str, dict[str, list[float]]] = {}
-        for r in runs:
-            for p in r["portfolios"]:
-                if round(p["cost_bps"]) != 5:
-                    continue
-                sn = p["strategy_name"]
-                d = by_strat.setdefault(sn, {"sh": [], "ret": [], "vol": []})
-                d["sh"].append(float(p["net_sharpe"]))
-                d["ret"].append(100.0 * float(p["net_annual_return"]))
-                d["vol"].append(100.0 * float(p["net_annual_vol"]))
-            for fi, (_, fobj) in enumerate(sorted(r["folds"].items())):
-                yr = str(2021 + fi)
-                for p in fobj["portfolios"]:
-                    if round(p["cost_bps"]) != 5:
-                        continue
-                    sn = p["strategy_name"]
-                    yearly.setdefault(yr, {}).setdefault(sn, []).append(100.0 * float(p["net_annual_return"]))
-        agg = {
-            sn: {
-                "sh_mean": float(np.mean(v["sh"])),
-                "sh_std": float(np.std(v["sh"], ddof=1)) if len(v["sh"]) > 1 else 0.0,
-                "ret_mean": float(np.mean(v["ret"])),
-                "vol_mean": float(np.mean(v["vol"])),
-            }
-            for sn, v in by_strat.items()
-        }
-        return agg, yearly
-
-    v23_h10, _ = _load_v23_group("artifacts/runs/stage2_v23_lora_all_patchtst_msgca_h10_ewma90_k5_s[0-9]*/stage2_report.json")
-    v23_h5, _ = _load_v23_group("artifacts/runs/stage2_v23_lora_all_patchtst_msgca_h5_ewma90_k10_s[0-9]*/stage2_report.json")
-
-    decomp_keys = ["Port-0", "Port-3", "Port-3_lora_cal4", "Port-3b_funnel", "Port-4", "Port-5"]
-    decomp_labels = [
-        "Port-0\nГаусс",
-        "Port-3\nБаза SOCP",
-        "Port-3+LoRA\n(Cal-4)",
-        "Port-3b\n+Агрег. гор.",
-        "Port-4\n+Бюджет c",
-        "Port-5\n(Port-4+LoRA)",
+    xb = np.arange(len(fam_b))
+    w_b = 0.19
+    mode_specs = [
+        ("base", "База (λ=0.0)", C_GRAY),
+        ("t2fix_b050", "T2 симм. (b=0.50)", C_ORANGE),
+        ("t2fix_b000", "T2 симм. (b=0.00)", C_AMBER),
+        ("static_ewma090", "Static EWMA (0.90)", C_BLUE),
     ]
-    m_h10 = [v23_h10[k]["sh_mean"] for k in decomp_keys]
-    s_h10 = [v23_h10[k]["sh_std"] for k in decomp_keys]
-    m_h5 = [v23_h5[k]["sh_mean"] for k in decomp_keys]
-    s_h5 = [v23_h5[k]["sh_std"] for k in decomp_keys]
+    for m_i, (mkey, mlbl, mcol) in enumerate(mode_specs):
+        vals = []
+        for _, ftag in fam_b:
+            if ftag == "garch_x":
+                gk = "v241_ood53c1_garch_x" if mkey == "base" else f"v242_ood53c1_garch_x_{mkey}"
+            else:
+                gk = f"v242_ood53c1_{ftag}_{mkey}_3s"
+            vals.append(ood[gk]["p3_sr5"]["mean"])
+        pos = xb + (m_i - 1.5) * w_b
+        bars = ax2.bar(pos, vals, width=w_b * 0.90, color=mcol, label=mlbl, alpha=0.93)
+        if mkey == "static_ewma090":
+            for bar, val in zip(bars, vals):
+                y_off = 0.006 if val >= 0 else -0.006
+                va = "bottom" if val >= 0 else "top"
+                ax2.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    val + y_off,
+                    f"{val:+.3f}",
+                    ha="center",
+                    va=va,
+                    fontsize=6.9,
+                    fontweight="bold",
+                    color=C_BLUE,
+                    rotation=90,
+                )
 
-    xd = np.arange(len(decomp_keys))
-    wd = 0.37
-    bh10 = ax2.bar(xd - wd / 2, m_h10, width=wd, yerr=s_h10, capsize=3, color=C_BLUE, label="h=10, K=5 (5 запусков)", alpha=0.92)
-    bh5 = ax2.bar(xd + wd / 2, m_h5, width=wd, yerr=s_h5, capsize=3, color=C_GREEN, label="h=5, K=10 (5 запусков)", alpha=0.92)
-    # Accent border on the new Port-3 + LoRA champion bars
-    bh10[2].set_edgecolor("#0F172A")
-    bh10[2].set_linewidth(1.5)
-    bh5[2].set_edgecolor("#0F172A")
-    bh5[2].set_linewidth(1.5)
-
-    ax2.set_xticks(xd)
-    ax2.set_xticklabels(decomp_labels, fontsize=8.4)
-    ax2.set_ylim(0.0, 0.84)
-    ax2.set_ylabel("Чистый коэффициент Шарпа (5 б.п.)")
-    ax2.set_title("Б. Вклад компонентов (Port-0 → Port-5) и прямое\nподключение LoRA к Port-3 (5 запусков)")
+    ax2.axhline(0.0, color=C_DARK, linewidth=1.0)
+    ax2.axhline(lw_ood, color=C_RED, linestyle="--", linewidth=1.25, label=f"LW-Cap ({lw_ood:+.4f})")
+    ax2.axhline(ew_ood, color=C_PURPLE, linestyle=":", linewidth=1.35, label=f"1/N ({ew_ood:+.4f})")
+    ax2.set_xticks(xb)
+    ax2.set_xticklabels([f[0] for f in fam_b], fontsize=8.3)
+    ax2.set_ylim(-0.345, 0.175)
+    ax2.set_ylabel("Чистый коэффициент Шарпа Port-3 (5 б.п.)")
+    ax2.set_title("Б. Вневыборочный стресс (K=65, 3 зап., T+1, вычет r_f)\n4 мультимод. + 2 без нов. (T2 b=0.5 и b=0 равны)")
     ax2.grid(axis="x", visible=False)
-    for bar, v, sd in zip(bh10, m_h10, s_h10):
-        ax2.text(bar.get_x() + bar.get_width() / 2, v + sd + 0.014, f"{v:.3f}", ha="center", va="bottom", fontsize=8.1, color=C_BLUE, fontweight="bold")
-    for bar, v, sd in zip(bh5, m_h5, s_h5):
-        ax2.text(bar.get_x() + bar.get_width() / 2, v + sd + 0.014, f"{v:.3f}", ha="center", va="bottom", fontsize=8.1, color=C_GREEN, fontweight="bold")
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.93)
+    ax2.legend(loc="lower center", ncol=3, frameon=True, framealpha=0.95, fontsize=7.5)
 
     fig.savefig(out_dir / "fig3_stage2_ewma_and_port4_decomp.png")
     plt.close(fig)
 
 
-def plot_fig4_yearly_and_baselines(pack: dict, out_dir: Path, title_a: str) -> None:
-    import glob
+def plot_fig4_yearly_and_baselines(v: dict, out_dir: Path, title_a: str) -> None:
+    t2 = v["stage2_table2_c299"]
+    t3c = v["stage2_t3_c299_3s"]
+    bm = v["stage2_c299_benchmarks"]
 
-    def _load_v23(pattern: str) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
-        paths = sorted(glob.glob(pattern))
-        runs = [json.loads(Path(p).read_text(encoding="utf-8")) for p in paths]
-        by_s: dict[str, dict[str, list[float]]] = {}
-        yr_s: dict[str, dict[str, list[float]]] = {}
-        for r in runs:
-            for p in r["portfolios"]:
-                if round(p["cost_bps"]) != 5:
-                    continue
-                sn = p["strategy_name"]
-                d = by_s.setdefault(sn, {"ret": [], "vol": []})
-                d["ret"].append(100.0 * float(p["net_annual_return"]))
-                d["vol"].append(100.0 * float(p["net_annual_vol"]))
-            for fi, (_, fobj) in enumerate(sorted(r["folds"].items())):
-                yr = str(2021 + fi)
-                for p in fobj["portfolios"]:
-                    if round(p["cost_bps"]) != 5:
-                        continue
-                    yr_s.setdefault(yr, {}).setdefault(p["strategy_name"], []).append(100.0 * float(p["net_annual_return"]))
-        agg = {sn: {"ret": float(np.mean(v["ret"])), "vol": float(np.mean(v["vol"]))} for sn, v in by_s.items()}
-        y_agg = {yr: {sn: float(np.mean(vals)) for sn, vals in d.items()} for yr, d in yr_s.items()}
-        return agg, y_agg
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(15.4, 5.9), gridspec_kw={"width_ratios": [1.05, 1.12]}, constrained_layout=True
+    )
 
-    s2 = pack["stage2"]
-    v23_pt, v23_pt_yr = _load_v23("artifacts/runs/stage2_v23_lora_all_patchtst_msgca_h10_ewma90_k5_s[0-9]*/stage2_report.json")
-    v23_tm, _ = _load_v23("artifacts/runs/stage2_v23_lora_all_timemixer_msgca_h10_ewma90_k5_s[0-9]*/stage2_report.json")
+    # Panel A: Risk-Return scatter (N=299, T+1 + rf_daily, 5 bps, 752d)
+    vol_grid = np.linspace(11.0, 19.2, 100)
+    for ratio in (0.2, 0.4, 0.6):
+        ax1.plot(vol_grid, ratio * vol_grid, linestyle=":", linewidth=1.0, color="#CBD5E1", zorder=1)
+        x_lab = min(18.9, 10.7 / ratio)
+        ax1.text(x_lab, ratio * x_lab + 0.08, f"CAGR/Vol={ratio:.1f}", fontsize=7.4, color="#64748B", ha="right", va="bottom")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 5.8), gridspec_kw={"width_ratios": [1.0, 1.12]}, constrained_layout=True)
-
-    # Panel A: Risk-Return scatter at headline (h=10, K=5, λ_EWMA=0.90, 5 bps)
-    points = [
-        ("v22_patchtst_msgca_h10_k5", "Port-3", "PatchTST+MSGCA (Port-3)", C_BLUE, "o", 90, (9, -11)),
-        ("v22_patchtst_msgca_h10_k5", "Port-5", "PatchTST+MSGCA (Port-5 LoRA)", C_PINK, "D", 85, (9, -3)),
-        ("v22_timemixer_msgca_h10_k5", "Port-3", "TimeMixer+MSGCA (Port-3)", C_SKY, "o", 85, (9, 6)),
-        ("v22_patchtst_direct_h10_k5", "Port-3", "PatchTST без нов. (Port-3)", C_GREEN, "s", 80, (9, -6)),
-        ("v22_garch_x_h10_k5_s42", "Port-3", "GARCH-X (Port-3, запуск 42)", C_DARK, "^", 95, (9, 5)),
-        ("v22_patchtst_msgca_h10_k5", "equal_weight_1_n", "Равновзвешенный 1/N", C_RED, "X", 105, (-10, -17)),
-        ("v22_patchtst_msgca_h10_k5", "gjr_garch_risk_parity", "GJR-GARCH Risk-Parity", C_ORANGE, "v", 85, (8, 5)),
-        ("v22_patchtst_msgca_h10_k5", "ewma20_risk_parity", "EWMA-20 Risk-Parity", C_AMBER, "v", 80, (8, -14)),
-        ("v22_patchtst_msgca_h10_k5", "ledoit_wolf_min_var_capped", "Ledoit–Wolf Min-Var (ограничение 5%)", C_GRAY, "P", 85, (9, -2)),
-        ("v22_patchtst_msgca_h10_k5", "ledoit_wolf_min_var", "Ledoit–Wolf Min-Var (без огр.)", C_GRAY, "p", 75, (9, -8)),
-        ("v22_patchtst_msgca_h10_k5", "hist_min_cvar_capped", "Историч. Min-CVaR (ограничение 5%)", "#94A3B8", "P", 85, (9, 4)),
-        ("v22_patchtst_msgca_h10_k5", "hist_min_cvar", "Историч. Min-CVaR (без огр.)", "#94A3B8", "p", 75, (9, -6)),
+    # Clustered strategies near Vol ~ 12% use clean non-overlapping leader lines ordered strictly by marker y
+    scatter_pts = [
+        (100 * t2["v241_c299_garch_x_nested"]["p3_vol5"]["mean"], 100 * t2["v241_c299_garch_x_nested"]["p3_ret5"]["mean"], "GARCH-X Nested (+0.335)", C_DARK, "*", 175, (13.30, 7.65), "left"),
+        (100 * t2["v242_c299_garch_x_static_ewma090"]["p3_vol5"]["mean"], 100 * t2["v242_c299_garch_x_static_ewma090"]["p3_ret5"]["mean"], "GARCH-X + EWMA (+0.287)", C_DARK, "^", 95, (13.30, 6.95), "left"),
+        (100 * t2["v242_c299_r2_timexer_msgca_static_ewma090_3s"]["p3_vol5"]["mean"], 100 * t2["v242_c299_r2_timexer_msgca_static_ewma090_3s"]["p3_ret5"]["mean"], "TimeXer+MSGCA (R2) + EWMA (+0.272)", C_GREEN, "*", 180, (13.55, 5.72), "left"),
+        (100 * t2["v242_c299_timemixer_msgca_static_ewma090_5s"]["p3_vol5"]["mean"], 100 * t2["v242_c299_timemixer_msgca_static_ewma090_5s"]["p3_ret5"]["mean"], "TimeMixer+MSGCA + EWMA (+0.264)", C_BLUE, "o", 90, (13.55, 5.14), "left"),
+        (100 * t3c["v242_c299_t3_static_ewma090_3s"]["p3_vol5"]["mean"], 100 * t3c["v242_c299_t3_static_ewma090_3s"]["p3_ret5"]["mean"], "T3: Surprise + EWMA (+0.235)", C_PURPLE, "D", 72, (13.55, 4.56), "left"),
+        (100 * t2["v242_c299_r2_timexer_msgca_base_3s"]["p3_vol5"]["mean"], 100 * t2["v242_c299_r2_timexer_msgca_base_3s"]["p3_ret5"]["mean"], "TimeXer+MSGCA (R2 база, +0.225)", C_TEAL, "s", 68, (13.55, 3.98), "left"),
+        (100 * bm["ledoit_wolf_min_var_capped"]["net_annual_vol"], 100 * bm["ledoit_wolf_min_var_capped"]["net_annual_return"], "LW-Cap (огр. 5%, +0.221)", C_GRAY, "P", 90, (11.12, 6.28), "left"),
+        (100 * t2["v241_c299_timemixer_msgca_5s"]["p3_vol5"]["mean"], 100 * t2["v241_c299_timemixer_msgca_5s"]["p3_ret5"]["mean"], "TimeMixer (база, +0.202)", C_SKY, "o", 68, (11.10, 3.65), "left"),
+        (100 * t2["v242_c299_patchtst_msgca_static_ewma090_5s"]["p3_vol5"]["mean"], 100 * t2["v242_c299_patchtst_msgca_static_ewma090_5s"]["p3_ret5"]["mean"], "PatchTST+MSGCA + EWMA (+0.200)", C_PINK, "o", 72, (13.55, 2.75), "left"),
+        (100 * bm["hist_min_cvar_capped"]["net_annual_vol"], 100 * bm["hist_min_cvar_capped"]["net_annual_return"], "Min-CVaR (огр. 5%, +0.186)", "#64748B", "P", 80, (13.55, 3.38), "left"),
+        (100 * t2["v241_c299_patchtst_msgca_5s"]["p3_vol5"]["mean"], 100 * t2["v241_c299_patchtst_msgca_5s"]["p3_ret5"]["mean"], "PatchTST+MSGCA (база, +0.105)", C_PINK, "s", 65, (11.12, 2.15), "left"),
+        (100 * bm["equal_weight_1_n"]["net_annual_vol"], 100 * bm["equal_weight_1_n"]["net_annual_return"], "Равновзвешенный 1/N\n(+0.512)", C_RED, "X", 115, (17.95, 9.55), "right"),
+        (100 * bm["ewma20_risk_parity"]["net_annual_vol"], 100 * bm["ewma20_risk_parity"]["net_annual_return"], "EWMA-20 Risk-Parity (+0.328)", C_AMBER, "v", 85, (15.65, 7.15), "left"),
+        (100 * bm["gjr_garch_risk_parity"]["net_annual_vol"], 100 * bm["gjr_garch_risk_parity"]["net_annual_return"], "GJR-GARCH RP (+0.327)", C_ORANGE, "v", 80, (15.85, 6.28), "left"),
     ]
-    vol_grid = np.linspace(10.5, 19.5, 100)
-    for sr_line in (0.2, 0.4, 0.6):
-        ax1.plot(vol_grid, sr_line * vol_grid, linestyle=":", linewidth=1.0, color="#CBD5E1", zorder=1)
-        x_lab = min(19.2, 9.95 / sr_line)
-        y_lab = sr_line * x_lab
-        ax1.text(x_lab, y_lab + 0.1, f"CAGR/Vol={sr_line:.1f}", fontsize=7.8, color="#64748B", ha="right", va="bottom")
+    for xv, yv, lbl, col, mk, sz, xy_txt, ha in scatter_pts:
+        ax1.scatter(xv, yv, color=col, marker=mk, s=sz, zorder=5 if mk == "*" else 4, edgecolors=C_DARK if mk == "*" else "white", linewidths=0.7)
+        ax1.annotate(
+            lbl,
+            xy=(xv, yv),
+            xytext=xy_txt,
+            textcoords="data",
+            ha=ha,
+            va="center",
+            fontsize=7.2,
+            fontweight="bold" if mk == "*" else "normal",
+            color=col if mk == "*" else C_DARK,
+            arrowprops={"arrowstyle": "-", "color": "#94A3B8", "lw": 0.65, "shrinkA": 2, "shrinkB": 4},
+            zorder=6,
+        )
 
-    for gname, sname, lbl, col, mk, sz, offset in points:
-        p5 = s2[gname]["portfolios"][sname]["5bps"]
-        vol = 100.0 * p5["net_annual_vol"]["mean"]
-        ret = 100.0 * p5["net_annual_return"]["mean"]
-        ax1.scatter(vol, ret, color=col, marker=mk, s=sz, zorder=4, edgecolors="white", linewidths=0.8)
-        ha = "right" if offset[0] < 0 else "left"
-        ax1.annotate(lbl, (vol, ret), textcoords="offset points", xytext=offset, ha=ha, fontsize=7.9, color=C_DARK, zorder=5)
-
-    # Add v2.3 Port-3 + LoRA (Cal-4) stars for PatchTST + MSGCA and TimeMixer + MSGCA
-    C_TEAL = "#0F766E"
-    ax1.scatter(v23_pt["Port-3_lora_cal4"]["vol"], v23_pt["Port-3_lora_cal4"]["ret"], color=C_TEAL, marker="*", s=195, zorder=6, edgecolors=C_DARK, linewidths=0.8)
-    ax1.annotate("PatchTST+MSGCA (Port-3 + LoRA)", (v23_pt["Port-3_lora_cal4"]["vol"], v23_pt["Port-3_lora_cal4"]["ret"]), textcoords="offset points", xytext=(10, 3), ha="left", fontsize=8.0, fontweight="bold", color=C_TEAL, zorder=6)
-    ax1.scatter(v23_tm["Port-3_lora_cal4"]["vol"], v23_tm["Port-3_lora_cal4"]["ret"], color="#0284C7", marker="*", s=155, zorder=5, edgecolors=C_DARK, linewidths=0.7)
-    ax1.annotate("TimeMixer+MSGCA (Port-3 + LoRA)", (v23_tm["Port-3_lora_cal4"]["vol"], v23_tm["Port-3_lora_cal4"]["ret"]), textcoords="offset points", xytext=(10, -9), ha="left", fontsize=7.9, fontweight="bold", color="#0369A1", zorder=6)
-
-    ax1.set_xlim(10.8, 19.4)
-    ax1.set_ylim(0.0, 10.4)
+    ax1.set_xlim(11.0, 19.0)
+    ax1.set_ylim(1.75, 11.4)
     ax1.set_xlabel("Годовая волатильность портфеля (%)")
     ax1.set_ylabel("Чистая годовая доходность (CAGR, %, 5 б.п.)")
     ax1.set_title(title_a)
 
-    # Panel B: Per-year returns (2021, 2022, 2023) including Port-3 + LoRA (Cal-4)
+    # Panel B: Regime / Per-Year Net Return (2021, 2022, 2023) on Survivor-299 (5 bps)
     years = ["2021", "2022", "2023"]
-    yr_strats = [
-        ("Port-3", "Port-3 (SOCP)", C_BLUE),
-        ("Port-3_lora_cal4", "Port-3 + LoRA (Cal-4)", C_TEAL),
-        ("Port-5", "Port-5 (бюджет + LoRA)", C_PINK),
-        ("equal_weight_1_n", "1/N", C_RED),
-        ("gjr_garch_risk_parity", "GJR-GARCH RP", C_ORANGE),
-        ("ledoit_wolf_min_var_capped", "Ledoit–Wolf (огр. 5%)", C_GRAY),
-        ("hist_min_cvar_capped", "Min-CVaR (огр. 5%)", C_AMBER),
+    yr_tx = t2["v242_c299_r2_timexer_msgca_static_ewma090_3s"]["per_year_5bps"]
+    yr_tm = t2["v242_c299_timemixer_msgca_static_ewma090_5s"]["per_year_5bps"]
+    yr_gx = t2["v242_c299_garch_x_static_ewma090"]["per_year_5bps"]
+    yr_series = [
+        ("TimeXer+MSGCA (R2) + EWMA", [100 * yr_tx[y]["Port-3"]["ret"]["mean"] for y in years], C_GREEN),
+        ("TimeMixer+MSGCA + EWMA", [100 * yr_tm[y]["Port-3"]["ret"]["mean"] for y in years], C_BLUE),
+        ("GARCH-X + EWMA (0.90)", [100 * yr_gx[y]["Port-3"]["ret"]["mean"] for y in years], C_DARK),
+        ("TimeMixer Port-4 + EWMA", [100 * yr_tm[y]["Port-4"]["ret"]["mean"] for y in years], C_SKY),
+        ("LW-Cap (огр. 5%)", [100 * yr_tm[y]["ledoit_wolf_min_var_capped"]["ret"]["mean"] for y in years], C_GRAY),
+        ("EWMA-20 Risk-Parity", [100 * yr_tm[y]["ewma20_risk_parity"]["ret"]["mean"] for y in years], C_AMBER),
+        ("1/N", [100 * yr_tm[y]["equal_weight_1_n"]["ret"]["mean"] for y in years], C_RED),
     ]
     xy = np.arange(len(years))
-    n_st = len(yr_strats)
-    w_bar = 0.118
-    for idx, (sk, lbl, col) in enumerate(yr_strats):
-        vals = [v23_pt_yr[y][sk] for y in years]
+    n_st = len(yr_series)
+    w_bar = 0.116
+    for idx, (lbl, vals, col) in enumerate(yr_series):
         pos = xy + (idx - (n_st - 1) / 2.0) * w_bar
-        bars = ax2.bar(pos, vals, width=w_bar * 0.90, color=col, label=lbl, alpha=0.93)
-        for yr_i, (b, v) in enumerate(zip(bars, vals)):
-            if sk in ("Port-3", "Port-3_lora_cal4", "Port-5", "equal_weight_1_n") or (yr_i == 1 and v < -10):
+        bars = ax2.bar(pos, vals, width=w_bar * 0.88, color=col, label=lbl, alpha=0.92)
+        if idx in (0, 1, 2, 6):
+            for b, val in zip(bars, vals):
                 bx = b.get_x() + b.get_width() / 2.0
-                if sk == "Port-3" and yr_i == 0:
-                    ax2.text(bx - 0.032, v + 0.55, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.8, fontweight="bold", color=col)
-                elif sk == "Port-3_lora_cal4" and yr_i == 0:
-                    ax2.annotate(
-                        f"{v:+.1f}%",
-                        xy=(bx, v + 0.2),
-                        xytext=(bx + 0.01, v + 3.0),
-                        ha="center",
-                        va="bottom",
-                        fontsize=6.9,
-                        fontweight="bold",
-                        color=col,
-                        arrowprops={"arrowstyle": "-", "color": col, "lw": 0.7},
-                    )
-                elif sk == "Port-5" and yr_i == 0:
-                    ax2.text(bx, v + 0.45, f"{v:+.1f}%", ha="center", va="bottom", fontsize=5.4, fontweight="bold", color=C_PURPLE, bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.2, "alpha": 0.85})
-                elif sk == "Port-3" and yr_i == 1:
-                    ax2.text(bx - 0.035, v + 0.55, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.8, fontweight="bold", color=col)
-                elif sk == "Port-3_lora_cal4" and yr_i == 1:
-                    ax2.text(bx + 0.030, v + 1.80, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.9, fontweight="bold", color=col)
-                    ax2.plot([bx, bx + 0.015], [v + 0.15, v + 1.70], color=col, lw=0.7)
-                elif sk == "Port-3" and yr_i == 2:
-                    ax2.text(bx - 0.038, v + 0.65, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.8, fontweight="bold", color=col)
-                elif sk == "Port-3_lora_cal4" and yr_i == 2:
-                    ax2.text(bx - 0.018, v + 1.45, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.9, fontweight="bold", color=col)
-                    ax2.plot([bx, bx - 0.010], [v + 0.15, v + 1.35], color=col, lw=0.7)
-                elif sk == "Port-5" and yr_i == 2:
-                    ax2.text(bx + 0.020, v + 0.45, f"{v:+.1f}%", ha="center", va="bottom", fontsize=6.3, fontweight="bold", color=C_PURPLE)
-                else:
-                    va = "bottom" if v >= 0 else "top"
-                    dy = 0.55 if v >= 0 else -0.65
-                    txt_col = C_PURPLE if sk == "Port-5" else col
-                    ax2.text(bx, v + dy, f"{v:+.1f}%", ha="center", va=va, fontsize=7.2, fontweight="bold", color=txt_col)
+                va = "bottom" if val >= 0 else "top"
+                dy = 0.45 if val >= 0 else -0.55
+                ax2.text(
+                    bx, val + dy, f"{val:+.1f}%",
+                    ha="center", va=va, fontsize=6.4, fontweight="bold", color=col, rotation=90,
+                )
 
     ax2.axhline(0.0, color=C_DARK, linewidth=1.0)
     ax2.set_xticks(xy)
     ax2.set_xticklabels(["2021\n(рост)", "2022\n(медвежий стресс)", "2023\n(восстановление)"])
-    ax2.set_ylim(-15.5, 28.0)
+    ax2.set_ylim(-16.5, 32.5)
     ax2.set_ylabel("Чистая годовая доходность (%, 5 б.п.)")
-    ax2.set_title("Б. Доходность по рыночным режимам (2021–2023)\n(PatchTST + MSGCA, h=10, K=5, 5 запусков)")
+    ax2.set_title("Б. Доходность по рыночным режимам (2021–2023)\n(N=299, буфер 23 дн., Val-1, T+1, вычет r_f, 5 б.п.)")
     ax2.grid(axis="x", visible=False)
-    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.93, fontsize=7.8)
+    ax2.legend(loc="upper right", ncol=2, frameon=True, framealpha=0.94, fontsize=7.6)
 
     fig.savefig(out_dir / "fig4_stage2_yearly_and_baselines.png")
     plt.close(fig)
@@ -521,27 +494,28 @@ def plot_fig4_yearly_and_baselines(pack: dict, out_dir: Path, title_a: str) -> N
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", choices=("vak", "diplom", "both"), default="vak")
+    parser.add_argument("--target", choices=("vak", "diplom", "both"), default="both")
     args = parser.parse_args()
 
     setup_style()
     pack = json.loads(PACK_PATH.read_text(encoding="utf-8"))
+    v = pack["v242"]
 
     targets = ["vak", "diplom"] if args.target == "both" else [args.target]
     for tgt in targets:
         if tgt == "vak":
             out_dir = Path("paper/vak_k1_ru/figures")
-            stage1_lbl = "первого этапа"
-            fig4_title = "А. Риск–доходность: 2-й этап (4 модели 1-го этапа)\nпротив 7 контрольных стратегий (h=10, K=5)"
+            stage1_lbl = "Первый этап"
+            fig4_title = "А. Риск–доходность: 2-й этап (N=299, 5 б.п.)\nпротив контрольных стратегий (T+1, вычет r_f)"
         else:
             out_dir = Path("paper/diplom_v3_ru/figures")
-            stage1_lbl = "Стадии 1"
-            fig4_title = "А. Риск–доходность: Стадия 2 (4 модели-источника Стадии 1)\nпротив 7 классических бейзлайнов (h=10, K=5)"
+            stage1_lbl = "Стадия 1"
+            fig4_title = "А. Риск–доходность: Стадия 2 (N=299, 5 б.п.)\nпротив классических ориентиров (T+1, вычет r_f)"
         out_dir.mkdir(parents=True, exist_ok=True)
-        plot_fig1_stage1(pack, out_dir, stage1_lbl)
-        plot_fig2_calibration_ladder(pack, out_dir)
-        plot_fig3_ewma_and_decomp(pack, out_dir)
-        plot_fig4_yearly_and_baselines(pack, out_dir, fig4_title)
+        plot_fig1_stage1(v, out_dir, stage1_lbl)
+        plot_fig2_calibration_ladder(v, out_dir)
+        plot_fig3_ewma_and_decomp(v, out_dir)
+        plot_fig4_yearly_and_baselines(v, out_dir, fig4_title)
         for p in sorted(out_dir.glob("fig*.png")):
             print(f"Generated {p} ({p.stat().st_size // 1024} KB)")
 

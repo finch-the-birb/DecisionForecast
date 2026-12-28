@@ -9,25 +9,38 @@ EXTRA_VERIFIED_BIB = [
     "Agrawal, A., Amos, B., Barratt, S., Boyd, S., Diamond, S., & Kolter, J. Z. (2019). Differentiable convex optimization layers. In *Advances in Neural Information Processing Systems (NeurIPS)*, 32.",
     "Amos, B., & Kolter, J. Z. (2017). OptNet: Differentiable optimization as a layer in neural networks. In *Proceedings of the 34th International Conference on Machine Learning (ICML)*, PMLR 70, 136–145.",
     "Amos, B., Xu, L., & Kolter, J. Z. (2017). Input convex neural networks. In *Proceedings of the 34th International Conference on Machine Learning (ICML)*, PMLR 70, 146–155.",
-    "Bachlechner, T., Majumder, B. P., Mao, H., Cottrell, G., & McAuley, J. (2021). ReZero is all you need: Fast convergence at large depth. In *Proceedings of the 37th Conference on Uncertainty in Artificial Intelligence (UAI)*, PMLR 161, 1352–1361.",
+    "Bailey, D. H., & López de Prado, M. (2014). The Deflated Sharpe Ratio: Correcting for selection bias, backtest overfitting, and non-normality. *The Journal of Portfolio Management*, 40(5), 94–107.",
     "Beck, A., & Teboulle, M. (2009). A fast iterative shrinkage-thresholding algorithm for linear inverse problems. *SIAM Journal on Imaging Sciences*, 2(1), 183–202.",
     "Charbonnier, P., Blanc-Féraud, L., Aubert, G., & Barlaud, M. (1997). Deterministic edge-preserving regularization in computed imaging. *IEEE Transactions on Image Processing*, 6(2), 298–311.",
     "Chenreddy, A., & Delage, E. (2024). End-to-end conditional robust optimization (ECRO). In *Proceedings of the 40th Conference on Uncertainty in Artificial Intelligence (UAI)*, arXiv:2403.04670.",
     "DeMiguel, V., Garlappi, L., & Uppal, R. (2009). Optimal versus naive diversification: How inefficient is the 1/N portfolio strategy? *The Review of Financial Studies*, 22(5), 1915–1953.",
+    "Diebold, F. X., & Mariano, R. S. (1995). Comparing predictive accuracy. *Journal of Business & Economic Statistics*, 13(3), 253–263.",
+    "Dimitriadis, T., & Bayer, S. (2019). A joint quantile and expected shortfall regression framework. *Electronic Journal of Statistics*, 13(1), 1823–1871.",
     "Elmachtoub, A. N., & Grigas, P. (2022). Smart \"Predict, then Optimize\". *Management Science*, 68(1), 9–26.",
+    "Fleming, J., Kirby, C., & Ostdiek, B. (2001). The economic value of volatility timing. *The Journal of Finance*, 56(1), 329–352.",
+    "Fleming, J., Kirby, C., & Ostdiek, B. (2003). The economic value of volatility timing using \"realized\" volatility. *Journal of Financial Economics*, 67(3), 473–509.",
     "Frank, M., & Wolfe, P. (1956). An algorithm for quadratic programming. *Naval Research Logistics Quarterly*, 3(1–2), 95–110.",
+    "Gârleanu, N., & Pedersen, L. H. (2013). Dynamic trading with predictable returns and transaction costs. *The Journal of Finance*, 68(6), 2309–2340.",
+    "Glasserman, P., & Mamaysky, H. (2019). Does unusual news forecast market stress? *Journal of Financial and Quantitative Analysis*, 54(5), 1937–1974.",
+    "Gneiting, T., & Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. *Journal of the American Statistical Association*, 102(477), 359–378.",
+    "Hansen, P. R., & Lunde, A. (2005). A forecast comparison of volatility models: Does anything beat a GARCH(1,1)? *Journal of Applied Econometrics*, 20(7), 873–889.",
     "Harvey, D., Leybourne, S., & Newbold, P. (1997). Testing the equality of prediction mean squared errors. *International Journal of Forecasting*, 13(2), 281–291.",
     "Hawkes, A. G. (1971). Spectra of some self-exciting and mutually exciting point processes. *Biometrika*, 58(1), 83–90.",
+    "Hommel, G. (1983). Tests of the overall hypothesis for arbitrary dependence structures. *Biometrical Journal*, 25(5), 423–430.",
     "Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., & Chen, W. (2022). LoRA: Low-rank adaptation of large language models. In *International Conference on Learning Representations (ICLR)*.",
     "Ke, G., Meng, Q., Finley, T., Wang, T., Chen, W., Ma, W., Ye, Q., & Liu, T.-Y. (2017). LightGBM: A highly efficient gradient boosting decision tree. In *Advances in Neural Information Processing Systems (NeurIPS)*, 30.",
     "Klein, M., Bethune, L., Ndiaye, E., & Cuturi, M. (2025). Multivariate conformal prediction using optimal transport. *arXiv preprint arXiv:2502.03609*.",
-    "Kupiec, P. H. (1995). Techniques for verifying the accuracy of risk measurement models. *The Journal of Derivatives*, 3(2), 73–84.",
     "Ledoit, O., & Wolf, M. (2004). Honey, I shrunk the sample covariance matrix. *The Journal of Portfolio Management*, 30(4), 110–119.",
     "Ledoit, O., & Wolf, M. (2008). Robust performance hypothesis testing with the Sharpe ratio. *Journal of Empirical Finance*, 15(5), 850–859.",
+    "López de Prado, M., & Lewis, M. J. (2019). Detection of false investment strategies using unsupervised learning methods. *Quantitative Finance*, 19(9), 1555–1565.",
     "Markowitz, H. (1952). Portfolio selection. *The Journal of Finance*, 7(1), 77–91.",
+    "Meucci, A. (2009). Managing diversification. *Risk*, 22(5), 74–79.",
     "Newey, W. K., & West, K. D. (1994). Automatic lag selection in covariance matrix estimation. *The Review of Economic Studies*, 61(4), 631–653.",
     "Rockafellar, R. T., & Uryasev, S. (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21–41.",
+    "Romano, J. P., & Wolf, M. (2005). Stepwise multiple testing as formalized data snooping. *Econometrica*, 73(4), 1237–1282.",
+    "Shumway, T. (1997). The delisting bias in CRSP data. *The Journal of Finance*, 52(1), 327–340.",
     "Spinu, F. (2013). An algorithm for computing risk parity weights. *SSRN Working Paper 2297383*.",
+    "Tetlock, P. C. (2011). All the news that's fit to reprint: Do investors react to stale information? *The Review of Financial Studies*, 24(5), 1481–1512.",
     "Thurin, G., Nadjahi, K., & Boyer, C. (2025). Optimal transport-based conformal prediction. *arXiv preprint arXiv:2501.18991*.",
     "Yeh, C., Christianson, N., Wu, A., Wierman, A., & Yue, Y. (2025). End-to-end conformal calibration for optimization under uncertainty. *Transactions on Machine Learning Research (TMLR)*, 12/2025.",
 ]
@@ -116,6 +129,20 @@ def main() -> None:
         ("Ledoit", "2008"): r"Ледуа[^\n]{0,30}?Вольф[^\n]{0,20}?2008\b",
         ("Ledoit", "2004"): r"Ледуа[^\n]{0,30}?Вольф[^\n]{0,20}?2004\b",
         ("Rockafellar", "2000"): r"Рокафеллар[^\n]{0,30}?Урясьев[^\n]{0,20}?2000\b",
+        ("Hommel", "1983"): r"Хоммел[^\n]{0,30}?1983\b",
+        ("Romano", "2005"): r"Романо[^\n]{0,30}?Вольф[^\n]{0,20}?2005\b",
+        ("Bailey", "2014"): r"Бейли[^\n]{0,40}?2014\b",
+        ("López", "2019"): r"Лопес[^\n]{0,50}?2019\b",
+        ("Meucci", "2009"): r"Меуччи[^\n]{0,30}?2009\b",
+        ("Shumway", "1997"): r"Шамвей[^\n]{0,30}?1997\b",
+        ("Tetlock", "2011"): r"Тетлок[^\n]{0,30}?2011\b",
+        ("Glasserman", "2019"): r"Глассерман[^\n]{0,40}?2019\b",
+        ("Gârleanu", "2013"): r"Гарляну[^\n]{0,40}?2013\b",
+        ("Fleming", "2001"): r"Флеминг[^\n]{0,40}?2001\b",
+        ("Fleming", "2003"): r"Флеминг[^\n]{0,40}?2003\b",
+        ("Dimitriadis", "2019"): r"Димитриадис[^\n]{0,40}?2019\b",
+        ("Elmachtoub", "2022"): r"Эльмахтуб[^\n]{0,40}?2022\b",
+        ("Hansen", "2005"): r"Хансен[^\n]{0,30}?Лунде[^\n]{0,20}?2005\b",
     }
 
     kept: list[str] = []
@@ -127,9 +154,17 @@ def main() -> None:
         elif key[0] == "Amos_Kolter":
             pat = re.compile(r"Amos\s*&\s*Kolter[^\n]{0,20}2017\b")
         else:
-            pat = re.compile(re.escape(surn) + r"[^\n]{0,70}?" + re.escape(yr) + r"\b")
+            # Prevent cross-citation bleeding (e.g., "Zong & Zhou, 2024; ... 2022" matching Zhou 2022)
+            pat = re.compile(r"\b" + re.escape(surn) + r"[^;\(\)\n]{0,40}?(?<!\d)" + re.escape(yr) + r"\b")
         cyr_pat = cyrillic_aliases.get(key)
-        if pat.search(body_for_bib) or (cyr_pat and re.search(cyr_pat, body_for_bib)):
+        def _matched(regex: re.Pattern[str], yr4: str = yr[:4]) -> bool:
+            for mm in regex.finditer(body_for_bib):
+                span = mm.group(0)
+                other_yrs = [y for y in re.findall(r"\b(?:19|20)\d{2}\b", span) if y != yr4]
+                if not other_yrs:
+                    return True
+            return False
+        if _matched(pat) or (cyr_pat and _matched(re.compile(cyr_pat))):
             kept.append(entry)
 
     bib_md = "## Список литературы\n\n" + "\n".join(f"{i}. {e}" for i, e in enumerate(kept, 1))

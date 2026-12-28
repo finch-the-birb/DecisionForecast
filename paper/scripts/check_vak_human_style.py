@@ -248,29 +248,32 @@ def main() -> int:
     if uncited:
         failures.append(f"Uncited bibliography entries: {uncited}")
 
-    # 8. Core headline evidence parity vs evidence_pack.json
+    # 8. Core headline evidence parity vs evidence_pack.json (v2.4.2 rev. R0)
     pack = json.loads(PACK_PATH.read_text(encoding="utf-8"))
-    s1 = pack["stage1"]["n300_5seed_11models_uniform"]
-    s2 = pack["stage2"]["v22_patchtst_msgca_h10_k5"]["portfolios"]
+    v = pack["v242"]
+    s1a = v["stage1_table1a_c299"]
+    s2t2 = v["stage2_table2_c299"]
+    s2ood = v["stage2_table3a2_ood53c1"]
+    bm_c = v["stage2_c299_benchmarks"]
+    bm_o = v["stage2_ood53c1_benchmarks"]
     checks = [
-        f"{s1['patchtst_msgca_v1']['cal_crps']['mean']:.6f}",
-        f"{s1['patchtst_msgca_v1']['cal_mcs_12']['mean']:.2f}",
-        f"{s1['garch_x_frozen']['cal_fz0']['mean']:.5f}",
-        f"+{s2['Port-3']['5bps']['net_sharpe']['mean']:.3f}",
-        f"+{s2['Port-4']['5bps']['net_sharpe']['mean']:.3f}",
-        f"+{s2['Port-5']['5bps']['net_sharpe']['mean']:.3f}",
-        f"+{s2['gjr_garch_risk_parity']['5bps']['net_sharpe']['mean']:.3f}",
-        f"+{pack['stage2']['v22_garch_x_h10_k5_s42']['portfolios']['Port-3']['5bps']['net_sharpe']['mean']:.3f}",
-        f"+{pack['stage2']['v22_timemixer_msgca_h10_k5']['portfolios']['Port-3']['5bps']['net_sharpe']['mean']:.3f}",
-        "+0.708",
-        "+0.700",
-        "+0.483",
-        "+0.731",
+        "299",
+        f"{s1a['patchtst_msgca']['cal_crps']['mean']:.5f}",
+        f"{s1a['patchtst_msgca']['cal_fz0_h1']['mean']:.4f}",
+        f"{s2t2['v242_c299_garch_x_static_ewma090']['p3_sr5']['mean']:+.4f}",
+        f"{s2t2['v242_c299_r2_timexer_msgca_static_ewma090_3s']['p3_sr5']['mean']:+.4f}",
+        f"{s2t2['v242_c299_timemixer_msgca_static_ewma090_5s']['p3_sr5']['mean']:+.4f}",
+        f"{s2t2['v242_c299_r2_timexer_msgca_base_3s']['p3_sr5']['mean']:+.4f}",
+        f"{bm_c['ledoit_wolf_min_var_capped']['net_sharpe']:+.4f}",
+        f"{s2ood['v242_ood53c1_timemixer_msgca_static_ewma090_3s']['p4_sr5']['mean']:+.4f}",
+        f"{s2ood['v242_ood53c1_t3_static_ewma090_3s']['p3_sr5']['mean']:+.4f}",
+        f"{bm_o['equal_weight_1_n']['net_sharpe']:+.4f}",
+        f"{100 * s2ood['v242_ood53c1_t3_static_ewma090_3s']['p4_mdd5']['mean']:.2f}%",
     ]
-    missing_nums = [v for v in checks if v not in text]
-    print(f"Core evidence checks: {len(checks) - len(missing_nums)}/{len(checks)} matched")
+    missing_nums = [val for val in checks if val not in text]
+    print(f"Core v2.4.2 rev. R0 evidence checks: {len(checks) - len(missing_nums)}/{len(checks)} matched")
     if missing_nums:
-        failures.append(f"Missing verified numbers: {missing_nums}")
+        failures.append(f"Missing verified v2.4.2 numbers: {missing_nums}")
 
     if failures:
         print("\nGATE FAILED:")

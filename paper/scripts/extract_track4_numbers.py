@@ -1753,9 +1753,422 @@ def fmt_p(val: float | None, *, method: str | None = None) -> str:
     return f"{val:.3f}"
 
 
-def build_markdown_summary(pack: dict[str, Any]) -> str:
+def _agg_s1_models_v242(
+    reports: Mapping[int, Mapping[str, Any]],
+    seeds: Sequence[int],
+    model_names: Sequence[str],
+    metrics: Sequence[str],
+    *,
+    include_mcs: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for m in model_names:
+        entry: dict[str, Any] = {"n_seeds": len(seeds)}
+        for k in metrics:
+            vals = [float(reports[s]["models"][m][k]) for s in seeds if m in reports[s]["models"] and k in reports[s]["models"][m]]
+            if vals:
+                entry[k] = ms(vals)
+        if include_mcs:
+            h1_crps_hits = sum(
+                1 for s in seeds if m in reports[s].get("mcs", {}).get("h1", {}).get("crps", {}).get("mcs_names", [])
+            )
+            h10_crps_hits = sum(
+                1 for s in seeds if m in reports[s].get("mcs", {}).get("h10", {}).get("crps", {}).get("mcs_names", [])
+            )
+            entry["mcs_h1_crps_hits"] = int(h1_crps_hits)
+            entry["mcs_h10_crps_hits"] = int(h10_crps_hits)
+        out[m] = entry
+    return out
+
+
+def extract_v242() -> dict[str, Any]:
+    """Load exact v2.4.2 rev. R0 Stage 1, Stage 2, Track 06, OOD 5.3C-1, and PIT-300 SSOT metrics."""
+    s1_metrics = (
+        "raw_crps", "cal_crps", "cal_wql", "cal_fz0", "cal_fz0_h1",
+        "cal_coverage", "cal_mpiw", "left_dq_oos_pass_rate_h1",
+        "left_dq_oos_pass_rate_h10", "left_z2_boot_pass_rate_h1",
+        "left_z2_nonoverlap_pass_rate_h10",
+    )
+
+    # Table 1A: Survivor-299 champions (5 seeds) + Tier R1 controls (1 seed)
+    champ_5 = {s: load_json(f"artifacts/runs/v241_s1_oos_c299_champions_s{s}/oos_report.json") for s in SEEDS_5}
+    r1_core = {42: load_json("artifacts/runs/v241_s1_oos_c299_tier_r1_core/oos_report.json")}
+    lgbm_mm = {42: load_json("artifacts/runs/v241_s1_oos_c299_lgbm_multimodal/oos_report.json")}
+    table1a: dict[str, Any] = {}
+    table1a.update(_agg_s1_models_v242(
+        champ_5, SEEDS_5,
+        ("patchtst_msgca", "timemixer_msgca", "patchtst_msgca_d1shift", "patchtst_none"),
+        s1_metrics,
+    ))
+    table1a.update(_agg_s1_models_v242(
+        r1_core, [42],
+        ("garch_x_rolling", "asym_har_skew_t", "garch_x_frozen", "lgbm_qr_volmacro", "gjr_garch_frozen", "caviar_as", "qr_ridge"),
+        s1_metrics,
+    ))
+    table1a.update(_agg_s1_models_v242(lgbm_mm, [42], ("lgbm_qr_multimodal",), s1_metrics))
+
+    # Clean gamma=0.0 lambda_pool sweep (s42)
+    gamma0_sweep: dict[str, Any] = {}
+    for tag in ("lam0p0", "lam0p25", "lam0p50", "lam0p75", "lam1p0"):
+        r = load_json(f"artifacts/runs/v241_s1_oos_c299_gamma0_{tag}_s42/oos_report.json")
+        m0 = "patchtst_msgca" if "patchtst_msgca" in r["models"] else next(iter(r["models"].keys()))
+        d = r["models"][m0]
+        gamma0_sweep[tag] = {
+            k: float(d[k])
+            for k in ("cal_crps", "cal_wql", "cal_fz0_h1", "cal_coverage", "left_dq_oos_pass_rate_h1", "left_z2_boot_pass_rate_h1")
+        }
+
+    # Table 1B: Tier R2 3-seed retrains vs canonical patchtst_msgca
+    r2_3 = {s: load_json(f"artifacts/runs/v242_s1_oos_c299_tier_r2_s{s}/oos_report.json") for s in SEEDS_3}
+    table1b = _agg_s1_models_v242(
+        r2_3, SEEDS_3,
+        ("patchtst_msgca", "r2_d1native_patchtst_msgca", "r2_timexer_msgca"),
+        s1_metrics,
+        include_mcs=True,
+    )
+    for comp in ("r2_d1native_patchtst_msgca", "r2_timexer_msgca"):
+        pw_out: dict[str, Any] = {}
+        for met in ("crps", "wql", "fz0"):
+            dms = [float(r2_3[s]["pairwise_by_reference"]["patchtst_msgca"][comp]["h1"][met]["dm_statistic"]) for s in SEEDS_3]
+            rejs = sum(
+                1 for s in SEEDS_3
+                if bool(r2_3[s]["pairwise_by_reference"]["patchtst_msgca"][comp]["h1"][met].get("dm_reject_holm", False))
+            )
+            pw_out[f"h1_{met}"] = {"dm_stat": ms(dms), "holm_rejects": int(rejs), "n_seeds": len(SEEDS_3)}
+        table1b[comp]["pairwise_vs_patchtst_msgca"] = pw_out
+
+    # Track 06 Stage 1 c299 matched 3-seed
+    t06_s1_3 = {s: load_json(f"artifacts/runs/t06_s1_oos_c299_t3_t4_s{s}/oos_report.json") for s in SEEDS_3}
+    track06_s1_c299 = _agg_s1_models_v242(
+        t06_s1_3, SEEDS_3,
+        ("patchtst_msgca", "t3_msgca_surprise", "t4_contagion_msgca"),
+        s1_metrics,
+    )
+
+    # Table 3A-1: OOD 5.3C-1 Stage 1 (3-seed neural + 1-seed econ, full + buckets A/B/C)
+    ood_metrics = ("cal_crps", "cal_wql", "cal_fz0_h1", "cal_coverage")
+    ood_neural_models = ("patchtst_msgca", "timemixer_msgca", "patchtst_none", "t4_contagion_msgca", "t3_msgca_surprise")
+    ood_econ_models = ("garch_x", "asym_har")
+    ood_s1: dict[str, Any] = {}
+    for scope, n_pat, e_pat in (
+        ("full", "artifacts/runs/v242_s1_oos_ood53c1_5m_s{s}/oos_report.json", "artifacts/runs/v241_s1_oos_ood53c1_multimodal/oos_report.json"),
+        ("bucket_a", "artifacts/runs/v242_s1_oos_ood53c1_5m_bucket_a_s{s}/oos_report.json", "artifacts/runs/v241_s1_oos_ood53c1_bucket_a/oos_report.json"),
+        ("bucket_b", "artifacts/runs/v242_s1_oos_ood53c1_5m_bucket_b_s{s}/oos_report.json", "artifacts/runs/v241_s1_oos_ood53c1_bucket_b/oos_report.json"),
+        ("bucket_c", "artifacts/runs/v242_s1_oos_ood53c1_5m_bucket_c_s{s}/oos_report.json", "artifacts/runs/v241_s1_oos_ood53c1_bucket_c/oos_report.json"),
+    ):
+        n_reps = {s: load_json(n_pat.format(s=s)) for s in SEEDS_3}
+        e_reps = {42: load_json(e_pat)}
+        block = _agg_s1_models_v242(n_reps, SEEDS_3, ood_neural_models, ood_metrics)
+        block.update(_agg_s1_models_v242(e_reps, [42], ood_econ_models, ood_metrics))
+        ood_s1[scope] = block
+
+    # Table 3B: PIT-300 Stage 1 & Survivorship Delta
+    pit_s1_raw = load_json("artifacts/runs/v241_s1_oos_pit300_multimodal/oos_report.json")
+    pit_delta = load_json("artifacts/runs/pit_300/v241_pit300_survivorship_delta.json")
+
+    # Stage 2 RW summary & T06 head-to-head JSON (SSOT)
+    rw = load_json("artifacts/runs/v242_ensemble_romano_wolf_summary.json")
+    t06_h2h = load_json("artifacts/runs/t06_v242_head_to_head_lw_tests.json")
+    groups = rw["groups"]
+    pools = rw["cross_family_pools"]
+
+    def _grp_summary(gkey: str, *, strat: str = "Port-3", pool_id: str | None = None) -> dict[str, Any]:
+        g = groups[gkey]
+        p5 = g["portfolios"][strat]["5bps"]
+        p10 = g["portfolios"][strat]["10bps"]
+        p4_5 = g["portfolios"]["Port-4"]["5bps"]
+        p4_10 = g["portfolios"]["Port-4"]["10bps"]
+        lw5 = g["portfolios"]["ledoit_wolf_min_var_capped"]["5bps"]
+        rec: dict[str, Any] = {
+            "group_key": gkey,
+            "n_seeds": int(g["n_seeds"]),
+            "lw_cap_sr5": float(lw5["net_sharpe"]["mean"]),
+            "p3_sr5": p5["net_sharpe"],
+            "p3_sr10": p10["net_sharpe"],
+            "p3_ret5": p5["net_annual_return"],
+            "p3_vol5": p5["net_annual_vol"],
+            "p3_to": p5["avg_one_way_turnover"],
+            "p3_mdd5": p5["max_drawdown"],
+            "p3_cvar5": p5["cvar_5pct"],
+            "p4_sr5": p4_5["net_sharpe"],
+            "p4_sr10": p4_10["net_sharpe"],
+            "p4_ret5": p4_5["net_annual_return"],
+            "p4_vol5": p4_5["net_annual_vol"],
+            "p4_mdd5": p4_5["max_drawdown"],
+            "p4_to": p4_5["avg_one_way_turnover"],
+            "per_year_5bps": g.get("per_year_5bps", {}),
+        }
+        if pool_id and pool_id in pools and gkey in pools[pool_id]["per_group"]:
+            pg = pools[pool_id]["per_group"][gkey]
+            rec["pool_p3"] = pg
+        p4_pool = pool_id.replace("_p3", "_p4") if pool_id and pool_id.endswith("_p3") else None
+        if p4_pool and p4_pool in pools and gkey in pools[p4_pool]["per_group"]:
+            rec["pool_p4"] = pools[p4_pool]["per_group"][gkey]
+        return rec
+
+    table2_keys = (
+        "v241_c299_timemixer_msgca_5s",
+        "v242_c299_timemixer_msgca_static_ewma090_5s",
+        "v242_c299_r2_timexer_msgca_base_3s",
+        "v242_c299_r2_timexer_msgca_static_ewma090_3s",
+        "v242_c299_r2_timexer_msgca_t2fix_b050_3s",
+        "v242_c299_r2_d1native_patchtst_msgca_base_3s",
+        "v242_c299_r2_d1native_patchtst_msgca_static_ewma090_3s",
+        "v242_c299_r2_d1native_patchtst_msgca_t2fix_b050_3s",
+        "v241_c299_garch_x",
+        "v242_c299_garch_x_static_ewma090",
+        "v241_c299_caviar_as",
+        "v241_c299_asym_har",
+        "v241_c299_patchtst_none_5s",
+        "v241_c299_patchtst_msgca_5s",
+        "v242_c299_patchtst_msgca_static_ewma090_5s",
+        "v241_c299_lgbm_multimodal",
+        "v241_c299_lgbm_volmacro",
+        "v242_c299_patchtst_msgca_nested_5s",
+        "v242_c299_timemixer_msgca_nested_5s",
+        "v241_c299_garch_x_nested",
+    )
+    table2 = {k: _grp_summary(k, pool_id="c299_table2_p3") for k in table2_keys}
+
+    # Reference baselines on Survivor-299 & OOD 5.3C-1 (5 bps, T+1 + rf_daily)
+    c299_ref_g = groups["v241_c299_timemixer_msgca_5s"]["portfolios"]
+    ood_ref_g = groups["v242_ood53c1_timemixer_msgca_static_ewma090_3s"]["portfolios"]
+    def _extract_bm(pdict: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+        out_bm: dict[str, Any] = {}
+        for bk in keys:
+            b = pdict[bk]["5bps"]
+            out_bm[bk] = {
+                "net_sharpe": float(b["net_sharpe"]["mean"]),
+                "net_annual_return": float(b["net_annual_return"]["mean"]),
+                "net_annual_vol": float(b["net_annual_vol"]["mean"]),
+                "max_drawdown": float(b["max_drawdown"]["mean"]),
+                "cvar_5pct": float(b["cvar_5pct"]["mean"]),
+                "avg_one_way_turnover": float(b["avg_one_way_turnover"]["mean"]),
+            }
+        return out_bm
+
+    c299_benchmarks = _extract_bm(c299_ref_g, (
+        "equal_weight_1_n", "ledoit_wolf_min_var_capped", "ledoit_wolf_min_var",
+        "ewma20_risk_parity", "gjr_garch_risk_parity", "hist_min_cvar_capped", "hist_min_cvar",
+    ))
+    ood_benchmarks = _extract_bm(ood_ref_g, ("equal_weight_1_n", "ledoit_wolf_min_var_capped"))
+
+    # Calibration ladder & Port-0..Port-5 coverage under symmetric v2.4.1/v2.4.2 c299 protocol
+    g_pt5 = groups["v241_c299_patchtst_msgca_5s"]
+    c299_cal_ladder = g_pt5["calibration_ladder"]
+    c299_port_ladder = {
+        pk: {
+            "portfolio_bound_coverage": g_pt5["portfolios"][pk]["5bps"]["portfolio_bound_coverage"],
+            "avg_leverage_c": g_pt5["portfolios"][pk]["5bps"]["avg_leverage_c"],
+            "net_sharpe": g_pt5["portfolios"][pk]["5bps"]["net_sharpe"],
+            "max_drawdown": g_pt5["portfolios"][pk]["5bps"]["max_drawdown"],
+        }
+        for pk in ("Port-0", "Port-1", "Port-2", "Port-3", "Port-4", "Port-5")
+    }
+
+    # OOD 5.3C-1 Table 3A-2 (24 groups: 6 families x 4 modes)
+    ood_keys = (
+        "v242_ood53c1_t3_base_3s", "v242_ood53c1_t3_static_ewma090_3s",
+        "v242_ood53c1_t3_t2fix_b050_3s", "v242_ood53c1_t3_t2fix_b000_3s",
+        "v242_ood53c1_timemixer_msgca_base_3s", "v242_ood53c1_timemixer_msgca_static_ewma090_3s",
+        "v242_ood53c1_timemixer_msgca_t2fix_b050_3s", "v242_ood53c1_timemixer_msgca_t2fix_b000_3s",
+        "v242_ood53c1_patchtst_none_base_3s", "v242_ood53c1_patchtst_none_static_ewma090_3s",
+        "v242_ood53c1_patchtst_none_t2fix_b050_3s", "v242_ood53c1_patchtst_none_t2fix_b000_3s",
+        "v242_ood53c1_t4_base_3s", "v242_ood53c1_t4_static_ewma090_3s",
+        "v242_ood53c1_t4_t2fix_b050_3s", "v242_ood53c1_t4_t2fix_b000_3s",
+        "v242_ood53c1_patchtst_msgca_base_3s", "v242_ood53c1_patchtst_msgca_static_ewma090_3s",
+        "v242_ood53c1_patchtst_msgca_t2fix_b050_3s", "v242_ood53c1_patchtst_msgca_t2fix_b000_3s",
+        "v241_ood53c1_garch_x", "v242_ood53c1_garch_x_static_ewma090",
+        "v242_ood53c1_garch_x_t2fix_b050", "v242_ood53c1_garch_x_t2fix_b000",
+    )
+    table3a2_ood = {k: _grp_summary(k, pool_id="ood53c1_24_p3") for k in ood_keys}
+
+    # Additional Track 06 ADR-025 Table 2 T3 3-seed groups for fig3/fig4
+    t3_c299_keys = (
+        "t06_c299_t3_3s",
+        "v242_c299_t3_static_ewma090_3s",
+        "v242_c299_t3_t2fix_b050_3s",
+        "v242_c299_t3_t2fix_b000_3s",
+    )
+    t3_c299 = {k: _grp_summary(k, pool_id="c299_adr025_p3") for k in t3_c299_keys}
+
+    # PIT-300 Stage 2 summary
+    pit_s2 = {
+        k: {
+            "lw_cap_sr5": float(groups[k]["portfolios"]["ledoit_wolf_min_var_capped"]["5bps"]["net_sharpe"]["mean"]),
+            **{
+                pk: {
+                    "net_sharpe": float(groups[k]["portfolios"][pk]["5bps"]["net_sharpe"]["mean"]),
+                    "max_drawdown": float(groups[k]["portfolios"][pk]["5bps"]["max_drawdown"]["mean"]),
+                    "dsr_14": float(groups[k]["portfolios"][pk]["5bps"]["dsr_matched_n14"]),
+                    "dsr_corr_intra": float(groups[k]["portfolios"][pk]["5bps"]["dsr_corr_intra"]),
+                    "n_eff_trials": float(groups[k]["portfolios"][pk]["5bps"]["n_eff_trials"]),
+                }
+                for pk in ("Port-3", "Port-4", "Port-5")
+                if pk in groups[k]["portfolios"]
+            },
+        }
+        for k in ("v241_pit300_patchtst_msgca_s42", "v241_pit300_garch_x")
+    }
+
+    return {
+        "schema_version": rw.get("schema_version", "v2.4.2-wave-d"),
+        "params": rw.get("params", {}),
+        "cross_family_pools_meta": {
+            pid: {k: v for k, v in pdata.items() if k != "per_group"}
+            for pid, pdata in pools.items()
+        },
+        "stage1_table1a_c299": table1a,
+        "stage1_gamma0_lambda_sweep_s42": gamma0_sweep,
+        "stage1_table1b_tier_r2_3s": table1b,
+        "stage1_track06_c299_3s": track06_s1_c299,
+        "stage1_table3a1_ood53c1": ood_s1,
+        "stage1_pit300": _agg_s1_models_v242(
+            {42: pit_s1_raw}, [42], ("patchtst_msgca_s42", "patchtst_none_s42", "garch_x"), s1_metrics,
+        ),
+        "pit300_survivorship_delta": pit_delta["survivorship"],
+        "stage2_table2_c299": table2,
+        "stage2_c299_benchmarks": c299_benchmarks,
+        "stage2_c299_cal_ladder": c299_cal_ladder,
+        "stage2_c299_port_ladder": c299_port_ladder,
+        "stage2_t3_c299_3s": t3_c299,
+        "stage2_table3a2_ood53c1": table3a2_ood,
+        "stage2_ood53c1_benchmarks": ood_benchmarks,
+        "stage2_pit300": pit_s2,
+        "track06_h2h_survivor_299": t06_h2h["survivor_299"],
+        "track06_h2h_ood_53c1_3seed": t06_h2h["ood_53c1_3seed"],
+        "track06_h2h_extra_paired_tests": t06_h2h.get("extra_paired_tests", {}),
+    }
+
+
+def build_v242_markdown_section(v: dict[str, Any]) -> list[str]:
     lines: list[str] = [
-        "# Verified Programmatic Evidence Pack (`main @ 52f9fa1`, `v2.2-openreview-verified`)",
+        "# Verified Programmatic Evidence Pack (`v2.4.2` rev. `R0`, `N = 299`, Symmetric `emb=23/val1`, `T+1 + rf_daily`)",
+        "",
+        "> Generated strictly from frozen JSON artifacts (`v242_ensemble_romano_wolf_summary.json`, `t06_v242_head_to_head_lw_tests.json`, `v241/v242/t06` Stage 1 OOS reports, `v241_pit300_survivorship_delta.json`). ZERO hand-transcribed numbers.",
+        "",
+        "## V2.4.2 Table 1A — Stage 1 OOS (`N = 299`, `--exclude-tickers BSV`, `Hommel`, `mc_samples = 2500`)",
+        "",
+        "| Model | Seeds | RawCRPS | CalCRPS | CalWQL | CalFZ0 | CalFZ0 (h=1) | CalCov | MPIW | DQ (h=1) | DQ (h=10) | Z2 Boot (h=1) | Z2 NonOv (h=10) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for m, d in sorted(v["stage1_table1a_c299"].items(), key=lambda kv: kv[1]["cal_crps"]["mean"]):
+        lines.append(
+            f"| `{m}` | {d['n_seeds']} | {d['raw_crps']['mean']:.5f} | {d['cal_crps']['mean']:.5f} | "
+            f"{d['cal_wql']['mean']:.5f} | {d['cal_fz0']['mean']:.4f} | {d['cal_fz0_h1']['mean']:.4f} | "
+            f"{100*d['cal_coverage']['mean']:.2f}% | {d['cal_mpiw']['mean']:.5f} | "
+            f"{100*d['left_dq_oos_pass_rate_h1']['mean']:.1f}% | {100*d['left_dq_oos_pass_rate_h10']['mean']:.1f}% | "
+            f"{100*d['left_z2_boot_pass_rate_h1']['mean']:.1f}% | {100*d['left_z2_nonoverlap_pass_rate_h10']['mean']:.1f}% |"
+        )
+
+    lines += [
+        "",
+        "## V2.4.2 Table 1B — Stage 1 `Tier R2` 3-Seed Retrains vs. Canonical `patchtst_msgca` (`N = 299`)",
+        "",
+        "| Model | Seeds | RawCRPS | CalCRPS | CalWQL | CalFZ0 | CalFZ0 (h=1) | CalCov | MPIW | DQ (h=1) | Z2 Boot (h=1) | MCS h1.crps | DM h1.crps | DM h1.wql | DM h1.fz0 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for m in ("patchtst_msgca", "r2_d1native_patchtst_msgca", "r2_timexer_msgca"):
+        d = v["stage1_table1b_tier_r2_3s"][m]
+        pw = d.get("pairwise_vs_patchtst_msgca")
+        dm_c = f"{pw['h1_crps']['dm_stat']['mean']:.3f}" if pw else "0.000"
+        dm_w = f"{pw['h1_wql']['dm_stat']['mean']:.3f}" if pw else "0.000"
+        dm_f = f"{pw['h1_fz0']['dm_stat']['mean']:.3f}" if pw else "0.000"
+        lines.append(
+            f"| `{m}` | {d['n_seeds']} | {d['raw_crps']['mean']:.5f} | {d['cal_crps']['mean']:.5f} | "
+            f"{d['cal_wql']['mean']:.5f} | {d['cal_fz0']['mean']:.4f} | {d['cal_fz0_h1']['mean']:.4f} | "
+            f"{100*d['cal_coverage']['mean']:.2f}% | {d['cal_mpiw']['mean']:.5f} | "
+            f"{100*d['left_dq_oos_pass_rate_h1']['mean']:.1f}% | {100*d['left_z2_boot_pass_rate_h1']['mean']:.1f}% | "
+            f"{d['mcs_h1_crps_hits']}/3 | {dm_c} | {dm_w} | {dm_f} |"
+        )
+
+    lines += [
+        "",
+        "## V2.4.2 Table 2 — Stage 2 Symmetric `emb=23/val1` `N = 299` Matrix (`752`d, `T+1 + rf_daily`, Pool `M = 20`)",
+        "",
+        "| Group | Seeds | LW-Cap SR | Port-3 SR5 | Port-3 SR10 | Port-3 TO | Port-3 MDD | Port-4 SR5 | Port-4 MDD | Joint p_RW | DSR_BLdP | DSR_corr |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for gkey, d in v["stage2_table2_c299"].items():
+        pg = d.get("pool_p3", {})
+        lines.append(
+            f"| `{gkey}` | {d['n_seeds']} | {d['lw_cap_sr5']:+.4f} | {d['p3_sr5']['mean']:+.4f} | "
+            f"{d['p3_sr10']['mean']:+.4f} | {d['p3_to']['mean']:.4f} | {100*d['p3_mdd5']['mean']:.2f}% | "
+            f"{d['p4_sr5']['mean']:+.4f} | {100*d['p4_mdd5']['mean']:.2f}% | "
+            f"{pg.get('p_rw_joint', float('nan')):.4f} | {pg.get('dsr_cross_bldp', float('nan')):.3f} | {pg.get('dsr_cross_corr', float('nan')):.3f} |"
+        )
+
+    bm_c = v["stage2_c299_benchmarks"]
+    bm_o = v["stage2_ood53c1_benchmarks"]
+    lines += [
+        "",
+        (
+            f"*Survivor-299 benchmarks (`5 bps`, `T+1 + rf_daily`):* `1/N` `{bm_c['equal_weight_1_n']['net_sharpe']:+.4f}` (MDD `{100*bm_c['equal_weight_1_n']['max_drawdown']:.2f}%`), "
+            f"`LW-Cap` `{bm_c['ledoit_wolf_min_var_capped']['net_sharpe']:+.4f}` (MDD `{100*bm_c['ledoit_wolf_min_var_capped']['max_drawdown']:.2f}%`), "
+            f"`EWMA20 RP` `{bm_c['ewma20_risk_parity']['net_sharpe']:+.4f}`, `GJR-GARCH RP` `{bm_c['gjr_garch_risk_parity']['net_sharpe']:+.4f}`, "
+            f"`MinCVaR Cap` `{bm_c['hist_min_cvar_capped']['net_sharpe']:+.4f}`."
+        ),
+        "",
+        "## V2.4.2 Table 3A-1 — `OOD 5.3C-1` Stage 1 Zero-Shot Multimodal OOS (`K = 65`)",
+        "",
+        "| Model | Seeds | Full CRPS | Full WQL | Full FZ0_h1 | Bucket A WQL | Bucket A FZ0_h1 | Bucket B WQL | Bucket C WQL |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    ood_s1 = v["stage1_table3a1_ood53c1"]
+    for m in ("patchtst_msgca", "timemixer_msgca", "patchtst_none", "t4_contagion_msgca", "t3_msgca_surprise", "garch_x", "asym_har"):
+        f = ood_s1["full"][m]
+        ba = ood_s1["bucket_a"][m]
+        bb = ood_s1["bucket_b"][m]
+        bc = ood_s1["bucket_c"][m]
+        lines.append(
+            f"| `{m}` | {f['n_seeds']} | {f['cal_crps']['mean']:.5f} | {f['cal_wql']['mean']:.5f} | {f['cal_fz0_h1']['mean']:.4f} | "
+            f"{ba['cal_wql']['mean']:.5f} | {ba['cal_fz0_h1']['mean']:.4f} | {bb['cal_wql']['mean']:.5f} | {bc['cal_wql']['mean']:.5f} |"
+        )
+
+    lines += [
+        "",
+        "## V2.4.2 Table 3A-2 — `OOD 5.3C-1` Stage 2 3-Seed 4-Way Matrix (`64` Runs, Pool `M = 24`)",
+        "",
+        "| Group | Seeds | Port-3 SR5 | Port-3 SR10 | Port-3 TO | Port-3 MDD | Port-4 SR5 | Port-4 SR10 | Port-4 MDD | DSR_corr (P3) | DSR_corr (P4) | Joint p_RW (P4) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for gkey, d in v["stage2_table3a2_ood53c1"].items():
+        p3 = d.get("pool_p3", {})
+        p4 = d.get("pool_p4", {})
+        lines.append(
+            f"| `{gkey}` | {d['n_seeds']} | {d['p3_sr5']['mean']:+.4f} | {d['p3_sr10']['mean']:+.4f} | "
+            f"{d['p3_to']['mean']:.4f} | {100*d['p3_mdd5']['mean']:.2f}% | {d['p4_sr5']['mean']:+.4f} | "
+            f"{d['p4_sr10']['mean']:+.4f} | {100*d['p4_mdd5']['mean']:.2f}% | "
+            f"{p3.get('dsr_cross_corr', float('nan')):.3f} | {p4.get('dsr_cross_corr', float('nan')):.3f} | "
+            f"{p4.get('p_rw_joint', float('nan')):.4f} |"
+        )
+
+    pit_d = v["pit300_survivorship_delta"]
+    lines += [
+        "",
+        (
+            f"*OOD 5.3C-1 benchmarks (`5 bps`, `T+1 + rf_daily`):* `1/N` `{bm_o['equal_weight_1_n']['net_sharpe']:+.4f}` (MDD `{100*bm_o['equal_weight_1_n']['max_drawdown']:.2f}%`), "
+            f"`LW-Cap` `{bm_o['ledoit_wolf_min_var_capped']['net_sharpe']:+.4f}` (MDD `{100*bm_o['ledoit_wolf_min_var_capped']['max_drawdown']:.2f}%`)."
+        ),
+        "",
+        "## V2.4.2 Table 3B — `PIT-300` Counterfactual (`1-seed s42`)",
+        "",
+        f"- Survivorship delta: `survivor_mean_loss = {pit_d['survivor_mean_loss']:.6f}`, `point_in_time_masked_mean_loss = {pit_d['point_in_time_masked_mean_loss']:.6f}`, `abs_delta = {pit_d['abs_delta']:.2e}`",
+    ]
+    for k, d in v["stage2_pit300"].items():
+        lines.append(
+            f"- `{k}` (`LW-Cap = {d['lw_cap_sr5']:+.4f}`): `Port-3 = {d['Port-3']['net_sharpe']:+.4f}`, `Port-4 = {d['Port-4']['net_sharpe']:+.4f}` (MDD `{100*d['Port-4']['max_drawdown']:.2f}%`), `Port-5 = {d['Port-5']['net_sharpe']:+.4f}`."
+        )
+    lines += ["", "---", ""]
+    return lines
+
+
+def build_markdown_summary(pack: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if "v242" in pack:
+        lines += build_v242_markdown_section(pack["v242"])
+    lines += [
+        "# Legacy Verified Programmatic Evidence Pack (`main @ 52f9fa1`, `v2.2-openreview-verified`)",
         "",
         "> Generated strictly from frozen JSON artifacts. ZERO hand-transcribed numbers.",
         "",
@@ -2066,6 +2479,7 @@ def main() -> None:
         "dataset_stats": load_json("artifacts/runs/level3_dataset_stats/stats.json"),
         "stage1": extract_stage1(),
         "stage2": extract_stage2(),
+        "v242": extract_v242(),
     }
     (out_dir / "evidence_pack.json").write_text(
         json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8"
