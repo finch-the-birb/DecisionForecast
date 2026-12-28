@@ -8,14 +8,20 @@ env/
 .agent/
 .agents/
 .agentignore
+AGENTS.md
+src/*/AGENTS.md
 EXPERIMENT_ORCHESTRATOR_SPEC.md
 
-# Local research notes and paper drafts (keep paper/scripts/*.py tracked!)
+# Local research notes and paper drafts (Option A: track active manuscripts + paper/scripts/*.py!)
 Articles/
 paper/*
 !paper/scripts/
 paper/scripts/*
 !paper/scripts/*.py
+!paper/vak_k1_ru/
+!paper/vak_k1_ru/**
+!paper/diplom_v3_ru/
+!paper/diplom_v3_ru/**
 
 # Data (FNSPID and caches) — root only. Do not use a bare `data/` pattern:
 # that also ignores src/data/ and configs/data/.
@@ -34,6 +40,11 @@ paper/scripts/*
 
 # Internal agent sprint state & task reports (kept locally, not published to GitHub)
 docs/reports/
+docs/report/
+docs/ARCHITECTURE.md
+docs/METRICS_AND_MCS_GUIDE.md
+docs/adr/ADR-000-pipeline-setup.md
+docs/adr/ADR-001-paper-pipeline-setup.md
 docs/STATE.md
 docs/NEXT_STEP.md
 docs/PAPER_STATE.md
@@ -45,6 +56,10 @@ docs/plans/
 docs/specs/
 docs/defense/
 docs/report/AUDIT_*.md
+scripts/context_stats.py
+reports/
+.licenses/
+.cache/
 
 # Database
 mlflow.db
@@ -72,6 +87,9 @@ outputs/
 checkpoints/
 mlruns/
 artifacts/runs/
+artifacts/backups/
+artifacts/checkpoints/
+artifacts/golden/
 artifacts/figures_data/
 *.pt
 *.pth

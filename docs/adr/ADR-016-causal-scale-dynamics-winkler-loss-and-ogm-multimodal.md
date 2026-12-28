@@ -14,7 +14,7 @@ Empirical audit of Sprint 4.14 (`fe81a26`, `c100` $N=100$ & `c300` $N=300$, `end
 6. **`iTransformer L=60` variate overfitting:** Projecting all `22` channels degraded `iTransformer` from `L=20` (`0.02437`) to `L=60` (`0.02450`).
 
 ## Decision
-Implemented four file-isolated Neon worker tasks across two parallel waves on `feat/phase2-timexer`:
+Implemented four modular components across two waves on `feat/phase2-timexer`:
 
 1. **Causal Full-History Scale, `asym_har_v2` Scale Head & ReZero Horizon-Adaptive `DirectIQFHead` (`t1-scale-and-direct-head`, `51bb725`):**
    - Exported `EXO_COLUMNS` (`19` ch), `EXO_IDX_*` (`EXO_IDX_VIX_LOG_LEVEL = 16`), and `EXO_VOL_MACRO_INDICES` (`11` ch) in `src/features/orthogonal_basis.py`.

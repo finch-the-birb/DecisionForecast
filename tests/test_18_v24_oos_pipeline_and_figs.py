@@ -22,7 +22,7 @@ from src.evaluation.asymmetric_cqr_aci import compute_shared_ewma_calibration_sc
 from src.models.quantile_losses import STAGE1_QUANTILES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MAIN_REPO_ROOT = Path("/home/finch/dev/DecisionForecast")
+MAIN_REPO_ROOT = REPO_ROOT
 
 
 def _load_vak_figs_module() -> Any:

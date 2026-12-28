@@ -34,8 +34,7 @@ RETAINED_FUSIONS: tuple[str, ...] = ("none", "timemmd", "msgca")
 RETAINED_AGGREGATORS: tuple[str, ...] = ("naive_mean", "gated_mil", "set_transformer")
 GOLDEN_GRAD_GROUPS: tuple[str, ...] = ("backbone", "head", "scale", "fusion", "aggregator")
 
-_MAIN_REPO = Path("/home/finch/dev/DecisionForecast")
-_GOLDEN_DIR = (_MAIN_REPO if _MAIN_REPO.exists() else Path(__file__).resolve().parents[2]) / "artifacts" / "golden"
+_GOLDEN_DIR = Path(__file__).resolve().parents[2] / "artifacts" / "golden"
 DEFAULT_GOLDEN_PATH: Path = _GOLDEN_DIR / "stage1_golden_s42.npz"
 DEFAULT_GOLDEN_INIT_WEIGHTS_PATH: Path = _GOLDEN_DIR / "stage1_golden_init_weights_s42.npz"
 _SNAPSHOT_FIELDS = ("q_hat_steps", "sigma_h_steps", "loss_steps", "grad_norms", "step0_grad_norm", "step0_group_grad_norms")

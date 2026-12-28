@@ -23,7 +23,6 @@ from src.stage2.backtest import ledoit_wolf_sharpe_bootstrap_pvalue
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _CANDIDATE_PATHS = (
     REPO_ROOT / "paper" / "scripts" / "extract_track4_numbers.py",
-    Path("/home/finch/dev/DecisionForecast/paper/scripts/extract_track4_numbers.py"),
 )
 
 

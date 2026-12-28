@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-01
 - **Status:** Accepted
-- **Sprint:** Sprint 1 *(Note: `ADR-001` is assigned to `docs/adr/ADR-001-paper-pipeline-setup.md`.)*
+- **Sprint:** Sprint 1
 
 ## Context
 Following `AUDIT_REPORT_2026-11-21.md`, the codebase remained coupled to early MSE/MAE prototypes (`A/B/C0/C1`, `TimeXL`, `src/explain/*`, `TreeSHAP`, `rFFT`), a P0 stub default in `configs/data/fnspid_dual_ts.yaml` (`paper_fold1_signature_30ts.json`), UTC-midnight news truncation without fold-isolated caching, and a `Q=3` `QuantileHead` that ran `torch.sort` inside training `forward()`. Meanwhile, `Articles/text/Драфт_отчета_v6.md` and `Articles/text/Диплом_v2.md` finalized the Stage 1 specification: synchronized panel `(B_dates, 61, L=96, C)`, `H=10`, `Q=15` left-skewed quantiles, 4-group orthogonal basis + `SPY`/`VIX` outside `Selective RevIN`, `16:00 America/New_York` Next-Session Binding + `Gated Attention MIL`, and `TimeXer-QR` trained with `Quantile Huber Loss` (`delta=1e-3`) + inference-only Chernozhukov rearrangement.

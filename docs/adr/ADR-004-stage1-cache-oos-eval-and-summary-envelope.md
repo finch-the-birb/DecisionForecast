@@ -5,7 +5,7 @@
 - **Sprint:** Sprint 3
 
 ## Context
-Sprint 2 delivered per-ticker $h$-lagged asymmetric `CQR + ACI`, distributional/tail scoring, econometric backtests, the full Stage 1 baseline matrix, and Hydra training wiring in `src/training/train.py`. Three operational gaps remained before running Stage 1 experiments on Runpod GPU (`FNSPID` 61 tickers + `SPY`/`VIX` + `FinBERT`) and harvesting runs via `/experiment-orchestrator`:
+Sprint 2 delivered per-ticker $h$-lagged asymmetric `CQR + ACI`, distributional/tail scoring, econometric backtests, the full Stage 1 baseline matrix, and Hydra training wiring in `src/training/train.py`. Three operational gaps remained before running Stage 1 experiments on GPU (`FNSPID` 61 tickers + `SPY`/`VIX` + `FinBERT`):
 1. Building fold-isolated real-data `.npz` caches (`stage1_panel_{ticker_set}_fold{f}.npz` and `_fold{f}` `FinBERT` text bags bound to `16:00 America/New_York`) and wiring text bags into `SynchronizedPanelDataset` / `build_stage1_panel_loaders`.
 2. Stitching `Val-2 -> Test` predictions chronologically across walk-forward folds (`2021–2023` OOS) with strict fold-isolated calibration and running the complete Stage 1 scoring + econometric audit CLI (`LR_uc`, `LR_cc`, `DQ_OOS`, Wilson `HMP`, left-tail `Z_2`, panel `DM`/`GW` NW-HAC, `Holm-Bonferroni`, Hansen `MCS`).
 3. Emitting deterministic RFC-8259 `artifacts/runs/<run_id>/summary.json` envelopes (`ok`/`failed`/`oom`, `nan_detected`, flat finite metrics) compatible with `scripts/compare_runs.py`, plus `val2_predictions.pt` for downstream OOS stitching.
@@ -25,12 +25,12 @@ Implemented and integrated Stage 1 data readiness, OOS 2021–2023 evaluation, a
 ## Grounding
 - Spec: `Articles/text/Диплом_v2.md` (§5.1.1–5.1.2, §5.2.1–5.2.3, §6.4); `Articles/text/Драфт_отчета_v6.md` (§3.1, §3.3, §4.1–4.4).
 - Papers (`pdf-rag`): `[data/fnspid.pdf | p. 4–5 | Table 2 & News schema]` (`Date`, `Symbol`, `Headline`, `Lsa_summary`), `[models/text/FinBERT_Araci_2019.pdf | p. 4 | §3.1.5]` (12 layers, 768D).
-- Experiment Contract: `.agent/skills/05-remote-experiments/references/metrics-contract.md` and `scripts/compare_runs.py`.
+- Experiment Contract: `scripts/compare_runs.py` (`summary.json` RFC-8259 envelope schema).
 
 ## Rejected Alternatives
 - **Serializing raw `NaN`/`Inf` into `summary.json`:** Rejected because strict JSON parsers and downstream tools fail on non-RFC-8259 floats; instead `sanitize_flat_metrics` coerces non-finite values to `null` and sets `nan_detected: true` so `scripts/compare_runs.py` reliably renders `INVALID (nan)`.
 - **Fitting CQR/ACI across already-stitched multi-fold OOS series:** Rejected to prevent cross-fold leakage between years; each fold calibrates strictly on its own `Val-2` window ($M=250$) before `Test` trajectories are stitched chronologically.
-- **Pulling Stage 2 `SOCP` + `LoRA` into Sprint 3:** Deferred to Sprint 4 to keep Sprint 3 within 4 disjoint worker tasks and preserve the two-stage experimental progression in `Диплом_v2.md` §6.4.
+- **Pulling Stage 2 `SOCP` + `LoRA` into Sprint 3:** Deferred to Sprint 4 to keep Sprint 3 scoped cleanly and preserve the two-stage experimental progression in `Диплом_v2.md` §6.4.
 
 ## Verification Results
 - `ruff`: `uv run --with ruff ruff check src/utils/run_summary.py src/data/stage1_cache.py src/data/panel_dataset.py scripts/prepare_stage1_cache.py src/evaluation/oos_pipeline.py scripts/run_stage1_oos_eval.py src/training/train.py tests/test_run_summary_smoke.py tests/test_stage1_panel_cache_smoke.py tests/test_stage1_oos_eval_smoke.py tests/test_train_summary_smoke.py` -> `All checks passed!`

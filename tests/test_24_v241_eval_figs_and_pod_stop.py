@@ -23,7 +23,7 @@ from src.evaluation import stage1_scoring as sc
 from src.models.quantile_losses import STAGE1_QUANTILES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MAIN_OOD_DIR = Path("/home/finch/dev/DecisionForecast/artifacts/runs/ood_53c1")
+MAIN_OOD_DIR = REPO_ROOT / "artifacts" / "runs" / "ood_53c1"
 
 
 def _load_vak_figs_module() -> Any:

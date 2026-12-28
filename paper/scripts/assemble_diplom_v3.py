@@ -5,10 +5,16 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+if __package__:
+    from .base_bib import BASE_VERIFIED_BIB
+else:
+    from base_bib import BASE_VERIFIED_BIB
+
 EXTRA_VERIFIED_BIB = [
     "Agrawal, A., Amos, B., Barratt, S., Boyd, S., Diamond, S., & Kolter, J. Z. (2019). Differentiable convex optimization layers. In *Advances in Neural Information Processing Systems (NeurIPS)*, 32.",
     "Amos, B., & Kolter, J. Z. (2017). OptNet: Differentiable optimization as a layer in neural networks. In *Proceedings of the 34th International Conference on Machine Learning (ICML)*, PMLR 70, 136–145.",
     "Amos, B., Xu, L., & Kolter, J. Z. (2017). Input convex neural networks. In *Proceedings of the 34th International Conference on Machine Learning (ICML)*, PMLR 70, 146–155.",
+    "Angelopoulos, A. N., Candès, E. J., & Tibshirani, R. J. (2023). Conformal PID control for time series prediction. In *Advances in Neural Information Processing Systems (NeurIPS)*, 36.",
     "Bailey, D. H., & López de Prado, M. (2014). The Deflated Sharpe Ratio: Correcting for selection bias, backtest overfitting, and non-normality. *The Journal of Portfolio Management*, 40(5), 94–107.",
     "Beck, A., & Teboulle, M. (2009). A fast iterative shrinkage-thresholding algorithm for linear inverse problems. *SIAM Journal on Imaging Sciences*, 2(1), 183–202.",
     "Charbonnier, P., Blanc-Féraud, L., Aubert, G., & Barlaud, M. (1997). Deterministic edge-preserving regularization in computed imaging. *IEEE Transactions on Image Processing*, 6(2), 298–311.",
@@ -47,14 +53,7 @@ EXTRA_VERIFIED_BIB = [
 
 
 def load_base_bib() -> list[str]:
-    rep_lines = Path("docs/report/Отчет_QR.md").read_text(encoding="utf-8").splitlines()
-    bs = next(i for i, l in enumerate(rep_lines) if l.strip() == "## 9. Список литературы")
-    be = next(i for i, l in enumerate(rep_lines) if l.strip().startswith("## Приложения"))
-    return [
-        re.sub(r"^\d+\.\s+", "", l.strip())
-        for l in rep_lines[bs:be]
-        if re.match(r"^\d+\.\s+", l.strip())
-    ]
+    return list(BASE_VERIFIED_BIB)
 
 
 def strip_hr(s: str) -> str:
@@ -133,7 +132,7 @@ def main() -> None:
         ("Romano", "2005"): r"Романо[^\n]{0,30}?Вольф[^\n]{0,20}?2005\b",
         ("Bailey", "2014"): r"Бейли[^\n]{0,40}?2014\b",
         ("López", "2019"): r"Лопес[^\n]{0,50}?2019\b",
-        ("Meucci", "2009"): r"Меуччи[^\n]{0,30}?2009\b",
+        ("Meucci", "2009"): r"(?:Меуччи|Мёччи)[^\n]{0,30}?2009\b",
         ("Shumway", "1997"): r"Шамвей[^\n]{0,30}?1997\b",
         ("Tetlock", "2011"): r"Тетлок[^\n]{0,30}?2011\b",
         ("Glasserman", "2019"): r"Глассерман[^\n]{0,40}?2019\b",
@@ -160,8 +159,16 @@ def main() -> None:
         def _matched(regex: re.Pattern[str], yr4: str = yr[:4]) -> bool:
             for mm in regex.finditer(body_for_bib):
                 span = mm.group(0)
-                other_yrs = [y for y in re.findall(r"\b(?:19|20)\d{2}\b", span) if y != yr4]
+                yr_matches = list(re.finditer(r"\b(?:19|20)\d{2}[a-z]?\b", span))
+                other_yrs = [m.group(0)[:4] for m in yr_matches if m.group(0)[:4] != yr4]
                 if not other_yrs:
+                    return True
+                # Allow multi-year same-author citations such as "(Fleming, Kirby & Ostdiek, 2001, 2003)"
+                # while still rejecting cross-citation bleeding like "Zhou, 2024, Smith 2022".
+                tail = span[yr_matches[0].start() :]
+                rem = re.sub(r"\b(?:19|20)\d{2}[a-z]?\b|\band\b", "", tail, flags=re.IGNORECASE)
+                rem = re.sub(r"[\s,&/и–\-]+", "", rem)
+                if not rem:
                     return True
             return False
         if _matched(pat) or (cyr_pat and _matched(re.compile(cyr_pat))):
@@ -242,6 +249,10 @@ def main() -> None:
         "TSBackbone", "EmbeddingProvider", "TextBagAggregator", "FusionModule", "Stage1Output",
         "projected_1d", "risk_only", "shrunk_mu", "quantile_spread", "Val-2_lora", "Val-2_cal",
         "stopgrad", "gradcheck", "Port-3b_funnel", "Port-3c_funnel_cal5", "79 прогонов",
+        "Track 06", "5.3C-1", "Tier R1", "Tier R2", "контур R1", "контур R2",
+        "T2 прежний", "внутрипрогонный", "104 прогона", "медвежий стресс",
+        "вневыборочный стресс", "запаздывающий ACI", "запаздывающий эллипсоид",
+        "неуниверсальное уточнение", "чистых акций", "беспереобученный", "терпение 5",
     ]
     for tok in banned_ci:
         hits = [(i + 1, l[:100]) for i, l in enumerate(lines) if re.search(re.escape(tok), l, re.IGNORECASE)]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import zipfile
 from pathlib import Path
 
@@ -36,5 +37,28 @@ def download_fnspid(local_dir: Path | None = None, extract_prices: bool = True) 
     return path
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Download FNSPID dataset from Hugging Face into Data/FNSPID.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DATA_DIR,
+        help=f"Target directory for downloaded dataset (default: {DATA_DIR}).",
+    )
+    parser.add_argument(
+        "--no-extract",
+        action="store_true",
+        help="Skip extracting Stock_price/full_history.zip after download.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    download_fnspid(local_dir=args.out_dir, extract_prices=not args.no_extract)
+
+
 if __name__ == "__main__":
-    download_fnspid()
+    main()

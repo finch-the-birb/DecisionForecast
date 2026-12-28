@@ -12,7 +12,7 @@ Empirical audit of Sprint 4.15.1 (`c199654`, `c100` $N=100$ & `c300` $N=300$, `e
 4. **Missing multi-scale MLP baseline (`TimeMixer`):** Stage 1 lacked a channel-independent multi-scale decomposable MLP backbone (`TimeMixer`, ICLR 2024) between `DLinear` and patched Transformers.
 
 ## Decision
-Implemented four file-isolated worker tasks across two parallel waves + Mode C audit (`APPROVE`):
+Implemented four modular components across two waves (audited and approved):
 1. **Selective RevIN Exogenous Integrity (`t1-s416ab-revin-pooling`, `efac9f4`):** Extended `_channel_instance_norm` (`src/models/baselines_neural.py`) with `norm_scope ∈ {"target_only", "none"}`, preserving exogenous regime levels (`iTransformer` `norm_scope: none` / `target_only`; `TimeXer` `use_exo_instance_norm: false`, `endo_target_only_to_exo: false`) without touching `*_s415_*.yaml`.
 2. **Compact Transformer Pooling, Regularization & Batch Parity (`t1` + `t3` + `t4`):** Added `pool_mode="mean_last"` (`d_repr = 2 * d_model = 128`) to `PatchTSTQR` & `TimeXerQR`, TSLib `use_replication_pad=True` (`ReplicationPad1d((0, S))`, `n_patches=6` at `L=60, P=12, S=12`) to `TimeXerQR`, `init_residual_scale=0.25`, `fusion_dropout=0.2`, per-group `train.text_weight_decay=0.02` on `TimeMMD`/`MSGCA` & news-scale modules, and unified `train.batch_size=16` across `C100` & `C300`.
 3. **Prior-Anchored Excess-Loss `OGM-GE` & Telemetry (`t3-s416bc-train-ogm`, `77c775a`):** Normalized `compute_ogm_k_ts` against detached Student-$t$ null-prior loss $\mathcal{L}_0$ ($\rho_{\text{ex}} = \max(\mathcal{L}_0 - \mathcal{L}_{\text{ts}}, \epsilon)/\max(\mathcal{L}_0 - \mathcal{L}_{\text{txt}}, \epsilon)$, $k_{\text{ts}} = \max(k_{\min}, 1 - \tanh(\alpha\,\text{clip}(\rho_{\text{ex}}-1, 0, 2)))$ with `k_min=0.5`, logging `ogm_rho_excess_mean`, legacy fallback when `loss_null=None`), added `recency_decay_raw` to `_compute_text_grad_norm`, and dropped redundant `symtail25` specs.
@@ -32,4 +32,4 @@ Implemented four file-isolated worker tasks across two parallel waves + Mode C a
 - `cross-wave & smoke-test`: `14/14` `S416_ALL_MODELS` compose & pass 1-batch forward/backward (`0%` crossings, finite `gn_bb` & `gn_txt`); `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 timeout 150 uv run pytest -o "markers=smoke" -m smoke -q --tb=short` -> `448 passed, 74 deselected in 129.39s` (`0` forbidden-path diff lines).
 
 ## Consequences
-Ready for single-seed (`seed=42`, Folds `1–3`) Sprint 4.16 validation launch (`--group s416_gate_c300` & `--group s416_gate_c100`, `18` jobs each, `batch_size=16`, `endpoint_only`, `gamma=0.0`) via `/experiment-orchestrator`.
+Ready for single-seed (`seed=42`, Folds `1–3`) Sprint 4.16 validation launch (`--group s416_gate_c300` & `--group s416_gate_c100`, `18` jobs each, `batch_size=16`, `endpoint_only`, `gamma=0.0`).

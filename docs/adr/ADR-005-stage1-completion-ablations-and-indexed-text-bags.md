@@ -27,7 +27,7 @@ Completed all remaining Stage 1 code and deferred Stage 2 (`SOCP` + `LoRA`) clea
 ## Grounding
 - Spec: `Articles/text/Диплом_v2.md` (§5.1.3 Table 5.1, §5.2.2 Table 5.2, §5.3.1 Table 5.3, Glossary p. 1108, 1119); `Articles/text/Драфт_отчета_v6.md` (§3.2, §5.2).
 - Papers (`pdf-rag`): `[models/TSmodels/Chernozhukov_2010_Noncrossing_correct.pdf | p. 3, 19, 21]` (Isotonization PAVA vs Rearrangement), `[models/TSmodels/Romano_2019_CQR.pdf | p. 4–5, 18 | Eq. (9)–(11), Lemma 2]`, `[models/TSmodels/Engle_Manganelli_2004_CAViaR_correct.pdf | p. 9, 33 | Eq. 5]`.
-- Experiment Harness: `.agent/skills/05-remote-experiments/references/metrics-contract.md` and `scripts/compare_runs.py`.
+- Experiment Harness: `scripts/compare_runs.py` (`summary.json` RFC-8259 envelope schema).
 
 ## Rejected Alternatives
 - **Defaulting `indexed=False` in `build_stage1_panel_loaders` (Option B):** Rejected because direct CLI invocations (`python -m src.training.train model=timexer_qr ...`) would still emit ~4.6 GB/batch dense `bag_embs` and crash `/dev/shm` unless an extra CLI override was passed.
@@ -41,5 +41,5 @@ Completed all remaining Stage 1 code and deferred Stage 2 (`SOCP` + `LoRA`) clea
 - `full-pytest`: `uv run pytest -q --tb=short` -> `202 passed, 42 warnings in 79.62s (0:01:19)`
 
 ## Consequences
-- All Stage 1 models (Table 5.1) and all 4-axis ablations (Table 5.2) are code-complete, unit/smoke-verified, and `/experiment-orchestrator`-ready via `scripts/run_stage1_matrix.py`, `scripts/run_stage1_econometric.py`, `scripts/run_stage1_oos_eval.py`, and `scripts/compare_runs.py`.
+- All Stage 1 models (Table 5.1) and all 4-axis ablations (Table 5.2) are code-complete, unit/smoke-verified, and ready for remote execution via `scripts/run_stage1_matrix.py`, `scripts/run_stage1_econometric.py`, `scripts/run_stage1_oos_eval.py`, and `scripts/compare_runs.py`.
 - Next phase is full Stage 1 GPU execution on Runpod, followed by Sprint 5 (`Stage 2 Conformal Portfolio SOCP & LoRA`).

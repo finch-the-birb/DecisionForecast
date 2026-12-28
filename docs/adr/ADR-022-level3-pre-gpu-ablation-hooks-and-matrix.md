@@ -35,7 +35,7 @@ Following `v1.1-stage1-framework` (`ADR-019`–`ADR-021`), three pre-GPU code ho
 
 ## Rejected Alternatives
 - **Permitting `norm_scope="all"` globally without `allow_unsafe_norm_scope=True`:** Rejected because accidental YAML overrides could silently destroy exogenous volatility level signals in production Stage 1/2 runs and violate Selective-RevIN safety invariants.
-- **Implementing `patchtst_msgca_std_revin` only inside `PatchTSTBackbone._encode_patch_channels`:** Rejected during Mode C audit because `PatchTST` defaults to `channel_readout="target_only"`, which slices channel `0` immediately and would have left `NeuralHorizonScaleHead` consuming unnormalized `x_endo[:, :, 1:]` and `x_exo` (turning the ablation into a dead-channel no-op).
+- **Implementing `patchtst_msgca_std_revin` only inside `PatchTSTBackbone._encode_patch_channels`:** Rejected during pre-GPU audit because `PatchTST` defaults to `channel_readout="target_only"`, which slices channel `0` immediately and would have left `NeuralHorizonScaleHead` consuming unnormalized `x_endo[:, :, 1:]` and `x_exo` (turning the ablation into a dead-channel no-op).
 
 ## Verification Results
 - `ruff`: `uv run ruff check src/ tests/ scripts/pod_sync_ssh.py` -> `0` errors (`uv run ruff check .` -> `0` errors)
@@ -45,4 +45,4 @@ Following `v1.1-stage1-framework` (`ADR-019`–`ADR-021`), three pre-GPU code ho
 - `LOC budget`: `src/ = 10,352 <= 10,500` LOC; total tracked code/configs `= 17,845 <= 18,000` LOC
 
 ## Consequences
-- Branch `exp/level3-validation` is ready for remote Runpod execution via `/experiment-orchestrator` (`144` GPU fold-jobs + `18` CPU baseline fold-jobs) with deterministic resume, fold `.pt` bundle export (`val2_predictions.pt`, `test_predictions.pt`), and multi-pod SSH alias isolation.
+- Branch `exp/level3-validation` is ready for remote GPU execution (`144` GPU fold-jobs + `18` CPU baseline fold-jobs) with deterministic resume, fold `.pt` bundle export (`val2_predictions.pt`, `test_predictions.pt`), and multi-pod SSH alias isolation.

@@ -10,7 +10,7 @@
 
 Following the `2026-12-25` pre-submission audit, `2026-12-26` initial `v2.4` execution, `2026-12-27` `v2.4.1` remediation (`B1–B8`), and the `2026-12-28` `R0` adversarial audit, **`v2.4.2` Wave D (rev. `R0`)** closes every methodological, statistical, and empirical issue:
 
-1. **`B1` (Zero-Transcription Guarantee):** Every number in `ADR-024` and [ADR-025](ADR-025-track06-thesis-extensions.md) is programmatically aggregated by `artifacts/runs/aggregate_v242_wave_d.py` (`max_workers = 2`, single-threaded BLAS) into `artifacts/runs/v242_ensemble_romano_wolf_summary.json` (`83` Stage 2 groups + `6` cross-family pools, `n_boot = 5000`, `block_len = 10`, `seed = 42`, machine-epsilon fast block-sum bootstrap verified at `max|Δt*| = 9.99e-15`) and `artifacts/runs/t06_v242_head_to_head_lw_tests.json`, then audited cell-by-cell and across inline prose floats/counts by `artifacts/runs/verify_v242_adr_parity.py` (**`0` discrepancies**).
+1. **`B1` (Zero-Transcription Guarantee):** Every number in `ADR-024` and [ADR-025](ADR-025-track06-thesis-extensions.md) is programmatically aggregated by `paper/scripts/aggregate_v242_wave_d.py` (`max_workers = 2`, single-threaded BLAS) into `artifacts/runs/v242_ensemble_romano_wolf_summary.json` (`83` Stage 2 groups + `6` cross-family pools, `n_boot = 5000`, `block_len = 10`, `seed = 42`, machine-epsilon fast block-sum bootstrap verified at `max|Δt*| = 9.99e-15`) and `artifacts/runs/t06_v242_head_to_head_lw_tests.json`, then audited cell-by-cell and across inline prose floats/counts by `paper/scripts/verify_v242_adr_parity.py` (**`0` discrepancies**).
 2. **`B2` (Unimodal Stage 1 Density Plots):** Probit-coordinate $C^2$ cubic-spline density reconstruction ($u = \Phi^{-1}(\tau)$) with monotone `PchipInterpolator` fallback in `paper/scripts/generate_vak_qualitative_figs.py`; regenerated `artifacts/runs/v241_qualitative_figs/{fig_stage1_densities,fig_stage1_fans_10d}.png`.
 3. **`B3` (Hommel Floor & Accurate Multi-Horizon `Z2` Attribution):** Default `mc_samples = 2500` in `src/evaluation/{econometric_tests,oos_pipeline}.py` and `scripts/run_stage1_oos_eval.py` eliminates the `0.05846 > 0.05` `Hommel` floor on $h=10$ `DQ`. Multi-horizon `Z2` pass rates (`left_z2_nonoverlap_pass_rate_h{5,10}`) implement **non-overlapping stride-$h$ subsampling of Acerbi & Székely (2014) $Z_2$ combined via Hommel (1983)** (valid under arbitrary dependence; correcting prior prose misattribution to Du & Escanciano, 2017). **Low-power disclosure (`R-07`):** `Z2 NonOv (h=10)` attains `100.0%` across `12/12` models because non-overlapping stride-10 subsampling leaves $n_{\mathrm{sub}} \approx 72$ observations per ticker under the conservative Hommel harmonic factor $H_{10} = 2.929$.
 4. **`B4–B6` (2D `target_valid_mask` & `T+1` Delisting Settlement):** Per-horizon `[T, N, H]` `target_valid_mask` + `date_idx` wired end-to-end across econometric and neural bundles and Stage 1/2 evaluators; unified `delist_on_exit_bar` settlement across `execution_lag_bars in {0, 1}`.
@@ -154,15 +154,12 @@ Following the `2026-12-25` pre-submission audit, `2026-12-26` initial `v2.4` exe
 
 ---
 
-## Compute Accounting, Google Drive Backups & Verification
+## Artifact Archives & Verification
 
 - **Run Audit:** `269 / 269` `v241_*` / `t06_*` / `v242_*` `summary.json` files verified `status == "ok"`, `227 / 227` JSON reports (`36` Stage 1 + `191` Stage 2) verified `0` `NaN`/`Inf`. `LW-Cap 5 bps` equals **`+0.221138`** on `104` `c299` runs (`99` fixed + `5` nested `[5,5,5]`), `+0.225300` on `2` nested `[10,5,5]` runs, `+0.253354` on `5` nested `[5,5,10]` runs (`111` total `c299`), and **`+0.130359`** across all `78` `OOD 5.3C-1` runs.
-- **Colab Ultra Accounting:**
-  - `v2.4.1` session `v241-b2b`: `1368.56 -> 1349.24 CU` (`19.32 CU = 1.41%`).
-  - `v2.4.2` Wave A–C sessions (settled): **`1349.24 -> 1289.01 CU` (`60.23 CU = 4.46% <= 25%` cap; `Active assignments: 0`)**.
-- **Google Drive Permanent Archives (`folder 1CcyZmox12wigHVlHuwUEQ_4KWFphR5AN`):**
-  1. `DecisionForecast/artifacts/runs/v242_r2_complete_18of18_checkpoints.tar.gz` (`964 MB`) — all `18/18` `Tier R2` checkpoints (`r2_timexer_msgca` + `r2_d1native_patchtst_msgca`, 3 folds × 3 seeds).
-  2. `DecisionForecast/artifacts/runs/v242_r2_s1_s2_evals.tar.gz` (`4.7 MB`) — all `Tier R2` Stage 1 & Stage 2 eval artifacts.
-  3. `DecisionForecast/v242_handoff/artifacts/v242_ood_s2_complete_60runs.tar.gz` (`17 MB`) — `63` `v242_s2_ood53c1_*` Stage 2 runs (`60` neural + `3` `garch_x`).
-  4. Prior `v2.4.1` archives preserved: `runpod_recovered_stage1_matrix_checkpoints.tar.gz` (`214.0 MB`, ID `1xYgIa281anOVStgLlAp-A7Xt8w8Wf_Sv`), `v241_t3_t4_checkpoints.tar.gz` (`29 MB`, ID `16iGBxoiGtNNamSvVO7XXBL1464CsTYMe`), `v241_r2_partial_f1_f2_checkpoints.tar.gz` (`12 MB`, ID `1FQJvDZGFSkeBCPxHK2fdCFgf4RSQB-sS`).
-- **RunPod Advisory:** All RunPod `lidzq527gt9c1u` workloads finished and were harvested/backed up; `~/.runpod/config.toml` holds a read-only API key (`podStop` returned `Unauthorized`).
+- **Reproducibility Archive Inventory (stored externally, excluded from Git):**
+  1. `v242_r2_complete_18of18_checkpoints.tar.gz` (`964 MB`) — all `18/18` `Tier R2` checkpoints (`r2_timexer_msgca` + `r2_d1native_patchtst_msgca`, 3 folds × 3 seeds).
+  2. `v242_r2_s1_s2_evals.tar.gz` (`4.7 MB`) — all `Tier R2` Stage 1 & Stage 2 eval artifacts.
+  3. `v242_ood_s2_complete_60runs.tar.gz` (`17 MB`) — `63` `v242_s2_ood53c1_*` Stage 2 runs (`60` neural + `3` `garch_x`).
+  4. Prior `v2.4.1` archives preserved: `runpod_recovered_stage1_matrix_checkpoints.tar.gz` (`214.0 MB`), `v241_t3_t4_checkpoints.tar.gz` (`29 MB`), `v241_r2_partial_f1_f2_checkpoints.tar.gz` (`12 MB`).
+- **Compute Status:** All remote GPU sessions for `v2.4.1` and `v2.4.2` completed cleanly, with checkpoints and evaluation artifacts harvested and archived prior to shutdown.

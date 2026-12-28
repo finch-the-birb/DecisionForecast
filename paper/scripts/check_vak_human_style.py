@@ -1,12 +1,12 @@
 """Automated Humanizer, Russian Style, MathJax, & Evidence Gate for VAK K1 Article.
 
 Audits paper/vak_k1_ru/Статья_ВАК_К1.md against:
-1. Word count target (3,800-4,800 Russian words excl. bibliography; RU Abstract 120-180 words).
+1. Word count target (3,800-4,800 Russian prose-only words excl. tables, display math & bibliography; RU Abstract 120-180 words; rendered RU body <= 42,000 chars with spaces).
 2. Zero Markdown backticks in prose.
-3. Zero banned English-to-Russian calques (ru-finance-ml-style.md Section 2) & AI puffery.
-4. Human sentence rhythm: mean 15-24 words, std >= 5.5, < 5% sentences > 32 words, <= 1 negative parallelism.
-5. Zero GFM/MathJax violations, max table cols <= 7, all 4 figures present on disk.
-6. 1-to-1 citation-to-bibliography parity & core headline number verification vs evidence_pack.json.
+3. Zero banned English-to-Russian calques, internal sprint tags, & AI puffery (ru-finance-ml-style.md Sections 2-4).
+4. Human sentence rhythm: mean 15-24 words, std >= 5.5, < 5% sentences > 32 words, <= 1 negative parallelism, <= 5 numbers in RU Abstract, <= 7 numeric tokens per body paragraph.
+5. Zero GFM/MathJax violations, max table cols <= 7, all 7 figures present on disk.
+6. Bibliography <= 45 entries, 1-to-1 citation-to-bibliography parity, & core headline number verification vs evidence_pack.json.
 """
 
 from __future__ import annotations
@@ -90,19 +90,59 @@ def main() -> int:
     assert m_en_abs, "Missing EN Abstract"
     en_abs_words = len(m_en_abs.group(1).split())
 
-    # Russian body word count (excluding EN Abstract & Bibliography)
+    # Russian prose-only word count (excluding EN Abstract, Bibliography, Markdown table rows, and $$ display math blocks)
     body_ru_only = re.sub(r"## Abstract.*?(?=---)", "", body_all, flags=re.DOTALL)
-    ru_words = len(body_ru_only.split())
 
-    print(f"Word counts: RU body (excl. EN abs & bib) = {ru_words} (target 5500-7500), RU Abstract = {ru_abs_words} (target 120-180), EN Abstract = {en_abs_words}")
-    # Per-section word count breakdown (excluding bibliography)
-    sec_splits = re.split(r"(?m)^(##\s+.*)$", body_ru_only)
+    def _strip_tables_and_math(s: str) -> str:
+        out_l: list[str] = []
+        in_dd_local = False
+        for ln_local in s.splitlines():
+            st = ln_local.strip()
+            if st == "$$":
+                in_dd_local = not in_dd_local
+                continue
+            if in_dd_local:
+                continue
+            if st.startswith("|") and st.endswith("|"):
+                continue
+            out_l.append(ln_local)
+        return "\n".join(out_l)
+
+    body_ru_prose = _strip_tables_and_math(body_ru_only)
+    ru_words = len(body_ru_prose.split())
+
+    # Rendered Russian body character count (with spaces; strip Markdown table separators/pipes/bold/italic/image paths)
+    rendered_lines: list[str] = []
+    for ln_r in body_ru_only.splitlines():
+        st_r = ln_r.strip()
+        if re.match(r"^\|[\s:\-|]+\|$", st_r):
+            continue
+        if st_r.startswith("![") and "](" in st_r:
+            continue
+        if st_r in ("---", "$$"):
+            continue
+        cl = st_r.replace("|", " ").replace("**", "").replace("*", "")
+        cl = re.sub(r"^#{1,6}\s+", "", cl)
+        cl = re.sub(r"\s+", " ", cl).strip()
+        if cl:
+            rendered_lines.append(cl)
+    ru_rendered_chars = len("\n".join(rendered_lines))
+
+    print(
+        f"Word counts: RU prose-only (excl. tables, $$, EN abs & bib) = {ru_words} (target 3800-4800), "
+        f"RU rendered body chars = {ru_rendered_chars} (limit <= 42000), "
+        f"RU Abstract = {ru_abs_words} (target 120-180), EN Abstract = {en_abs_words}"
+    )
+    # Per-section prose-only word count breakdown (excluding tables, display math & bibliography)
+    sec_splits = re.split(r"(?m)^(##\s+.*)$", body_ru_prose)
     for k_i in range(1, len(sec_splits), 2):
         hdr = sec_splits[k_i].strip()
         sec_w = len(sec_splits[k_i + 1].split())
-        print(f"  Section {hdr}: {sec_w} words")
-    if not (5500 <= ru_words <= 7500):
-        failures.append(f"RU word count {ru_words} outside [5500, 7500]")
+        print(f"  Section {hdr}: {sec_w} prose words")
+    if not (3800 <= ru_words <= 4800):
+        failures.append(f"RU prose-only word count {ru_words} outside [3800, 4800]")
+    if ru_rendered_chars > 42000:
+        failures.append(f"RU rendered body chars {ru_rendered_chars} > 42000")
     if not (120 <= ru_abs_words <= 180):
         failures.append(f"RU Abstract word count {ru_abs_words} outside [120, 180]")
 
@@ -112,17 +152,37 @@ def main() -> int:
     if bt_hits:
         failures.append(f"Backticks found: {bt_hits[:5]}")
 
-    # 2. Zero banned calques (ru-finance-ml-style.md Sec 2)
+    # 2. Zero banned calques, internal sprint tags & figure anti-calque violations (ru-finance-ml-style.md Sec 2-4)
     calques = [
+        # Sec 2: AI calques
         r"зёрн", r"зерн", r"дистрибутивн", r"лестниц\w*\s+калибр", r"лестниц\w*\s+портфел",
         r"воронк\w*\s+траект", r"воронк\w*\s+квантил", r"голов\w*\s+масштаб", r"квантильн\w*\s+голов",
         r"\bкэп\b", r"кэппиров", r"мешк", r"мешок", r"отсоединённ", r"отсоединенн",
         r"модельно-агностичн", r"модель-агностичн", r"условн\w*\s+по\s+выживан",
-        r"рычаг\w*\s+экспозиц", r"бэкбон", r"шринкаж", r"волк-форвард", r"пурдж",
+        r"рычаг\w*\s+экспозиц", r"регулятор\w*\s+плеча", r"бэкбон", r"шринкаж", r"волк-форвард", r"пурдж",
         r"энд-ту-энд", r"трейд-офф", r"\bсид(?:а|ов|ам|ах|е|у)?\b",
         r"односидов", r"многосидов", r"пятисидов", r"трёхсидов",
         r"бэктест", r"пайплайн", r"тайм-сери", r"инференс", r"абляц",
-        r"эмбеддинг", r"бенчмарк", r"оверфиттинг", r"2605\.08506",
+        r"эмбеддинг", r"бенчмарк", r"оверфиттинг", r"бейзлайн", r"даунстрим",
+        r"нисходящ\w*\s+задач", r"скор(?:а|ы|ов)?\s+несоответств",
+        r"строго\s+правильн\w*\s+скор", r"медвеж\w*\s+стресс", r"бычь\w*\s+ралли",
+        r"вневыборочн\w*\s+стресс", r"чист\w*\s+акци", r"запаздывающ\w*\s+ACI",
+        r"запаздывающ\w*\s+эллипсоид", r"неуниверсальн\w*\s+уточнен",
+        r"сыры\w*\s+квантил", r"сыры\w*\s+кв\.", r"шкал\w*\s+риск", r"шкал\w*\s+\$\\sigma\$",
+        r"T4:\s*Заражен", r"вложенн\w*\s+выбор\s+Val-2", r"GARCH-X\s+Nested",
+        r"нативн\w*\s+переобучен", r"D[−-]1\s+натив", r"беспереобучен",
+        r"вычет\s+r_f", r"терпение\s+5", r"внутрипрогонн", r"чекпойнт",
+        r"вдвое\s+режет", r"на\s+Шарп", r"границы\s*\(худш", r"сортировк\w*\s+Черножуков",
+        r"2605\.08506",
+        # Sec 3: tracker slang & internal sprint IDs
+        r"79\s+прогонов", r"104\s+прогона", r"запуск\s+42", r"контрольн\w*\s+сид\s+42",
+        r"\bфичи\b", r"\bфичей\b", r"\bлосс\w*\b",
+        r"Track\s+06", r"5\.3C-1", r"Tier\s+R1", r"Tier\s+R2",
+        r"контур\s+R1", r"контур\s+R2", r"T2\s+прежн",
+        r"rev\.\s*R0", r"Rule\s*#1", r"post-R-03",
+        r"ProsusAI/finbert", r"Z2\s+NonOv",
+        r"Raw\s*/\s*Cal\s+CRPS", r"P3\s+SR5", r"LW-Cap\s+SR",
+        r"\bхребет\b", r"TO,\s*%", r"MDD,\s*%", r"Bkt\s+A/B/C",
     ]
     calque_hits = []
     for pat in calques:
@@ -172,6 +232,57 @@ def main() -> int:
         failures.append(f"Sentence length std {std_len:.2f} < 5.5")
     if pct_over32 >= 5.0:
         failures.append(f"Sentences >32 words: {pct_over32:.1f}% >= 5%")
+
+    # 4b. Numeric density gate: RU Abstract <= 5 numbers, body paragraphs <= 7 numeric tokens
+    def _count_numeric_tokens(seg: str) -> int:
+        # Remove inline math delimiters while keeping numeric literals inside (except citation years like (2024) or standalone 4-digit years)
+        cleaned = re.sub(r"\((?:[^)]*?\b(?:19|20)\d{2}[a-z]?\b[^)]*?)\)", " ", seg)
+        cleaned = re.sub(r"\b(?:19|20)\d{2}[a-z]?\b", " ", cleaned)
+        # Strip LaTeX commands so e.g. \tau_0 or h_1 subscripts aren't double-counted as extra words around numbers
+        return len(re.findall(r"(?<![A-Za-zА-Яа-яЁё_])[-+]?\d+(?:[.,]\d+)?%?(?![A-Za-zА-Яа-яЁё])", cleaned))
+
+    ru_abs_nums = _count_numeric_tokens(m_ru_abs.group(1))
+    print(f"RU Abstract numeric tokens: {ru_abs_nums} (limit <= 5)")
+    if ru_abs_nums > 5:
+        failures.append(f"RU Abstract has {ru_abs_nums} numeric tokens > 5")
+
+    body_num_violations: list[tuple[int, int, str]] = []
+    in_dd_p = False
+    in_en_p = False
+    in_bib_p = False
+    for idx_p, ln_p in enumerate(lines, 1):
+        sp = ln_p.strip()
+        if sp == "## Abstract":
+            in_en_p = True
+            continue
+        if in_en_p and sp.startswith(("---", "## 1.")):
+            in_en_p = False
+        if sp == "## Список литературы":
+            in_bib_p = True
+            continue
+        if in_en_p or in_bib_p:
+            continue
+        if sp == "$$":
+            in_dd_p = not in_dd_p
+            continue
+        if in_dd_p:
+            continue
+        # Skip empty, headings, table rows, figures, captions, rules, and pure math lines
+        if (
+            not sp
+            or sp.startswith(("#", "|", "![", "---", "**Таблица", "*Рисунок", "Таблица ", "Рисунок ", "**Ключевые", "**Keywords"))
+        ):
+            continue
+        if re.fullmatch(r"\$[^$]+\$[.,;:]?", sp):
+            continue
+        n_toks = _count_numeric_tokens(sp)
+        if n_toks > 7:
+            body_num_violations.append((idx_p, n_toks, sp[:90]))
+    print(f"Body paragraphs with >7 numeric tokens: {len(body_num_violations)}")
+    if body_num_violations:
+        for ln_i, cnt_i, prev_i in body_num_violations[:8]:
+            print(f"  [L{ln_i}: {cnt_i} nums] {prev_i}...")
+        failures.append(f"{len(body_num_violations)} body paragraphs exceed 7 numeric tokens")
 
     # 5. GFM / MathJax hygiene
     for name, pat in [
@@ -244,7 +355,9 @@ def main() -> int:
         auth, yr = m.group(1), m.group(2)
         if not re.search(re.escape(auth) + r"[^\n]{0,45}?" + re.escape(yr) + r"\b", body_all):
             uncited.append(f"{auth} ({yr})")
-    print(f"Bibliography entries: {len(bib_entries)} (target 28-35), uncited: {uncited}")
+    print(f"Bibliography entries: {len(bib_entries)} (limit <= 45), uncited: {uncited}")
+    if len(bib_entries) > 45:
+        failures.append(f"Bibliography has {len(bib_entries)} entries > 45")
     if uncited:
         failures.append(f"Uncited bibliography entries: {uncited}")
 

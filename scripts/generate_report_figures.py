@@ -108,7 +108,7 @@ MODEL_FAMILY: dict[str, str] = {
 }
 
 FIVE_SEEDS = (42, 123, 456, 789, 2024)
-DEFAULT_FALLBACK_RUNS_DIR = Path("/home/finch/dev/DecisionForecast/artifacts/runs")
+DEFAULT_FALLBACK_RUNS_DIR = Path(__file__).resolve().parents[1] / "artifacts" / "runs"
 
 
 def clean_model_name(key: str) -> str:
