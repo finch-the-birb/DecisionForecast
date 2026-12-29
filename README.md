@@ -38,7 +38,7 @@ flowchart LR
   - *Fisher-consistent `Val-1` LoRA (`λ_real = 0.25`):* Architecture-sensitive and non-universal — shifts `PatchTST + MSGCA` from `+0.1046` to `+0.1761` (`p_2s = 0.1300`), lowers `TimeMixer + MSGCA` from `+0.2017` to `+0.1031` (`p_2s = 0.0870`), and is null on `PatchTST` without news (`p_2s = 0.6341`) and `GARCH-X` (`p_2s = 0.5001`).
   - *`Downside-ES` risk scale (1-seed `s42`):* Neutral on `N = 299` (`+0.1472 -> +0.1498`, `TO +1.8%`) and worse on `K = 65` (`-0.1880 -> -0.2136`), indicating higher finite-sample estimation variance in extreme left-tail quantiles (`τ ≤ 0.05`) relative to the central 90% spread.
   - *Adaptive jump-gated EWMA (`δ_0 = 0.25`):* Adding jump-triggered memory resets underperforms constant `Static EWMA(0.90)` across all tested neural families on `K = 65` and on `SR10`/`TO` across `6/6` families on `N = 299`.
-- **News Timestamp Boundary & Multi-Horizon Test Power:** FNSPID stores date-only news timestamps at `00:00:00 UTC` (see [ADR-014](docs/adr/ADR-014-pure-equity-universe-hawkes-carryover-and-multiscale-moe.md)). Both a 5-seed zero-retrain `D-1` inference shift (`0.02479`) and a 3-seed native `D-1` retrain (`0.02480`) confirm minimal CRPS sensitivity. Across Stage 1 models, `Z2 NonOv (h=10)` attains `100.0%` for `12/12` models because non-overlapping stride-10 Acerbi & Székely (2014) + Hommel (1983) subsampling leaves low finite-sample power (`n_sub ≈ 72`, harmonic factor `H_10 = 2.929`).
+- **News Timestamp Boundary & Multi-Horizon Test Power:** FNSPID stores date-only news timestamps at `00:00:00 UTC`. Both a 5-seed zero-retrain `D-1` inference shift (`0.02479`) and a 3-seed native `D-1` retrain (`0.02480`) confirm minimal CRPS sensitivity. Across Stage 1 models, `Z2 NonOv (h=10)` attains `100.0%` for `12/12` models because non-overlapping stride-10 Acerbi & Székely (2014) + Hommel (1983) subsampling leaves low finite-sample power (`n_sub ≈ 72`, harmonic factor `H_10 = 2.929`).
 
 ---
 
@@ -102,7 +102,7 @@ Symmetric execution protocol: `T+1` close fill, daily 3M T-bill `rf_daily`, `reb
 | `PatchTST + MSGCA` (`Nested Val-2`) | 5 | `+0.2405` | `+0.2353` | `+0.1879` | `0.1359` | `17.57%` | `+0.1861` | `12.07%` | `0.7175` | `0.569` | `0.573` |
 | `GARCH-X` (`Nested Val-2`) | 1 | `+0.2534` | `+0.3349` | `+0.3015` | `0.1035` | `16.19%` | `+0.3068` | `10.54%` | `0.5795` | `0.634` | `0.639` |
 
-*In the separate 27-strategy comparison including news-surprise fusion ([ADR-025](docs/adr/ADR-025-track06-thesis-extensions.md)), matched 3-seed `PatchTST + MSGCA-Surprise` achieves `Port-3 SR5 = +0.1723` (unsmoothed) and `+0.2350` (`EWMA 0.90`), ahead of matched 3-seed `PatchTST + MSGCA` (`+0.1045` and `+0.2092`).*
+*In the separate 27-strategy comparison including news-surprise fusion, matched 3-seed `PatchTST + MSGCA-Surprise` achieves `Port-3 SR5 = +0.1723` (unsmoothed) and `+0.2350` (`EWMA 0.90`), ahead of matched 3-seed `PatchTST + MSGCA` (`+0.1045` and `+0.2092`).*
 
 ### Table 3: Zero-Shot Distress & Delisting Stress Test (`K = 65`)
 
@@ -119,7 +119,7 @@ Three-seed zero-shot transfer from `N = 299` checkpoints onto `K = 65` unseen ti
 | `PatchTST + MSGCA` (`EWMA 0.90`) | 3 | `+0.0092` | `0.0729` | `26.40%` | `+0.1291` | `17.57%` | `0.6723` |
 | `GARCH-X` (frozen, `EWMA 0.90`) | 1 | `+0.0617` | `0.0550` | `26.06%` | `+0.1023` | `18.41%` | `0.7029` |
 
-*Without `Static EWMA(0.90)`, `Port-3 SR5` on `K = 65` spans `-0.1705` (`TimeMixer + MSGCA`) to `-0.0663` (`GARCH-X`); applying `EWMA(0.90)` cuts turnover by `-42.8%` to `-53.7%` and raises every model monotonically. Full four-mode sensitivity tables are in [ADR-025](docs/adr/ADR-025-track06-thesis-extensions.md).*
+*Without `Static EWMA(0.90)`, `Port-3 SR5` on `K = 65` spans `-0.1705` (`TimeMixer + MSGCA`) to `-0.0663` (`GARCH-X`); applying `EWMA(0.90)` cuts turnover by `-42.8%` to `-53.7%` and raises every model monotonically. Full four-mode sensitivity tables are reported in [paper/diplom_v3_ru/Диплом_v3.md](paper/diplom_v3_ru/Диплом_v3.md).*
 
 ---
 
@@ -192,8 +192,6 @@ uv run scripts/compare_runs.py --stage2-report "artifacts/runs/stage2_*/stage2_r
 ```text
 DecisionForecast/
 ├── configs/               # Hydra configs (config.yaml, backbone/, fusion/, aggregator/, data/, model/, stage2/, train/)
-├── docs/
-│   └── adr/               # Architectural Decision Records (ADR-002..ADR-025)
 ├── paper/
 │   ├── diplom_v3_ru/      # MSc thesis manuscript (Диплом_v3.md), chapters, evidence pack, figures
 │   ├── vak_k1_ru/         # Journal manuscript (Статья_ВАК_К1.md) and figures
@@ -217,13 +215,8 @@ DecisionForecast/
 
 ---
 
-## Technical ADRs, Manuscripts & Citation
+## Manuscripts & Citation
 
-- **Core ADRs:**
-  - [ADR-014 — Pure US-Equity Universe & Midnight-UTC Hawkes Carryover](docs/adr/ADR-014-pure-equity-universe-hawkes-carryover-and-multiscale-moe.md)
-  - [ADR-023 — Stage 2 Conformal Ellipsoidal SOCP & Detached-Radius LoRA](docs/adr/ADR-023-stage2-conformal-ellipsoidal-socp-and-detached-lora.md)
-  - [ADR-024 — Unified Remediation, Symmetric Stage 2 Matrix & OOD Stress Tests](docs/adr/ADR-024-v24-unified-remediation-and-ood-stress.md)
-  - [ADR-025 — Thesis Extensions & `Static EWMA(0.90)` Head-to-Head Evaluation](docs/adr/ADR-025-track06-thesis-extensions.md)
 - **Manuscripts (Russian):**
   - Journal article: [paper/vak_k1_ru/Статья_ВАК_К1.md](paper/vak_k1_ru/Статья_ВАК_К1.md)
   - Thesis manuscript: [paper/diplom_v3_ru/Диплом_v3.md](paper/diplom_v3_ru/Диплом_v3.md)

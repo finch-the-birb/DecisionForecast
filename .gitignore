@@ -18,6 +18,7 @@ paper/*
 !paper/scripts/
 paper/scripts/*
 !paper/scripts/*.py
+paper/scripts/verify_v242_adr_parity.py
 !paper/vak_k1_ru/
 !paper/vak_k1_ru/**
 !paper/diplom_v3_ru/
@@ -38,13 +39,12 @@ paper/scripts/*
 /scripts/purge_agent_handoff_history.sh
 /scripts/purge_agent_handoff_history.ps1
 
-# Internal agent sprint state & task reports (kept locally, not published to GitHub)
+# Internal agent sprint state, ADRs & task reports (kept locally, not published to GitHub)
+docs/adr/
 docs/reports/
 docs/report/
 docs/ARCHITECTURE.md
 docs/METRICS_AND_MCS_GUIDE.md
-docs/adr/ADR-000-pipeline-setup.md
-docs/adr/ADR-001-paper-pipeline-setup.md
 docs/STATE.md
 docs/NEXT_STEP.md
 docs/PAPER_STATE.md
