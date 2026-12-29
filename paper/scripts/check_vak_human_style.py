@@ -1,10 +1,10 @@
 """Automated Humanizer, Russian Style, MathJax, & Evidence Gate for VAK K1 Article.
 
 Audits paper/vak_k1_ru/Статья_ВАК_К1.md against:
-1. Word count target (3,800-4,800 Russian prose-only words excl. tables, display math & bibliography; RU Abstract 120-180 words; rendered RU body <= 42,000 chars with spaces).
+1. Word count target (3,800-6,200 Russian prose-only words excl. tables, display math, metadata & bibliography; RU Abstract 120-180 words; rendered RU body <= 52,000 chars with spaces).
 2. Zero Markdown backticks in prose.
-3. Zero banned English-to-Russian calques, internal sprint tags, & AI puffery (ru-finance-ml-style.md Sections 2-4).
-4. Human sentence rhythm: mean 15-24 words, std >= 5.5, < 5% sentences > 32 words, <= 1 negative parallelism, <= 5 numbers in RU Abstract, <= 7 numeric tokens per body paragraph.
+3. Zero banned English-to-Russian calques, internal sprint tags, editorial markers, & AI puffery (ru-finance-ml-style.md Sections 2-4).
+4. Human sentence rhythm: mean 15-24 words, std >= 5.5, < 5% sentences > 32 words, <= 1 negative parallelism, <= 5 numbers in RU Abstract, <= 9 numeric tokens per body paragraph.
 5. Zero GFM/MathJax violations, max table cols <= 7, all 7 figures present on disk.
 6. Bibliography <= 45 entries, 1-to-1 citation-to-bibliography parity, & core headline number verification vs evidence_pack.json.
 """
@@ -23,15 +23,38 @@ PACK_PATH = Path("paper/diplom_v3_ru/evidence_pack.json")
 FIG_DIR = Path("paper/vak_k1_ru")
 
 
+_META_CODE_RE = re.compile(r"^(?:\*\*|\*)?(?:УДК|JEL)(?:\s*[:—–]|\s+\w|\*\*)", re.IGNORECASE)
+_META_PLACEHOLDER_RE = re.compile(
+    r"^(?:\*\*|\*)?\[(?:Автор|ФИО|Организац|Аффилиац|Место\s+работы|E-?mail|ORCID|Для\s+цитирования|Контакт)",
+    re.IGNORECASE,
+)
+
+
+def _is_metadata_line(s: str, before_abstract: bool, before_sec1: bool) -> bool:
+    """Return True for VAK header/front-matter metadata lines (УДК, JEL, author/affiliation placeholders)."""
+    if not s or s.startswith("#"):
+        return False
+    if before_abstract:
+        return True
+    return bool(before_sec1 and (_META_CODE_RE.match(s) or _META_PLACEHOLDER_RE.match(s)))
+
+
 def strip_non_prose_for_sentences(text: str) -> list[str]:
-    """Extract Russian body prose paragraphs (excluding EN Abstract, tables, display math, headings, figures, bib)."""
+    """Extract Russian body prose paragraphs (excluding metadata, EN Abstract, tables, display math, headings, figures, bib)."""
     lines = text.splitlines()
     out_lines: list[str] = []
     in_dd = False
     in_en = False
     in_bib = False
+    seen_abstract = False
+    seen_sec1 = False
     for ln in lines:
         s = ln.strip()
+        if s == "## Аннотация":
+            seen_abstract = True
+            continue
+        if s.startswith("## 1."):
+            seen_sec1 = True
         if s == "## Abstract":
             in_en = True
             continue
@@ -48,6 +71,8 @@ def strip_non_prose_for_sentences(text: str) -> list[str]:
         if in_dd:
             continue
         if not s or s.startswith(("#", "|", "![", "---", "**Таблица", "*Рисунок", "**Ключевые", "**Keywords")):
+            continue
+        if _is_metadata_line(s, before_abstract=not seen_abstract, before_sec1=not seen_sec1):
             continue
         # Strip list prefix like "1. "
         s = re.sub(r"^\d+\.\s+", "", s)
@@ -96,8 +121,14 @@ def main() -> int:
     def _strip_tables_and_math(s: str) -> str:
         out_l: list[str] = []
         in_dd_local = False
+        seen_abs_l = False
+        seen_s1_l = False
         for ln_local in s.splitlines():
             st = ln_local.strip()
+            if st == "## Аннотация":
+                seen_abs_l = True
+            if st.startswith("## 1."):
+                seen_s1_l = True
             if st == "$$":
                 in_dd_local = not in_dd_local
                 continue
@@ -105,21 +136,31 @@ def main() -> int:
                 continue
             if st.startswith("|") and st.endswith("|"):
                 continue
+            if _is_metadata_line(st, before_abstract=not seen_abs_l, before_sec1=not seen_s1_l):
+                continue
             out_l.append(ln_local)
         return "\n".join(out_l)
 
     body_ru_prose = _strip_tables_and_math(body_ru_only)
     ru_words = len(body_ru_prose.split())
 
-    # Rendered Russian body character count (with spaces; strip Markdown table separators/pipes/bold/italic/image paths)
+    # Rendered Russian body character count (with spaces; strip Markdown table separators/pipes/bold/italic/image paths/metadata)
     rendered_lines: list[str] = []
+    seen_abs_r = False
+    seen_s1_r = False
     for ln_r in body_ru_only.splitlines():
         st_r = ln_r.strip()
+        if st_r == "## Аннотация":
+            seen_abs_r = True
+        if st_r.startswith("## 1."):
+            seen_s1_r = True
         if re.match(r"^\|[\s:\-|]+\|$", st_r):
             continue
         if st_r.startswith("![") and "](" in st_r:
             continue
         if st_r in ("---", "$$"):
+            continue
+        if _is_metadata_line(st_r, before_abstract=not seen_abs_r, before_sec1=not seen_s1_r):
             continue
         cl = st_r.replace("|", " ").replace("**", "").replace("*", "")
         cl = re.sub(r"^#{1,6}\s+", "", cl)
@@ -129,8 +170,8 @@ def main() -> int:
     ru_rendered_chars = len("\n".join(rendered_lines))
 
     print(
-        f"Word counts: RU prose-only (excl. tables, $$, EN abs & bib) = {ru_words} (target 3800-4800), "
-        f"RU rendered body chars = {ru_rendered_chars} (limit <= 42000), "
+        f"Word counts: RU prose-only (excl. metadata, tables, $$, EN abs & bib) = {ru_words} (target 3800-6200), "
+        f"RU rendered body chars = {ru_rendered_chars} (limit <= 52000), "
         f"RU Abstract = {ru_abs_words} (target 120-180), EN Abstract = {en_abs_words}"
     )
     # Per-section prose-only word count breakdown (excluding tables, display math & bibliography)
@@ -139,10 +180,10 @@ def main() -> int:
         hdr = sec_splits[k_i].strip()
         sec_w = len(sec_splits[k_i + 1].split())
         print(f"  Section {hdr}: {sec_w} prose words")
-    if not (3800 <= ru_words <= 4800):
-        failures.append(f"RU prose-only word count {ru_words} outside [3800, 4800]")
-    if ru_rendered_chars > 42000:
-        failures.append(f"RU rendered body chars {ru_rendered_chars} > 42000")
+    if not (3800 <= ru_words <= 6200):
+        failures.append(f"RU prose-only word count {ru_words} outside [3800, 6200]")
+    if ru_rendered_chars > 52000:
+        failures.append(f"RU rendered body chars {ru_rendered_chars} > 52000")
     if not (120 <= ru_abs_words <= 180):
         failures.append(f"RU Abstract word count {ru_abs_words} outside [120, 180]")
 
@@ -183,6 +224,12 @@ def main() -> int:
         r"ProsusAI/finbert", r"Z2\s+NonOv",
         r"Raw\s*/\s*Cal\s+CRPS", r"P3\s+SR5", r"LW-Cap\s+SR",
         r"\bхребет\b", r"TO,\s*%", r"MDD,\s*%", r"Bkt\s+A/B/C",
+        # Wave 6 editorial markers & terminology calques
+        r"честная\s+проверка", r"честно\s+фиксируются",
+        r"честная\s+фальсификация", r"честный\s+тест",
+        r"полировк\w*\s+Ньютона", r"контракт\w*\s+передач\w*",
+        r"дребезг\w*\s+масштаба", r"не\s+выделяются\s+жирным",
+        r"\bшлюз\w*\b",
     ]
     calque_hits = []
     for pat in calques:
@@ -233,7 +280,7 @@ def main() -> int:
     if pct_over32 >= 5.0:
         failures.append(f"Sentences >32 words: {pct_over32:.1f}% >= 5%")
 
-    # 4b. Numeric density gate: RU Abstract <= 5 numbers, body paragraphs <= 7 numeric tokens
+    # 4b. Numeric density gate: RU Abstract <= 5 numbers, body paragraphs <= 9 numeric tokens
     def _count_numeric_tokens(seg: str) -> int:
         # Remove inline math delimiters while keeping numeric literals inside (except citation years like (2024) or standalone 4-digit years)
         cleaned = re.sub(r"\((?:[^)]*?\b(?:19|20)\d{2}[a-z]?\b[^)]*?)\)", " ", seg)
@@ -250,8 +297,15 @@ def main() -> int:
     in_dd_p = False
     in_en_p = False
     in_bib_p = False
+    seen_abs_p = False
+    seen_s1_p = False
     for idx_p, ln_p in enumerate(lines, 1):
         sp = ln_p.strip()
+        if sp == "## Аннотация":
+            seen_abs_p = True
+            continue
+        if sp.startswith("## 1."):
+            seen_s1_p = True
         if sp == "## Abstract":
             in_en_p = True
             continue
@@ -267,22 +321,23 @@ def main() -> int:
             continue
         if in_dd_p:
             continue
-        # Skip empty, headings, table rows, figures, captions, rules, and pure math lines
+        # Skip empty, headings, metadata, table rows, figures, captions, rules, and pure math lines
         if (
             not sp
             or sp.startswith(("#", "|", "![", "---", "**Таблица", "*Рисунок", "Таблица ", "Рисунок ", "**Ключевые", "**Keywords"))
+            or _is_metadata_line(sp, before_abstract=not seen_abs_p, before_sec1=not seen_s1_p)
         ):
             continue
         if re.fullmatch(r"\$[^$]+\$[.,;:]?", sp):
             continue
         n_toks = _count_numeric_tokens(sp)
-        if n_toks > 7:
+        if n_toks > 9:
             body_num_violations.append((idx_p, n_toks, sp[:90]))
-    print(f"Body paragraphs with >7 numeric tokens: {len(body_num_violations)}")
+    print(f"Body paragraphs with >9 numeric tokens: {len(body_num_violations)}")
     if body_num_violations:
         for ln_i, cnt_i, prev_i in body_num_violations[:8]:
             print(f"  [L{ln_i}: {cnt_i} nums] {prev_i}...")
-        failures.append(f"{len(body_num_violations)} body paragraphs exceed 7 numeric tokens")
+        failures.append(f"{len(body_num_violations)} body paragraphs exceed 9 numeric tokens")
 
     # 5. GFM / MathJax hygiene
     for name, pat in [

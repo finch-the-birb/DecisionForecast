@@ -93,15 +93,26 @@ def main() -> None:
 
     body_for_bib = f"{c1}\n\n{c2}\n\n{c3}\n\n{c4}\n\n{c5_main}\n\n{c5_app}"
 
-    # Merge base verified bib + extra verified Stage 2/Level 3 bib, deduplicating by (first_author, year)
-    pool: dict[tuple[str, str], str] = {}
+    # Merge base verified bib + extra verified Stage 2/Level 3 bib, preserving distinct works sharing (first_author, year)
+    pool: dict[tuple[str, str, tuple[str, ...]], str] = {}
+    base_key_counts: dict[tuple[str, str], int] = {}
     for entry in load_base_bib() + EXTRA_VERIFIED_BIB:
         m = re.match(r"^([A-Za-zÀ-ÿ\-\x27]+).*?\((\d{4}[a-z]?)\)", entry)
         assert m, f"Cannot parse bib entry: {entry}"
-        key = (m.group(1), m.group(2))
-        # Keep both Amos & Kolter (2017) and Amos, Xu & Kolter (2017) separately!
-        if key == ("Amos", "2017"):
-            key = ("Amos_Xu" if "Xu" in entry[:30] else "Amos_Kolter", "2017")
+        first_author, yr = m.group(1), m.group(2)
+        authors_part = entry[: entry.index(f"({yr})")].strip()
+        surnames = tuple(
+            re.findall(
+                r"(?:^|,\s*|&\s*)([A-Za-zÀ-ÿ\-\x27]+(?:\s+de\s+[A-Za-zÀ-ÿ\-\x27]+)?),\s*(?:[A-ZÀ-ÿ]\.(?:-[A-ZÀ-ÿ]\.)?\s*)+",
+                authors_part,
+            )
+        )
+        if not surnames:
+            surnames = (first_author,)
+        key = (first_author, yr, surnames)
+        if key not in pool:
+            base_key = (first_author, yr)
+            base_key_counts[base_key] = base_key_counts.get(base_key, 0) + 1
         pool[key] = entry
 
     # Cyrillic transliteration aliases for authors cited in Russian prose
@@ -145,17 +156,18 @@ def main() -> None:
     }
 
     kept: list[str] = []
-    for key, entry in sorted(pool.items(), key=lambda kv: kv[1].lower()):
-        surn = "Amos" if key[0].startswith("Amos") else key[0]
-        yr = key[1]
-        if key[0] == "Amos_Xu":
-            pat = re.compile(r"Amos,\s*Xu\s*&\s*Kolter[^\n]{0,20}2017\b")
-        elif key[0] == "Amos_Kolter":
-            pat = re.compile(r"Amos\s*&\s*Kolter[^\n]{0,20}2017\b")
+    for (surn, yr, surnames), entry in sorted(pool.items(), key=lambda kv: kv[1].lower()):
+        base_key = (surn, yr)
+        is_ambiguous = base_key_counts[base_key] > 1
+        if is_ambiguous:
+            # Disambiguate colliding (first_author, year) entries by exact author-surname sequence
+            auth_pat = r"\s*(?:,\s*(?:&\s*|and\s+)?|&\s*|and\s+)\s*".join(re.escape(a) for a in surnames)
+            pat = re.compile(r"\b" + auth_pat + r"[^;\(\)\n]{0,20}?(?:\(\s*)?(?<!\d)" + re.escape(yr) + r"\b")
+            cyr_pat = None
         else:
             # Prevent cross-citation bleeding (e.g., "Zong & Zhou, 2024; ... 2022" matching Zhou 2022)
             pat = re.compile(r"\b" + re.escape(surn) + r"[^;\(\)\n]{0,40}?(?<!\d)" + re.escape(yr) + r"\b")
-        cyr_pat = cyrillic_aliases.get(key)
+            cyr_pat = cyrillic_aliases.get(base_key)
         def _matched(regex: re.Pattern[str], yr4: str = yr[:4]) -> bool:
             for mm in regex.finditer(body_for_bib):
                 span = mm.group(0)
@@ -253,6 +265,9 @@ def main() -> None:
         "T2 прежний", "внутрипрогонный", "104 прогона", "медвежий стресс",
         "вневыборочный стресс", "запаздывающий ACI", "запаздывающий эллипсоид",
         "неуниверсальное уточнение", "чистых акций", "беспереобученный", "терпение 5",
+        "честная проверка", "честно фиксируются", "честная фальсификация",
+        "честный тест", "полировка Ньютона", "контракт передачи",
+        "дребезг масштаба", "не выделяются жирным",
     ]
     for tok in banned_ci:
         hits = [(i + 1, l[:100]) for i, l in enumerate(lines) if re.search(re.escape(tok), l, re.IGNORECASE)]
@@ -271,17 +286,22 @@ def main() -> None:
     assert not bt_num_hits, f"Inline backticks around plain numbers found ({len(bt_num_hits)}): {bt_num_hits[:8]}"
     print("4. Zero inline backticks around plain numbers: PASS")
 
-    # 5. All 4 embedded figures exist on disk and are referenced in assembled text
+    # 5. All embedded figures exist on disk and are referenced in assembled text (7 core figures)
     expected_figs = [
+        "figures/fig0_architecture_two_stage.png",
         "figures/fig1_stage1_ci_vs_mixing_and_ablations.png",
+        "figures/fig_stage1_fans_10d.png",
+        "figures/fig_stage1_densities.png",
         "figures/fig2_stage2_calibration_ladder.png",
         "figures/fig3_stage2_ewma_and_port4_decomp.png",
         "figures/fig4_stage2_yearly_and_baselines.png",
     ]
+    embedded_figs = sorted(set(re.findall(r"figures/[^\s\)\]]+\.png", assembled)))
+    for fig_rel in sorted(set(expected_figs) | set(embedded_figs)):
+        assert (Path("paper/diplom_v3_ru") / fig_rel).exists(), f"Figure file missing on disk: {fig_rel}"
     for fig_rel in expected_figs:
         assert fig_rel in assembled, f"Missing figure reference in thesis: {fig_rel}"
-        assert (Path("paper/diplom_v3_ru") / fig_rel).exists(), f"Figure file missing on disk: {fig_rel}"
-    print(f"5. All {len(expected_figs)} figures embedded & verified on disk: PASS")
+    print(f"5. All {len(expected_figs)} core figures (+{len(set(embedded_figs) - set(expected_figs))} extra) embedded & verified on disk: PASS")
 
     print("ALL AUTOMATED ASSEMBLY & HYGIENE GATES PASSED!")
 
